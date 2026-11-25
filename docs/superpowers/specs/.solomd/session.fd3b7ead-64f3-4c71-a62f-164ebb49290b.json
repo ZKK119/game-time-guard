@@ -1,0 +1,22 @@
+{
+  "device_id": "fd3b7ead-64f3-4c71-a62f-164ebb49290b",
+  "device_label": "Windows",
+  "saved_at": 1795614683,
+  "active_index": 1,
+  "tabs": [
+    {
+      "file_path": null,
+      "file_name": "Untitled.md",
+      "cursor_line": null,
+      "cursor_col": null,
+      "rel_path": null
+    },
+    {
+      "file_path": "C:\\Users\\Kiran\\orca\\workspaces\\开发\\学习守护\\docs\\superpowers\\specs\\2026-11-25-学习守护-design.md",
+      "file_name": "2026-11-25-学习守护-design.md",
+      "cursor_line": null,
+      "cursor_col": null,
+      "rel_path": "2026-11-25-学习守护-design.md"
+    }
+  ]
+}
