@@ -1,0 +1,7 @@
+edge-profile/
+logs/
+state/
+videos/
+__pycache__/
+*.pyc
+panic.flag
