@@ -9,3 +9,5 @@ panic.flag
 .pytest_cache/
 native_host/run_host.bat
 native_host/com.studyguard.host.json
+config.json
+config.json.bad
