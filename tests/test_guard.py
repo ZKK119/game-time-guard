@@ -358,3 +358,52 @@ def test_panic_with_wrong_password_keeps_lock(tmp_path):
         clock["t"] += 1
         guard.tick()
     assert guard.state == "lock"
+
+
+def test_degraded_mode_blocks_browser_by_title(tmp_path):
+    """扩展掉线时，靠前台窗口标题关键词兜底。"""
+    from agent.winapi import ForegroundInfo
+
+    guard, _, clock = build(tmp_path)
+    clock["t"] += 31
+    guard.on_foreground(ForegroundInfo(1, 2, "4399小游戏 - 无敌版", "firefox.exe"))
+    out = guard.tick()
+    assert guard.state == "lock"
+    assert out == []          # 降级路径没有 tabId，不下 block 指令
+
+
+def test_degraded_mode_ignores_recent_reports(tmp_path):
+    from agent.winapi import ForegroundInfo
+
+    guard, _, _ = build(tmp_path)
+    guard.handle(report(url="https://docs.python.org/"))
+    guard.on_foreground(ForegroundInfo(1, 2, "4399小游戏 - 无敌版", "firefox.exe"))
+    guard.tick()
+    assert guard.state == "idle"
+
+
+def test_degraded_mode_ignores_non_browser(tmp_path):
+    from agent.winapi import ForegroundInfo
+
+    guard, _, clock = build(tmp_path)
+    clock["t"] += 31
+    guard.on_foreground(ForegroundInfo(1, 2, "4399小游戏", "code.exe"))
+    guard.tick()
+    assert guard.state == "idle"
+
+
+def test_start_watcher_uses_injected_factory(tmp_path):
+    started = {}
+
+    class FakeWatcher:
+        def __init__(self, cb):
+            self.cb = cb
+
+        def start(self):
+            started["yes"] = True
+
+    guard, _, _ = build(tmp_path)
+    guard._watcher_factory = FakeWatcher
+    guard.start_watcher()
+    assert started.get("yes") is True
+    assert guard.watcher is not None
