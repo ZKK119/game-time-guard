@@ -1,0 +1,19 @@
+// 一行一个域名，支持 *. 通配；以 # 开头的是窗口标题关键词；// 是注释
+4399.com
+7k7k.com
+poki.com
+crazygames.com
+miniclip.com
+y8.com
+kongregate.com
+armorgames.com
+itch.io
+friv.com
+coolmathgames.com
+krunker.io
+slither.io
+agar.io
+diep.io
+#4399小游戏
+#7k7k小游戏
+#小游戏 - 
