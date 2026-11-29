@@ -260,6 +260,7 @@ class Guard:
             video_id=self.current_video, current_id=self.current_video,
             duration=dur, played=played,
             dt=dt, rate=float(snap["speed"]), seeking=False,
+            complete_ratio=float(self.cfg["completeRatio"]),
         )
         if os.environ.get("SG_DEBUG_POLL"):
             self._log(f"record reason={res['reason']} played={played:.2f} dt={dt:.2f} "

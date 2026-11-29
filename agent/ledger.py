@@ -9,7 +9,8 @@ from agent.config import write_json
 
 def accept_sample(*, prev: float, played: float, dt: float, rate: float,
                   seeking: bool, video_id: str, current_id: str,
-                  complete_ratio: float) -> tuple[bool, str]:
+                  complete_ratio: float,
+                  duration: float = 0.0) -> tuple[bool, str]:
     if video_id != current_id:
         return False, "wrong-video"
     if abs(rate - 1.0) > 1e-6:
@@ -21,6 +22,8 @@ def accept_sample(*, prev: float, played: float, dt: float, rate: float,
         return False, "non-monotonic"
     if delta > dt * 1.15 + 0.25:
         return False, "delta-too-large"
+    if duration > 0 and played >= duration * complete_ratio:
+        return True, "complete"
     return True, "ok"
 
 
@@ -66,21 +69,24 @@ class Ledger:
 
     # ---------- 进度 ----------
     def record(self, *, video_id: str, current_id: str, duration: float,
-               played: float, dt: float, rate: float, seeking: bool) -> dict:
+               played: float, dt: float, rate: float, seeking: bool,
+               complete_ratio: float = 0.95) -> dict:
         st = self.video_state(video_id)
         prev = float(st.get("watched", 0.0))
         ok, why = accept_sample(
             prev=prev, played=played, dt=dt, rate=rate, seeking=seeking,
-            video_id=video_id, current_id=current_id, complete_ratio=0.95,
+            video_id=video_id, current_id=current_id,
+            complete_ratio=complete_ratio, duration=duration,
         )
-        result = {"accepted": ok, "reason": why, "effective": prev, "complete": False}
+        complete = why == "complete"
+        result = {"accepted": ok, "reason": why, "effective": prev,
+                  "complete": complete}
         if ok:
             st["watched"] = float(played)
             st["last_played"] = self._now()
             result["effective"] = float(played)
-            if duration > 0 and played >= duration * 0.95:
+            if complete:
                 st["completed"] = int(st.get("completed", 0)) + 1
-                result["complete"] = True
             self.save()
         return result
 

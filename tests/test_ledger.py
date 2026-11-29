@@ -111,3 +111,27 @@ def test_pick_video_prefers_unfinished_then_least_played(tmp_path):
     assert led.pick_video(videos) == "c"
     led.mark_complete("c")
     assert led.pick_video(videos) == "b"
+
+
+def test_custom_complete_ratio(tmp_path):
+    clock = {"t": 1000.0}
+    led = Ledger(tmp_path / "state.json", now_fn=lambda: clock["t"])
+    res = led.record(video_id="a", current_id="a", duration=100.0,
+                     played=50.0, dt=50.0, rate=1.0, seeking=False,
+                     complete_ratio=0.5)
+    assert res["complete"]
+
+
+def test_ratio_comes_from_accept_sample():
+    ok, why = accept_sample(prev=0.0, played=100.0, dt=100.0, rate=1.0,
+                            seeking=False, video_id="a", current_id="a",
+                            complete_ratio=0.95, duration=100.0)
+    assert ok and why == "complete"
+
+
+def test_default_ratio_still_95(tmp_path):
+    clock = {"t": 1000.0}
+    led = Ledger(tmp_path / "state.json", now_fn=lambda: clock["t"])
+    res = led.record(video_id="a", current_id="a", duration=100.0,
+                     played=94.0, dt=94.0, rate=1.0, seeking=False)
+    assert not res["complete"]
