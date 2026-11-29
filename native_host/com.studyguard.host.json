@@ -1,9 +1,0 @@
-{
-  "name": "com.studyguard.host",
-  "description": "StudyGuard local agent",
-  "path": "C:\\Users\\Kiran\\orca\\workspaces\\开发\\学习守护\\native_host\\run_host.bat",
-  "type": "stdio",
-  "allowed_origins": [
-    "chrome-extension://oleeahioopcbodemmdikcipldhchiggc/"
-  ]
-}

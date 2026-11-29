@@ -7,3 +7,5 @@ __pycache__/
 panic.flag
 .solomd/
 .pytest_cache/
+native_host/run_host.bat
+native_host/com.studyguard.host.json
