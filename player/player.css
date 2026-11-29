@@ -1,0 +1,9 @@
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+video { width: 100vw; height: 100vh; object-fit: contain; }
+#hud { position: fixed; left: 16px; bottom: 16px; color: #bbb; font: 14px/1.4 "Microsoft YaHei", sans-serif; }
+#play {
+  position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  padding: 18px 42px; font-size: 20px; border: 0; border-radius: 8px;
+  background: #2d7ef7; color: #fff; cursor: pointer;
+}
+#play[hidden] { display: none; }
