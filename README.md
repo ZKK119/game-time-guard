@@ -127,8 +127,8 @@ winget install --id shinchiro.mpv -e
 维护白名单：
 
 ```bat
-python toolspprove_videos.py          :: 只看当前清单和已知时长
-python toolspprove_videos.py --write  :: 写入白名单
+python tools\approve_videos.py          :: 只看当前清单和已知时长
+python tools\approve_videos.py --write  :: 写入白名单
 ```
 
 加完新视频后重跑一次 `--write` 即可。
