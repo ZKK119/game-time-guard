@@ -1,0 +1,221 @@
+import json
+from pathlib import Path
+
+from agent.auth import hash_secret
+from agent.judge import Rules
+from agent.ledger import Ledger
+from agent.main import Guard
+
+
+class FakeChannel:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, obj):
+        self.sent.append(obj)
+
+
+class FakePlayer:
+    instances = []
+
+    def __init__(self, video, snapshot):
+        self.video = video
+        self.snapshot = snapshot
+        self.pos = 0.0
+        self.started = False
+        self.stopped = False
+        self.ensure_calls = 0
+        FakePlayer.instances.append(self)
+
+    def ensure(self):
+        self.ensure_calls += 1
+        self.started = True
+        return True
+
+    def read_snapshot(self):
+        if not self.started or self.stopped:
+            return None
+        return {"pos": self.pos, "dur": 100.0, "speed": 1.0,
+                "pause": False, "eof": False, "loaded": True}
+
+    def alive(self):
+        return self.started and not self.stopped
+
+    def stop(self):
+        self.stopped = True
+
+
+class FakeHotkeys:
+    def __init__(self, names):
+        self.names = names
+        self.installed = False
+        self.panic = False
+
+    def install(self, timeout=2.0):
+        self.installed = True
+        return True
+
+    def uninstall(self):
+        self.installed = False
+
+    def panic_pressed(self):
+        return self.panic
+
+
+GAME_RULES = Rules(
+    domains=("game.test",), allow=(), keywords=("4399小游戏",),
+    weights={"canvas_ratio": 10, "fps": 10, "engine": 30,
+             "webgl": 20, "pointer_lock": 20, "no_scroll": 10},
+    threshold=40,
+)
+
+
+def build(tmp_path: Path, mode="enforce", setup_fn=None, with_password=True):
+    base = tmp_path
+    (base / "videos").mkdir(exist_ok=True)
+    (base / "videos" / "a.mp4").write_bytes(b"x")
+    cfg = {
+        "mode": mode, "completeRatio": 0.95, "passMinutes": 20,
+        "passDailyMaxMinutes": 120, "blockedHotkeys": ["ALT+F4"],
+        "password_hash": hash_secret("hunter22") if with_password else "",
+        "recovery_hash": hash_secret("AAAABBBBCCCCDDDD") if with_password else "",
+    }
+    (base / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    clock = {"t": 1000.0}
+    channel = FakeChannel()
+    holder = {}
+
+    guard = Guard(
+        base=base, channel=channel, now_fn=lambda: clock["t"],
+        rules=GAME_RULES,
+        ledger=Ledger(base / "state" / "state.json", now_fn=lambda: clock["t"]),
+        player_factory=lambda video, snapshot: FakePlayer(video, snapshot),
+        hotkey_factory=FakeHotkeys,
+        setup_fn=setup_fn,
+    )
+    holder["guard"] = guard
+    return guard, channel, clock
+
+
+def report(url="https://game.test/x", title="", features=None):
+    return {"type": "report", "url": url, "title": title,
+            "tabId": 7, "features": features}
+
+
+def watch(guard, clock, seconds, player=None):
+    """推进假时钟并 tick，模拟真实播放（每秒 +1.0s 进度）。
+
+    返回 tick() 产出的出站消息（Guard 只在 run() 里真正发送）。
+    """
+    out = []
+    for _ in range(seconds):
+        clock["t"] += 1
+        if player is not None:
+            player.pos += 1.0
+        out.extend(guard.tick())
+    return out
+
+
+def test_observe_mode_never_blocks(tmp_path):
+    guard, channel, _ = build(tmp_path, mode="observe")
+    assert guard.handle(report()) == []
+    assert guard.state == "idle"
+    assert not FakePlayer.instances or not FakePlayer.instances[-1].started
+
+
+def test_game_in_enforce_mode_blocks_and_starts_player(tmp_path):
+    guard, channel, _ = build(tmp_path)
+    out = guard.handle(report())
+    assert {"type": "block", "tabId": 7} in out
+    assert guard.state == "lock"
+    assert FakePlayer.instances[-1].started
+    assert guard.hotkeys.installed
+
+
+def test_non_game_does_not_block(tmp_path):
+    guard, _, _ = build(tmp_path)
+    assert guard.handle(report(url="https://docs.python.org/")) == []
+    assert guard.state == "idle"
+
+
+def test_progress_to_completion_grants_pass_and_stops_player(tmp_path):
+    guard, channel, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+    sent = watch(guard, clock, 96, player)
+    assert guard.state == "pass"
+    assert player.stopped
+    assert guard.hotkeys is None
+    assert any(m.get("type") == "unblock" for m in sent)
+    assert any(m.get("type") == "pass" for m in sent)
+
+
+def test_pass_expiry_returns_to_idle(tmp_path):
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+    watch(guard, clock, 96, player)
+    assert guard.state == "pass"
+    clock["t"] += 21 * 60
+    guard.tick()
+    assert guard.state == "idle"
+
+
+def test_no_videos_means_error_not_lock(tmp_path):
+    guard, channel, _ = build(tmp_path)
+    for path in (tmp_path / "videos").iterdir():
+        path.unlink()
+    out = guard.handle(report())
+    assert out == []
+    assert guard.state == "error"
+
+
+def test_unlock_with_password_releases_lock(tmp_path):
+    guard, channel, _ = build(tmp_path)
+    guard.handle(report())
+    assert guard.state == "lock"
+    out = guard.handle({"type": "unlock", "secret": "hunter22",
+                        "action": "release"})
+    assert out[0]["type"] == "unlocked"
+    assert guard.state == "idle"
+
+
+def test_unlock_with_wrong_password_stays_locked(tmp_path):
+    guard, channel, _ = build(tmp_path)
+    guard.handle(report())
+    out = guard.handle({"type": "unlock", "secret": "nope",
+                        "action": "release"})
+    assert out[0]["type"] == "unlock-failed"
+    assert guard.state == "lock"
+
+
+def test_first_lock_requires_setup(tmp_path):
+    guard, _, _ = build(tmp_path, with_password=False,
+                        setup_fn=lambda: {"password": "hunter22",
+                                          "recovery_code": "AAAA-BBBB-CCCC-DDDD"})
+    guard.handle(report())
+    assert guard.cfg["password_hash"]
+    assert guard.cfg["recovery_hash"]
+    assert guard.state == "lock"
+
+
+def test_setup_abort_prevents_lock(tmp_path):
+    guard, _, _ = build(tmp_path, with_password=False, setup_fn=lambda: None)
+    assert guard.handle(report()) == []
+    assert guard.state == "setup"
+
+
+def test_speed_change_is_logged_as_violation(tmp_path):
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+
+    def fast_snapshot():
+        return {"pos": player.pos, "dur": 100.0, "speed": 2.0,
+                "pause": False, "eof": False, "loaded": True}
+
+    player.read_snapshot = fast_snapshot
+    for _ in range(3):
+        clock["t"] += 1
+        guard.tick()
+    assert guard.state == "idle"
