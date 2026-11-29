@@ -98,6 +98,7 @@ class KeyboardBlocker:
         return frozenset(mods)
 
     def panic_pressed(self) -> bool:
+        """Ctrl+Alt+Shift+Q 是否同时按下（按住多久由 HoldTracker 判定）。"""
         mods = self._current_mods()
         if not {"CTRL", "ALT", "SHIFT"} <= mods:
             return False

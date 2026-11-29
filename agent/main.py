@@ -13,6 +13,7 @@ from pathlib import Path
 from agent import judge as judge_mod
 from agent.auth import AttemptLimiter, normalize_recovery, verify_secret
 from agent.config import load_config, save_config
+from agent.hold import HoldTracker
 from agent.hotkeys import KeyboardBlocker
 from agent.ledger import Ledger
 from agent.mpv_player import MpvPlayer
@@ -63,6 +64,8 @@ class Guard:
         self._relaunch = 0
         self._last_snapshot_at = 0.0
         self._poll_interval = poll_interval
+        self._hold = HoldTracker(
+            hold_seconds=float(self.cfg["panic"]["holdMs"]) / 1000.0)
         self._videos = self._scan_videos()
 
     # ---------- 视频 ----------
@@ -307,6 +310,13 @@ class Guard:
         out = self.drain()
         if self.state == "lock":
             out.extend(self._poll_player())
+            # 紧急解锁：按住 Ctrl+Alt+Shift+Q 达到 holdMs
+            if self.hotkeys is not None and self._unlock_prompt is not None:
+                pressed = getattr(self.hotkeys, "panic_pressed", lambda: False)()
+                if self._hold.update(pressed, self._now()):
+                    answer = self._unlock_prompt()
+                    if answer:
+                        out.extend(self._on_unlock(answer))
         if self.state == "pass" and not self.ledger.pass_active():
             self.state = "idle"
             self._log("pass expired")

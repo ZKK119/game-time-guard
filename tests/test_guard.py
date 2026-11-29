@@ -336,3 +336,25 @@ def test_pause_at_eof_is_not_a_violation(tmp_path):
         out.extend(guard.tick())
     assert guard.state == "pass"
     assert any(m.get("type") == "pass" for m in out)
+
+
+def test_panic_hold_unlocks_with_password(tmp_path):
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    guard.hotkeys.panic = True
+    guard._unlock_prompt = lambda: {"secret": "hunter22", "action": "release"}
+    for _ in range(6):
+        clock["t"] += 1
+        guard.tick()
+    assert guard.state == "idle"
+
+
+def test_panic_with_wrong_password_keeps_lock(tmp_path):
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    guard.hotkeys.panic = True
+    guard._unlock_prompt = lambda: {"secret": "nope", "action": "release"}
+    for _ in range(6):
+        clock["t"] += 1
+        guard.tick()
+    assert guard.state == "lock"
