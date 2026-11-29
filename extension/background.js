@@ -11,6 +11,8 @@ let failures = 0;
 let reporting = false;
 let lastReportKey = "";
 let lastSampleAt = 0;
+const tabUrls = new Map();
+const pendingUnlocks = new Map();
 
 function badge(text, color) {
   try {
@@ -58,10 +60,37 @@ function onHostMessage(msg) {
     chrome.storage.local.set({ lastState: msg.state || "", mode: msg.mode || "" });
   }
   if (msg.type === "block" && typeof msg.tabId === "number") {
-    chrome.tabs.update(msg.tabId, { url: "about:blank" });
+    showBlocked(msg);
+  }
+  if (msg.type === "unlocked" || msg.type === "unlock-failed") {
+    resolveUnlock(msg);
   }
   if (msg.type === "pass") {
     chrome.storage.local.set({ lastPass: msg.minutes });
+  }
+}
+
+function showBlocked(msg) {
+  const url = tabUrls.get(msg.tabId) || "";
+  let host = "";
+  try { host = url ? new URL(url).hostname : ""; } catch (_) {}
+  const info = { url, host, at: Date.now(), reason: msg.reason || "" };
+  chrome.storage.local.set({ lastBlock: info });
+  const page = self.studyGuardBlockedUrl(
+    chrome.runtime.getURL("blocked.html"), info);
+  chrome.tabs.update(msg.tabId, { url: page });
+}
+
+function resolveUnlock(msg) {
+  const entry = pendingUnlocks.get(msg.reqId);
+  if (!entry) return;
+  pendingUnlocks.delete(msg.reqId);
+  clearTimeout(entry.timer);
+  if (msg.type === "unlocked") {
+    chrome.storage.local.set({ passMinutes: msg.minutes || 0 });
+    entry.resolve({ ok: true, minutes: msg.minutes || 0 });
+  } else {
+    entry.resolve({ ok: false, reason: msg.reason || "failed" });
   }
 }
 
@@ -99,6 +128,7 @@ async function reportOnce() {
       lastSampleAt = now;
     }
     lastReportKey = key;
+    tabUrls.set(tab.id, tab.url);
     port.postMessage({
       type: "report",
       tabId: tab.id,
@@ -110,6 +140,27 @@ async function reportOnce() {
     reporting = false;
   }
 }
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || msg.type !== "unlock-from-page") return false;
+  if (!port) {
+    sendResponse({ ok: false, reason: "daemon-down" });
+    return false;
+  }
+  const reqId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const timer = setTimeout(() => {
+    if (pendingUnlocks.delete(reqId)) {
+      sendResponse({ ok: false, reason: "timeout" });
+    }
+  }, 8000);
+  pendingUnlocks.set(reqId, {
+    resolve: sendResponse,
+    timer,
+  });
+  port.postMessage({ type: "unlock", secret: msg.secret,
+                     action: "release", reqId });
+  return true;                      // 异步回复
+});
 
 connect();
 setInterval(reportOnce, REPORT_INTERVAL_MS);

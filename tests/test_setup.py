@@ -62,3 +62,14 @@ def test_result_records_both_hashes():
 def test_abort_after_too_many_short_passwords():
     io = FakeIO(["a"] * 20)
     assert run_setup(io) is None
+
+
+def test_make_hashes_roundtrip():
+    from tools.set_password import make_hashes
+    from agent.auth import verify_secret, normalize_recovery
+
+    hashes = make_hashes("hunter22", "ABCD-EFGH-2345-6789")
+    assert verify_secret("hunter22", hashes["password_hash"])
+    assert verify_secret(normalize_recovery("ABCD-EFGH-2345-6789"),
+                         hashes["recovery_hash"])
+    assert not verify_secret("wrong", hashes["password_hash"])

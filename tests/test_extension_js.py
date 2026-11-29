@@ -44,3 +44,26 @@ def test_same_url_does_not_resample_within_interval(policy):
 def test_same_url_resamples_after_interval(policy):
     """回归：特征只在 URL 变化时采一次，慢加载的游戏会永久漏判。"""
     assert policy["interval_reached"] is True
+
+
+BLOCKED_URL_JS = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { self: {}, URLSearchParams, URL };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+console.log(ctx.self.studyGuardBlockedUrl(
+  'chrome-extension://abc/blocked.html',
+  { host: 'www.4399.com', at: 1733000000000, reason: 'domain' }));
+"""
+
+
+def test_blocked_url_carries_host_and_reason():
+    if not NODE:
+        pytest.skip("node 不可用")
+    out = subprocess.run([NODE, "-e", BLOCKED_URL_JS,
+                          str(ROOT / "extension" / "policy.js")],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out.startswith("chrome-extension://abc/blocked.html?")
+    assert "host=www.4399.com" in out
+    assert "reason=domain" in out
+    assert "at=1733000000000" in out

@@ -6,7 +6,7 @@ from agent.config import load_config, save_config
 def test_creates_defaults_when_missing(tmp_path):
     cfg = load_config(tmp_path)
     assert cfg["mode"] == "observe"
-    assert cfg["passMinutes"] == 20
+    assert cfg["passMinutes"] == 30
     assert (tmp_path / "config.json").exists()
     assert (tmp_path / "videos").is_dir()
     assert (tmp_path / "logs").is_dir()
@@ -21,7 +21,7 @@ def test_partial_config_is_deep_merged(tmp_path):
     assert cfg["mode"] == "enforce"
     assert cfg["panic"]["holdMs"] == 3000
     assert cfg["panic"]["hotkey"] == "CTRL+ALT+SHIFT+Q"
-    assert cfg["passMinutes"] == 20
+    assert cfg["passMinutes"] == 30
 
 
 def test_broken_config_is_backed_up_and_defaults_used(tmp_path):

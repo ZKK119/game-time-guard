@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "学习守护 StudyGuard",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "检测游戏页面并强制播放学习视频",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv1/PuweIV1Jf3nd09EvHFRWrvLPjEiRVQNd6Dzt5w6GsG1SO4/jvgTQpt11+PSD1diem4TzOadhQiaRZ/lB/08IsLESLGyrmXmQISoaSuxx6u/Re8reYNeAL8XIyCblUXEYw+Jhv7eqepvR0THyAh7/x0q2Dxb51e8TfKmYwRBpd+Zx6ODDMDyLyCPOJ2J3uK4ItWYkd5q04FXP4onMOpNjBAcW1CbNsSeE/aUzA2tZMhCvMRk2QWEI6GFAJmkpCOvtIMi9EUsLWMSxg3bbbwSo3TkY+cUzZudDva7jLp0838fKXnpGAnR4fNzsNlRmFSIWwtw8h1cTTFHibJf6ckQIDAQAB",
   "permissions": [

@@ -9,9 +9,10 @@ from typing import Any
 
 DEFAULTS: dict[str, Any] = {
     "mode": "observe",
+    "blockMode": "page",
+    "passMinutes": 30,
     "observeDays": 3,
     "scoreThreshold": 40,
-    "passMinutes": 20,
     "passDailyMaxMinutes": 120,
     "completeRatio": 0.95,
     "minVideoSeconds": 300,

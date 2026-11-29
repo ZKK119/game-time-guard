@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>游戏访问已被限制</title>
+<link rel="stylesheet" href="blocked.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="mark" aria-hidden="true"></span>
+    <span>家长管控中心</span>
+  </div>
+  <div class="tag">本机管控 · 已生效</div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="badge-icon" aria-hidden="true">!</div>
+    <h1>游戏访问已被限制</h1>
+    <p class="lead">
+      本设备已开启<strong>「先学习后娱乐」</strong>管控。检测到游戏类网站的访问请求，
+      已自动关闭该页面。
+    </p>
+
+    <dl class="facts">
+      <div><dt>拦截时间</dt><dd id="f-time">—</dd></div>
+      <div><dt>目标站点</dt><dd id="f-host">—</dd></div>
+      <div><dt>触发依据</dt><dd id="f-reason">—</dd></div>
+      <div><dt>当前规则</dt><dd>游戏类网站需家长放行，单次最长 <span id="f-pass">30</span> 分钟</dd></div>
+      <div><dt>管控设备</dt><dd id="f-device">—</dd></div>
+    </dl>
+
+    <div class="notice">
+      <strong>说明</strong>
+      本页面由这台电脑上安装的「学习守护」拦截产生，<u>不是</u>网络运营商、学校或游戏公司的处罚，
+      也没有向任何第三方上报你的访问记录。如需继续使用，请联系家长输入解锁口令。
+    </div>
+
+    <div class="unlock">
+      <label for="secret">家长解锁</label>
+      <div class="row">
+        <input id="secret" type="password" autocomplete="off" placeholder="请输入家长设置的口令">
+        <button id="go" type="button">放行</button>
+      </div>
+      <p id="msg" class="msg" role="status"></p>
+    </div>
+
+    <div id="done" class="done" hidden>
+      <p class="ok">已放行 <strong id="done-min">30</strong> 分钟。</p>
+      <p class="hint">到期后再次访问游戏类网站会被重新拦截。</p>
+      <button id="back" type="button" class="ghost" hidden>返回刚才的网站</button>
+    </div>
+  </section>
+
+  <p class="foot">
+    学习守护 StudyGuard · 版本 <span id="f-ver">—</span> ·
+    本页仅在本机显示，数据保存在本机扩展存储中
+  </p>
+</main>
+
+<script src="blocked.js"></script>
+</body>
+</html>

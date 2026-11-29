@@ -152,6 +152,8 @@ class Guard:
         return True
 
     def _lock(self, tab_id, verdict) -> list[dict]:
+        if self.cfg.get("blockMode", "page") == "page":
+            return self._block_with_page(tab_id, verdict)
         # 每次锁定都重新扫目录：用户可能在运行中新增/删除视频
         self._videos = self._scan_videos()
         self._maybe_promote()
@@ -228,6 +230,20 @@ class Guard:
             out.append({"type": "block", "tabId": tab_id})
         return out
 
+    def _block_with_page(self, tab_id, verdict) -> list[dict]:
+        """页面模式：不播视频，只让扩展跳警示页并记住触发原因。"""
+        if not self._ensure_setup():
+            return []
+        self.state = "lock"
+        self.current_video = None
+        self.current_path = None
+        self._log(f"block(page) reason={verdict.reason} score={verdict.score}")
+        out: list[dict] = []
+        if tab_id is not None:
+            out.append({"type": "block", "tabId": tab_id,
+                        "reason": verdict.reason, "score": verdict.score})
+        return out
+
     def _on_unlock(self, msg: dict) -> list[dict]:
         if self.limiter.is_locked():
             return [{"type": "unlock-failed", "reason": "too-many-attempts",
@@ -244,7 +260,13 @@ class Guard:
         self._release_lock()
         if action == "quit":
             self.exit_requested = True
-        return [{"type": "unlocked", "action": action}]
+            return [{"type": "unlocked", "action": action}]
+        # 页面模式的核心：口令解锁 = 发一张通行证
+        info = self.ledger.grant_pass(int(self.cfg["passMinutes"]))
+        self.state = "pass"
+        self._log(f"unlock granted pass minutes={info['minutes']}")
+        return [{"type": "unlocked", "action": action,
+                 "minutes": info["minutes"]}]
 
     # ---------- 进度 ----------
     def on_foreground(self, info) -> None:
@@ -437,8 +459,10 @@ class Guard:
             if msg is not sentinel:
                 if msg is None:
                     port_closed = True
+                    # 页面模式没有播放器要守护；浏览器关了就该退出，否则成僵尸进程
                     keep = (self.state == "lock"
-                            and self.cfg["lifecycle"]["keepAliveOnLock"])
+                            and self.cfg["lifecycle"]["keepAliveOnLock"]
+                            and self.cfg.get("blockMode", "page") != "page")
                     if not keep:
                         self._log("port closed, exiting")
                         return 0

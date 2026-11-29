@@ -73,12 +73,13 @@ GAME_RULES = Rules(
 
 
 def build(tmp_path: Path, mode="enforce", setup_fn=None, with_password=True,
-          min_video_seconds=0, allowlist=None):
+          min_video_seconds=0, allowlist=None, block_mode="video"):
     base = tmp_path
     (base / "videos").mkdir(exist_ok=True)
     (base / "videos" / "a.mp4").write_bytes(b"x")
     cfg = {
-        "mode": mode, "completeRatio": 0.95, "passMinutes": 20,
+        "mode": mode, "blockMode": block_mode,
+        "completeRatio": 0.95, "passMinutes": 20,
         "minVideoSeconds": min_video_seconds,
         "videoAllowlist": allowlist or [],
         "passDailyMaxMinutes": 120, "blockedHotkeys": ["ALT+F4"],
@@ -182,7 +183,7 @@ def test_unlock_with_password_releases_lock(tmp_path):
     out = guard.handle({"type": "unlock", "secret": "hunter22",
                         "action": "release"})
     assert out[0]["type"] == "unlocked"
-    assert guard.state == "idle"
+    assert guard.state == "pass"          # 解锁即发通行证
 
 
 def test_unlock_with_wrong_password_stays_locked(tmp_path):
@@ -238,7 +239,7 @@ def test_run_polls_without_incoming_messages(tmp_path):
     (tmp_path / "videos" / "a.mp4").write_bytes(b"x")
     (tmp_path / "config.json").write_text(json.dumps({
         "mode": "enforce", "passMinutes": 20, "passDailyMaxMinutes": 120,
-        "completeRatio": 0.95, "minVideoSeconds": 0,
+        "completeRatio": 0.95, "minVideoSeconds": 0, "blockMode": "video",
         "videoAllowlist": [], "blockedHotkeys": ["ALT+F4"],
         "password_hash": hash_secret("hunter22"),
         "recovery_hash": hash_secret("AAAABBBBCCCCDDDD"),
@@ -352,7 +353,7 @@ def test_panic_hold_unlocks_with_password(tmp_path):
     for _ in range(6):
         clock["t"] += 1
         guard.tick()
-    assert guard.state == "idle"
+    assert guard.state == "pass"
 
 
 def test_panic_with_wrong_password_keeps_lock(tmp_path):
@@ -467,3 +468,68 @@ def test_allowlist_with_nothing_matching_errors(tmp_path):
     guard, _, _ = build(tmp_path, allowlist=["does-not-exist.mp4"])
     assert guard.handle(report()) == []
     assert guard.state == "error"
+
+
+# ---------------- 页面模式（blockMode = "page"） ----------------
+
+def test_page_mode_blocks_without_any_player(tmp_path):
+    FakePlayer.instances.clear()
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle(report())
+    assert out and out[0]["type"] == "block"
+    assert out[0]["tabId"] == 7
+    assert out[0]["reason"] == "domain"
+    assert guard.state == "lock"
+    assert guard.player is None
+    assert FakePlayer.instances == []          # 完全不启动 mpv
+
+
+def test_page_mode_does_not_need_videos(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    for path in (tmp_path / "videos").iterdir():
+        path.unlink()
+    out = guard.handle(report())
+    assert out and out[0]["type"] == "block"   # 没有视频也照拦
+
+
+def test_page_mode_unlock_grants_pass_minutes(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle(report())
+    out = guard.handle({"type": "unlock", "secret": "hunter22",
+                        "action": "release"})
+    assert out[0]["type"] == "unlocked"
+    assert out[0]["minutes"] == 20
+    assert guard.state == "pass"
+    # 通行证期内再开游戏不再拦
+    assert guard.handle(report()) == []
+
+
+def test_page_mode_wrong_password_keeps_blocking(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle(report())
+    out = guard.handle({"type": "unlock", "secret": "nope",
+                        "action": "release"})
+    assert out[0]["type"] == "unlock-failed"
+    assert guard.state == "lock"
+    assert guard.handle(report())[0]["type"] == "block"
+
+
+def test_page_mode_daemon_exits_when_browser_closes(tmp_path):
+    """页面模式下没有播放器要守护，端口关闭应立刻退出（不能变僵尸进程）。"""
+    class CloseChannel:
+        def __init__(self):
+            self.sent = []
+            self.queue = [{"type": "report", "url": "https://game.test/x", "tabId": 1},
+                          None]
+
+        def recv(self):
+            return self.queue.pop(0) if self.queue else None
+
+        def send(self, obj):
+            self.sent.append(obj)
+
+    guard, _, _ = build(tmp_path, block_mode="page")
+    channel = CloseChannel()
+    guard.channel = channel
+    assert guard.run() == 0
+    assert any(m.get("type") == "block" for m in channel.sent)
