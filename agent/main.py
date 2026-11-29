@@ -11,12 +11,13 @@ from datetime import datetime
 from pathlib import Path
 
 from agent import judge as judge_mod
-from agent.auth import AttemptLimiter, hash_secret, normalize_recovery, verify_secret
+from agent.auth import AttemptLimiter, normalize_recovery, verify_secret
 from agent.config import load_config, save_config
 from agent.hotkeys import KeyboardBlocker
 from agent.ledger import Ledger
 from agent.mpv_player import MpvPlayer
 from agent.native import Duplex
+from agent.setup_ui import apply_setup
 
 VIDEO_EXTS = (".mp4", ".webm", ".m4v", ".mkv", ".avi", ".rmvb", ".wmv", ".flv", ".mov")
 MAX_VIOLATIONS = 3
@@ -119,9 +120,7 @@ class Guard:
             self.state = "setup"
             self._log("setup aborted")
             return False
-        self.cfg["password_hash"] = hash_secret(result["password"])
-        self.cfg["recovery_hash"] = hash_secret(
-            normalize_recovery(result["recovery_code"]))
+        apply_setup(self.cfg, result)
         save_config(self.base, self.cfg)
         self._log("setup completed")
         return True
