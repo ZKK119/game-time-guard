@@ -12,7 +12,7 @@ def test_build_args_hardens_player(tmp_path):
     args = args_of(tmp_path)
     joined = " ".join(args)
     for flag in ("--fullscreen", "--no-osc", "--no-input-default-bindings",
-                 "--no-border", "--ontop", "--speed=1.0", "--keep-open=no"):
+                 "--no-border", "--ontop", "--speed=1.0", "--keep-open=yes"):
         assert flag in args
     assert any(a.startswith("--script=") and a.endswith("sg_progress.lua") for a in args)
     assert any(a.startswith("--script-opts=sg-progress-file=") for a in args)

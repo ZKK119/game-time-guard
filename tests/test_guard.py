@@ -219,3 +219,120 @@ def test_speed_change_is_logged_as_violation(tmp_path):
         clock["t"] += 1
         guard.tick()
     assert guard.state == "idle"
+
+
+def test_run_polls_without_incoming_messages(tmp_path):
+    """回归：主循环不能阻塞在 recv() 上，否则播放期间永远不轮询进度。"""
+    clock = {"t": 1000.0}
+
+    def now():
+        clock["t"] += 6.0
+        return clock["t"]
+
+    (tmp_path / "videos").mkdir(exist_ok=True)
+    (tmp_path / "videos" / "a.mp4").write_bytes(b"x")
+    (tmp_path / "config.json").write_text(json.dumps({
+        "mode": "enforce", "passMinutes": 20, "passDailyMaxMinutes": 120,
+        "completeRatio": 0.95, "blockedHotkeys": ["ALT+F4"],
+        "password_hash": hash_secret("hunter22"),
+        "recovery_hash": hash_secret("AAAABBBBCCCCDDDD"),
+    }), encoding="utf-8")
+
+    class AutoPlayer(FakePlayer):
+        def read_snapshot(self):
+            if not self.started or self.stopped:
+                return None
+            self.pos += 1.0
+            return {"pos": self.pos, "dur": 100.0, "speed": 1.0,
+                    "pause": False, "eof": False, "loaded": True}
+
+    class OneShotChannel:
+        def __init__(self):
+            self.sent = []
+            self.queue = [
+                {"type": "report", "url": "https://game.test/x", "tabId": 3},
+                None,        # 端口关闭，但此时处于 lock → ORPHAN_LOCK
+            ]
+
+        def recv(self):
+            return self.queue.pop(0) if self.queue else None
+
+        def send(self, obj):
+            self.sent.append(obj)
+
+    channel = OneShotChannel()
+    guard = Guard(
+        base=tmp_path, channel=channel, now_fn=now,
+        rules=GAME_RULES,
+        ledger=Ledger(tmp_path / "state" / "state.json", now_fn=now),
+        player_factory=lambda video, snapshot: AutoPlayer(video, snapshot),
+        hotkey_factory=FakeHotkeys,
+        poll_interval=0.0,
+    )
+    assert guard.run() == 0
+    assert any(m.get("type") == "pass" for m in channel.sent)
+
+
+def test_eof_completes_even_if_last_sample_is_below_ratio(tmp_path):
+    """短视频在最后一次采样前播完：EOF 且只差 <2s 时补足到片长。"""
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+
+    def snapshot(dur=10.0, eof=False):
+        return {"pos": player.pos, "dur": dur, "speed": 1.0,
+                "pause": False, "eof": eof, "loaded": True}
+
+    player.read_snapshot = snapshot
+    out = []
+    for _ in range(9):                       # 1.0 → 9.0，每秒 +1.0（合法）
+        clock["t"] += 1
+        player.pos += 1.0
+        out.extend(guard.tick())
+    clock["t"] += 1
+    player.pos = 9.4                         # 9.4 < 9.5（95%），还没过关
+    out.extend(guard.tick())
+    assert guard.state == "lock"
+    clock["t"] += 1
+    player.pos = 9.9                         # 离结尾 0.1s，标记 EOF
+    player.read_snapshot = lambda: snapshot(eof=True)
+    out.extend(guard.tick())
+    assert guard.state == "pass"
+    assert any(m.get("type") == "pass" for m in out)
+
+
+def test_eof_far_from_end_is_still_rejected(tmp_path):
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+
+    def lying_snapshot():
+        return {"pos": 10.0, "dur": 100.0, "speed": 1.0,
+                "pause": False, "eof": True, "loaded": True}
+
+    player.read_snapshot = lying_snapshot
+    for _ in range(4):
+        clock["t"] += 1
+        guard.tick()
+    assert guard.state == "idle"          # 3 次违规 → 解锁，没拿到通行证
+
+
+def test_pause_at_eof_is_not_a_violation(tmp_path):
+    """回归：mpv --keep-open 播完会自动 pause，这不能被当成 seeking/违规。"""
+    guard, _, clock = build(tmp_path)
+    guard.handle(report())
+    player = FakePlayer.instances[-1]
+
+    def snapshot():
+        return {"pos": player.pos, "dur": 10.0, "speed": 1.0,
+                "pause": player.pos >= 9.9, "eof": player.pos >= 9.9,
+                "loaded": True}
+
+    player.read_snapshot = snapshot
+    out = []
+    for _ in range(10):
+        clock["t"] += 1
+        player.pos = min(9.9, player.pos + 1.0)
+        out.extend(guard.tick())
+    assert guard.state == "pass"
+    assert any(m.get("type") == "pass" for m in out)

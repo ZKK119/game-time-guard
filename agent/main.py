@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import queue
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -25,7 +27,7 @@ class Guard:
     def __init__(self, *, base: Path, channel, now_fn=time.time, rules=None,
                  ledger=None, player_factory=None, hotkey_factory=KeyboardBlocker,
                  setup_fn=None, unlock_prompt=None, watcher_factory=None,
-                 mpv_path=None):
+                 mpv_path=None, poll_interval: float = 0.25):
         self.base = Path(base)
         self.channel = channel
         self._now = now_fn
@@ -55,8 +57,11 @@ class Guard:
         self._events: queue.Queue = queue.Queue()
         self.limiter = AttemptLimiter(now_fn=now_fn)
         self._last_poll = 0.0
+        self._last_sample_at = 0.0
         self._violations = 0
         self._relaunch = 0
+        self._last_snapshot_at = 0.0
+        self._poll_interval = poll_interval
         self._videos = self._scan_videos()
 
     # ---------- 视频 ----------
@@ -140,16 +145,30 @@ class Guard:
         self._violations = 0
         self._relaunch = 0
         self._last_poll = 0.0
+        self._last_sample_at = 0.0
+        # 用户可能刚删过 state/；Lua 脚本不会建目录，必须这里建
+        self._snapshot.parent.mkdir(parents=True, exist_ok=True)
+        self._last_snapshot_at = self._now()
         self.player = self._player_factory(Path(path), self._snapshot)
         if not self.player.ensure():
             self.state = "error"
             self.player = None
             self._log("error: mpv 连续拉起失败，已解锁")
             return []
+        # ensure() 期间视频已经在播（首帧加载约 1-2 秒）。这段真实播放进度必须计入基线，
+        # 否则第一次采样会表现为「从 0 跳到 2.x」，被防作弊逻辑误判为跳变。
+        baseline = 0.0
+        snap = self.player.read_snapshot()
+        if snap and snap.get("pos", -1) >= 0:
+            baseline = float(snap["pos"])
+            state = self.ledger.video_state(video_id)
+            state["watched"] = baseline
+            self.ledger.save()
+        self._last_sample_at = self._now()
         self.hotkeys = self._hotkey_factory(set(self.cfg["blockedHotkeys"]))
         self.hotkeys.install()
         self.state = "lock"
-        self._log(f"lock video={video_id} reason={verdict.reason}")
+        self._log(f"lock video={video_id} reason={verdict.reason} baseline={baseline:.2f}")
         out: list[dict] = []
         if tab_id is not None:
             out.append({"type": "block", "tabId": tab_id})
@@ -213,16 +232,36 @@ class Guard:
         if snap is None:
             if not self.player.alive():
                 return self._handle_player_death()
+            # 进程活着但快照长时间不更新（Lua 挂了/路径不可写）也算死亡，防止无限干等
+            if now - self._last_snapshot_at > 15.0:
+                self._log("snapshot stale, treating as dead")
+                return self._handle_player_death()
             return []
+        self._last_snapshot_at = now
+        if os.environ.get("SG_DEBUG_POLL"):
+            self._log(f"poll snap={snap} last_sample={self._last_sample_at:.3f} now={now:.3f}")
         if snap.get("speed", 1.0) != 1.0:
             self._violations += 1
             self._log(f"violation: speed={snap.get('speed')}")
-        dt = 1.0
+        now2 = self._now()
+        dt = 1.0 if self._last_sample_at <= 0 else max(0.2, now2 - self._last_sample_at)
+        self._last_sample_at = now2
+        dur = float(snap["dur"])
+        played = float(snap["pos"])
+        if snap.get("eof") and dur > 0 and 0 <= (dur - played) <= 2.0:
+            # 播完了且只差最后不到 2 秒的采样误差：补足到片长。
+            # 差得远就说明快照在撒谎，仍交给下面按违规拒绝。
+            played = dur
+        # 注意：mpv 在 EOF 且 --keep-open 时会自动 pause，这不是「跳转」。
+        # 跳转由 delta 校验（played 增量 > dt*1.15）拦截；暂停只是进度不增长。
         res = self.ledger.record(
             video_id=self.current_video, current_id=self.current_video,
-            duration=float(snap["dur"]), played=float(snap["pos"]),
-            dt=dt, rate=float(snap["speed"]), seeking=bool(snap.get("pause")),
+            duration=dur, played=played,
+            dt=dt, rate=float(snap["speed"]), seeking=False,
         )
+        if os.environ.get("SG_DEBUG_POLL"):
+            self._log(f"record reason={res['reason']} played={played:.2f} dt={dt:.2f} "
+                      f"accepted={res['accepted']} complete={res['complete']}")
         if res["reason"] in ("delta-too-large", "bad-rate", "non-monotonic"):
             self._violations += 1
             self._log(f"violation: {res['reason']} played={snap['pos']}")
@@ -290,23 +329,53 @@ class Guard:
 
     # ---------- 主循环 ----------
     def run(self) -> int:
+        """消息驱动 + 定时轮询。
+
+        不能只用 channel.recv() 阻塞等待：播放期间根本没有消息进来，tick() 会被永久挂住
+        （这是 2026-11-29 实测发现的 bug）。所以用读线程 + 带超时的队列。
+        """
         self.start_watcher()
+        inbox: queue.Queue = queue.Queue()
+        sentinel = object()
+
+        def reader() -> None:
+            while True:
+                msg = self.channel.recv()
+                inbox.put(msg)
+                if msg is None:
+                    return
+
+        threading.Thread(target=reader, daemon=True).start()
+
+        port_closed = False
         while True:
-            msg = self.channel.recv()
-            if msg is None:
-                if self.state == "lock" and self.cfg["lifecycle"]["keepAliveOnLock"]:
-                    self._log("ORPHAN_LOCK: 端口断开但处于锁定期，继续看护")
-                    while self.state == "lock" and not self.exit_requested:
-                        for out in self.tick():
-                            self.channel.send(out)
-                        time.sleep(0.25)
-                    if self.exit_requested:
+            msg = sentinel
+            if not port_closed:
+                try:
+                    msg = inbox.get(timeout=self._poll_interval)
+                except queue.Empty:
+                    msg = sentinel
+            if msg is not sentinel:
+                if msg is None:
+                    port_closed = True
+                    keep = (self.state == "lock"
+                            and self.cfg["lifecycle"]["keepAliveOnLock"])
+                    if not keep:
+                        self._log("port closed, exiting")
                         return 0
-                    continue
-                self._log("port closed, exiting")
-                return 0
-            for out in self.handle(msg) + self.tick():
+                    self._log("ORPHAN_LOCK: 端口断开但处于锁定期，继续看护")
+                else:
+                    for out in self.handle(msg):
+                        self.channel.send(out)
+            for out in self.tick():
                 self.channel.send(out)
+            if self.exit_requested:
+                return 0
+            if port_closed:
+                if self.state != "lock":
+                    self._log("lock released after port close, exiting")
+                    return 0
+                time.sleep(self._poll_interval or 0.05)
 
 
 def main(argv=None) -> int:
