@@ -67,6 +67,7 @@ class Guard:
         self._hold = HoldTracker(
             hold_seconds=float(self.cfg["panic"]["holdMs"]) / 1000.0)
         self._videos = self._scan_videos()
+        self._maybe_promote()
 
     # ---------- 视频 ----------
     def _scan_videos(self) -> list[tuple[str, str]]:
@@ -131,6 +132,7 @@ class Guard:
     def _lock(self, tab_id, verdict) -> list[dict]:
         # 每次锁定都重新扫目录：用户可能在运行中新增/删除视频
         self._videos = self._scan_videos()
+        self._maybe_promote()
         if not self._videos:
             self.state = "error"
             self._log("error: videos 为空，拒绝锁定")
@@ -307,7 +309,24 @@ class Guard:
         if self.state == "lock":
             self.state = "idle"
 
+    def _maybe_promote(self) -> None:
+        """观察模式满 observeDays 天后自动转 enforce（规格 4.3）。"""
+        days = int(self.cfg.get("observeDays", 0) or 0)
+        if self.cfg.get("mode") != "observe" or days <= 0:
+            return
+        now = self._now()
+        started = float(self.ledger.state.get("observe_started_at", 0) or 0)
+        if started <= 0:
+            self.ledger.state["observe_started_at"] = now
+            self.ledger.save()
+            return
+        if now - started >= days * 86400:
+            self.cfg["mode"] = "enforce"
+            save_config(self.base, self.cfg)
+            self._log(f"observe period ended ({days}d), switching to enforce")
+
     def tick(self) -> list[dict]:
+        self._maybe_promote()
         out = self.drain()
         if self.state == "lock":
             out.extend(self._poll_player())

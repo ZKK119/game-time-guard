@@ -407,3 +407,20 @@ def test_start_watcher_uses_injected_factory(tmp_path):
     guard.start_watcher()
     assert started.get("yes") is True
     assert guard.watcher is not None
+
+
+def test_observe_mode_auto_promotes_after_n_days(tmp_path):
+    guard, _, clock = build(tmp_path, mode="observe")
+    assert guard.cfg["mode"] == "observe"
+    assert guard.ledger.state.get("observe_started_at") == clock["t"]
+    clock["t"] += 3 * 86400 + 1
+    guard.tick()
+    assert guard.cfg["mode"] == "enforce"
+    assert json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))["mode"] == "enforce"
+
+
+def test_observe_mode_does_not_promote_early(tmp_path):
+    guard, _, clock = build(tmp_path, mode="observe")
+    clock["t"] += 2 * 86400
+    guard.tick()
+    assert guard.cfg["mode"] == "observe"
