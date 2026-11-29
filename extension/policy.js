@@ -12,6 +12,16 @@ self.studyGuardBlockedUrl = function (base, info) {
     host: info.host || "",
     at: String(info.at || ""),
     reason: info.reason || "",
+    count: String(info.count || ""),
   });
   return base + "?" + q.toString();
+};
+
+// 管理员解锁组合键：Ctrl + Alt + Shift + U（纯函数，node 可测）
+self.studyGuardIsUnlockCombo = function (event) {
+  return Boolean(
+    event &&
+    event.ctrlKey && event.altKey && event.shiftKey &&
+    String(event.key).toLowerCase() === "u"
+  );
 };

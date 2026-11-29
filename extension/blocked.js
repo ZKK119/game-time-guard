@@ -3,13 +3,14 @@
   const $ = (id) => document.getElementById(id);
   const hasChrome = typeof chrome !== "undefined" && chrome.storage && chrome.storage.local;
 
+
   const REASON_TEXT = {
-    domain: "请求域名命中受限名单（策略 SG-GAME-RESTRICT）",
-    title: "页面标识命中受限关键词（策略 SG-GAME-RESTRICT）",
-    score: "页面运行特征判定为游戏内容（策略 SG-GAME-RESTRICT）",
+    domain: "请求域名命中受限名单（策略组 GAME-RESTRICT）",
+    title: "页面标识命中受限关键词（策略组 GAME-RESTRICT）",
+    score: "页面运行特征判定为游戏内容（策略组 GAME-RESTRICT）",
   };
 
-  // ---- 稳定伪编号：看起来像审计记录，且同一目标同一天一致 ----
+  // ---- 稳定伪编号：看起来像审计记录，同一目标同一天一致 ----
   function fnv1a(text) {
     let h = 0x811c9dc5;
     for (let i = 0; i < text.length; i += 1) {
@@ -35,9 +36,8 @@
   function policyId(host, at) {
     const d = new Date(Number(at) || Date.now());
     const day = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}`;
-    const a = fnv1a(`${host}|${day}`);
-    const b = fnv1a(`${day}|${host}|SG-GAME-RESTRICT`);
-    return `SG-${day}-${base36(a, 6)}-${base36(b, 6)}`;
+    return `SG-${day}-${base36(fnv1a(`${host}|${day}`), 6)}-` +
+           `${base36(fnv1a(`${day}|${host}|GAME-RESTRICT`), 6)}`;
   }
 
   function deviceId() {
@@ -52,6 +52,7 @@
       host: params.get("host") || "",
       at: params.get("at") || "",
       reason: params.get("reason") || "",
+      count: params.get("count") || "",
     };
     if (hasChrome) {
       try {
@@ -59,11 +60,12 @@
         if (lastBlock) info = { ...info, ...lastBlock };
       } catch (_) {}
     }
-    // 直接打开 file:// 预览时，Windows 会把 ?query 丢掉 —— 用示例数据保证预览真实
+    // 直接打开 file:// 预览时 Windows 会丢掉 ?query —— 用示例数据保证预览真实
     if (!hasChrome) {
       if (!info.host) info.host = "www.4399.com";
       if (!info.reason) info.reason = "domain";
       if (!info.at) info.at = "1764556800000";
+      if (!info.count) info.count = "3";
     }
     return info;
   }
@@ -76,13 +78,16 @@
     $("m-policy").textContent = policyId(host, at);
     $("m-time").textContent = fmtTime(at);
     $("m-host").textContent = host;
-    $("m-reason").textContent = REASON_TEXT[info.reason] || "命中本机受限策略（SG-GAME-RESTRICT）";
+    $("m-reason").textContent = REASON_TEXT[info.reason] ||
+      "命中本机受限策略（策略组 GAME-RESTRICT）";
+    $("m-count").textContent = info.count || "1";
     $("m-device").textContent = deviceId();
 
     if (hasChrome) {
       try {
-        $("m-ver").textContent = `v${chrome.runtime.getManifest().version}`;
-        $("m-ver2").textContent = `v${chrome.runtime.getManifest().version}`;
+        const ver = `v${chrome.runtime.getManifest().version}`;
+        $("m-ver").textContent = ver;
+        $("m-ver2").textContent = ver;
         const { passMinutes } = await chrome.storage.local.get(["passMinutes"]);
         if (passMinutes) {
           $("m-pass").textContent = passMinutes;
@@ -100,10 +105,28 @@
       back.addEventListener("click", () => { location.href = info.url; });
     }
 
+    // ---- 隐藏的管理员验证：默认不渲染，按 Ctrl+Alt+Shift+U 才出现 ----
     const form = $("form");
     const input = $("secret");
     const button = $("go");
     const msg = $("msg");
+
+    function reveal() {
+      if (!form.hidden) {
+        input.focus();
+        input.select();
+        return;
+      }
+      form.hidden = false;
+      input.focus();
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (self.studyGuardIsUnlockCombo(event)) {
+        event.preventDefault();
+        reveal();
+      }
+    }, true);
 
     async function submit(event) {
       if (event) event.preventDefault();
@@ -150,7 +173,6 @@
     }
 
     form.addEventListener("submit", submit);
-    input.focus();
   }
 
   init();

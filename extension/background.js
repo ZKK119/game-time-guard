@@ -74,7 +74,8 @@ function showBlocked(msg) {
   const url = tabUrls.get(msg.tabId) || "";
   let host = "";
   try { host = url ? new URL(url).hostname : ""; } catch (_) {}
-  const info = { url, host, at: Date.now(), reason: msg.reason || "" };
+  const info = { url, host, at: Date.now(), reason: msg.reason || "",
+                 count: msg.count || 0 };
   chrome.storage.local.set({ lastBlock: info });
   const page = self.studyGuardBlockedUrl(
     chrome.runtime.getURL("blocked.html"), info);

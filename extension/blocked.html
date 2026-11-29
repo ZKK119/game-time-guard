@@ -2,71 +2,77 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>访问已被设备策略阻止</title>
+<title>设备访问策略 · 已隔离</title>
 <link rel="stylesheet" href="blocked.css">
 </head>
 <body>
 <div class="shell">
   <header class="bar">
     <div class="mark" aria-hidden="true"><span></span></div>
-    <div class="title">设备安全策略</div>
-    <div class="state"><i></i>受限模式 · 已生效</div>
+    <div class="title">网络准入控制</div>
+    <div class="crumbs">策略组 <code>GAME-RESTRICT</code> / 设备隔离</div>
+    <div class="state"><i></i>隔离状态 · 生效中</div>
   </header>
 
   <main class="panel">
-    <div class="stop" aria-hidden="true">
-      <svg viewBox="0 0 48 48" role="img">
-        <circle cx="24" cy="24" r="22" fill="none" stroke="currentColor" stroke-width="2.5"/>
-        <path d="M15 33 L33 15" stroke="currentColor" stroke-width="3.2"/>
-      </svg>
+    <div class="head">
+      <div class="stop" aria-hidden="true">
+        <svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="21" fill="none"
+          stroke="currentColor" stroke-width="2.4"/><path d="M16 32 L32 16"
+          stroke="currentColor" stroke-width="3"/></svg>
+      </div>
+      <div>
+        <h1>该设备已被限制访问游戏类站点</h1>
+        <p class="sub">
+          访问控制策略检测到本设备多次访问游戏类网站，已按策略将其移入
+          <b>受限访问组</b>。本页面由本机策略代理显示，不是被访问网站的内容。
+        </p>
+      </div>
     </div>
-
-    <h1>访问已被本机策略阻止</h1>
-    <p class="sub">
-      该请求命中设备安全策略 <code>SG-GAME-RESTRICT</code>，已被本机拦截。
-      本页面由系统策略强制显示，<b>不是被访问网站的内容</b>。
-    </p>
 
     <table class="meta">
       <tbody>
-      <tr><th>策略编号</th><td><code id="m-policy">—</code></td></tr>
-      <tr><th>记录时间</th><td><code id="m-time">—</code></td></tr>
+      <tr><th>策略编号</th><td><code id="m-policy">—</code><span class="tag">GAME-RESTRICT</span></td></tr>
+      <tr><th>隔离时间</th><td><code id="m-time">—</code></td></tr>
       <tr><th>请求目标</th><td><code id="m-host">—</code></td></tr>
       <tr><th>判定依据</th><td><span id="m-reason">—</span></td></tr>
-      <tr><th>生效范围</th><td>本机全部浏览器 · 全部用户配置</td></tr>
-      <tr><th>限制策略</th><td>需管理员验证，单次解除 <span id="m-pass">30</span> 分钟</td></tr>
+      <tr><th>今日命中</th><td><b id="m-count">—</b> 次（本机日志）</td></tr>
+      <tr><th>限制范围</th><td>全部浏览器 · 全部用户配置</td></tr>
+      <tr><th>解除条件</th><td>需管理员验证，单次 <span id="m-pass">30</span> 分钟后重新隔离</td></tr>
       <tr><th>设备标识</th><td><code id="m-device">—</code></td></tr>
       <tr><th>策略版本</th><td><code id="m-ver">—</code></td></tr>
       </tbody>
     </table>
 
-    <form class="verify" id="form" autocomplete="off">
+    <form class="verify" id="form" autocomplete="off" hidden>
+      <div class="verify-head">管理员验证</div>
       <div class="field">
-        <label for="secret">管理员验证</label>
+        <label for="secret">管理口令</label>
         <input id="secret" type="password" placeholder="输入本机管理口令" autocomplete="new-password">
-        <button id="go" type="submit">解除限制</button>
+        <button id="go" type="submit">解除隔离</button>
       </div>
       <p class="msg" id="msg" role="status"></p>
     </form>
 
     <div class="ok" id="done" hidden>
-      <div class="ok-line"><span class="tick">✓</span> 限制已解除 <b id="m-min">30</b> 分钟</div>
-      <p>到期后再次访问将重新应用本策略。</p>
+      <div class="ok-line"><span class="tick">✓</span> 已解除隔离 <b id="m-min">30</b> 分钟</div>
+      <p>到期后再次命中策略将重新隔离。</p>
       <button id="back" type="button" class="link" hidden>返回原请求页面</button>
     </div>
   </main>
 
   <p class="legal">
-    本限制由设备管理员在本机设置并强制执行，不涉及任何游戏平台、网络服务商或监管部门，
-    也未向任何外部服务器上报本次访问。如认为该限制有误，请联系设备管理员。
+    本限制由设备管理员在本机设置并强制执行，不涉及任何游戏平台、网络服务商或政府机构，
+    也未向任何外部服务器上报访问记录。如认为该限制有误，请联系设备管理员。
   </p>
 
   <footer class="foot">
-    <span>SG-Policy / 本机安全策略</span>
-    <span>学习守护 StudyGuard <b id="m-ver2">—</b></span>
+    <span>SG-NAC / 本机访问控制</span>
+    <span>StudyGuard <b id="m-ver2">—</b></span>
     <span>本页数据仅保存在本机</span>
   </footer>
 </div>
+<script src="policy.js"></script>
 <script src="blocked.js"></script>
 </body>
 </html>

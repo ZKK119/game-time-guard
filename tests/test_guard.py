@@ -533,3 +533,15 @@ def test_page_mode_daemon_exits_when_browser_closes(tmp_path):
     guard.channel = channel
     assert guard.run() == 0
     assert any(m.get("type") == "block" for m in channel.sent)
+
+
+def test_page_mode_counts_hits_per_day(tmp_path):
+    guard, _, clock = build(tmp_path, block_mode="page")
+    first = guard.handle(report())
+    second = guard.handle(report())
+    assert first[0]["count"] == 1
+    assert second[0]["count"] == 2
+    assert second[0]["minutes"] == 20
+    clock["t"] += 86400
+    third = guard.handle(report())
+    assert third[0]["count"] == 1          # 跨天重新计数

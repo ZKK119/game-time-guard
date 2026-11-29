@@ -230,18 +230,33 @@ class Guard:
             out.append({"type": "block", "tabId": tab_id})
         return out
 
+    def _bump_hits(self) -> int:
+        """按天累计命中次数，供页面显示（数字必须是真的）。"""
+        today = time.strftime("%Y-%m-%d", time.localtime(self._now()))
+        hits = self.ledger.state.setdefault("hits", {"date": today, "count": 0})
+        if hits.get("date") != today:
+            hits["date"] = today
+            hits["count"] = 0
+        hits["count"] = int(hits.get("count", 0)) + 1
+        self.ledger.save()
+        return int(hits["count"])
+
     def _block_with_page(self, tab_id, verdict) -> list[dict]:
-        """页面模式：不播视频，只让扩展跳警示页并记住触发原因。"""
+        """页面模式：不播视频，只让扩展跳拦截页并记住触发原因。"""
         if not self._ensure_setup():
             return []
         self.state = "lock"
         self.current_video = None
         self.current_path = None
-        self._log(f"block(page) reason={verdict.reason} score={verdict.score}")
+        count = self._bump_hits()
+        self._log(f"block(page) reason={verdict.reason} score={verdict.score} "
+                  f"hits={count}")
         out: list[dict] = []
         if tab_id is not None:
             out.append({"type": "block", "tabId": tab_id,
-                        "reason": verdict.reason, "score": verdict.score})
+                        "reason": verdict.reason, "score": verdict.score,
+                        "count": count,
+                        "minutes": int(self.cfg["passMinutes"])})
         return out
 
     def _on_unlock(self, msg: dict) -> list[dict]:

@@ -67,3 +67,32 @@ def test_blocked_url_carries_host_and_reason():
     assert "host=www.4399.com" in out
     assert "reason=domain" in out
     assert "at=1733000000000" in out
+
+
+COMBO_JS = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { self: {}, URLSearchParams, URL };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const f = ctx.self.studyGuardIsUnlockCombo;
+console.log(JSON.stringify({
+  full:   f({ ctrlKey: true, altKey: true, shiftKey: true, key: 'U' }),
+  lower:  f({ ctrlKey: true, altKey: true, shiftKey: true, key: 'u' }),
+  noAlt:  f({ ctrlKey: true, altKey: false, shiftKey: true, key: 'u' }),
+  wrongKey: f({ ctrlKey: true, altKey: true, shiftKey: true, key: 'i' }),
+  plain:  f({ ctrlKey: false, altKey: false, shiftKey: false, key: 'u' })
+}));
+"""
+
+
+def test_unlock_combo_requires_all_three_modifiers():
+    if not NODE:
+        pytest.skip("node 不可用")
+    out = subprocess.run([NODE, "-e", COMBO_JS,
+                          str(ROOT / "extension" / "policy.js")],
+                         capture_output=True, text=True, check=True).stdout
+    r = json.loads(out)
+    assert r["full"] is True and r["lower"] is True
+    assert r["noAlt"] is False
+    assert r["wrongKey"] is False
+    assert r["plain"] is False
