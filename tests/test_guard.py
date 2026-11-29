@@ -17,6 +17,7 @@ class FakeChannel:
 
 class FakePlayer:
     instances = []
+    durations = {}
 
     def __init__(self, video, snapshot):
         self.video = video
@@ -35,7 +36,8 @@ class FakePlayer:
     def read_snapshot(self):
         if not self.started or self.stopped:
             return None
-        return {"pos": self.pos, "dur": 100.0, "speed": 1.0,
+        dur = FakePlayer.durations.get(Path(self.video).name, 100.0)
+        return {"pos": self.pos, "dur": dur, "speed": 1.0,
                 "pause": False, "eof": False, "loaded": True}
 
     def alive(self):
@@ -70,12 +72,15 @@ GAME_RULES = Rules(
 )
 
 
-def build(tmp_path: Path, mode="enforce", setup_fn=None, with_password=True):
+def build(tmp_path: Path, mode="enforce", setup_fn=None, with_password=True,
+          min_video_seconds=0, allowlist=None):
     base = tmp_path
     (base / "videos").mkdir(exist_ok=True)
     (base / "videos" / "a.mp4").write_bytes(b"x")
     cfg = {
         "mode": mode, "completeRatio": 0.95, "passMinutes": 20,
+        "minVideoSeconds": min_video_seconds,
+        "videoAllowlist": allowlist or [],
         "passDailyMaxMinutes": 120, "blockedHotkeys": ["ALT+F4"],
         "password_hash": hash_secret("hunter22") if with_password else "",
         "recovery_hash": hash_secret("AAAABBBBCCCCDDDD") if with_password else "",
@@ -233,7 +238,8 @@ def test_run_polls_without_incoming_messages(tmp_path):
     (tmp_path / "videos" / "a.mp4").write_bytes(b"x")
     (tmp_path / "config.json").write_text(json.dumps({
         "mode": "enforce", "passMinutes": 20, "passDailyMaxMinutes": 120,
-        "completeRatio": 0.95, "blockedHotkeys": ["ALT+F4"],
+        "completeRatio": 0.95, "minVideoSeconds": 0,
+        "videoAllowlist": [], "blockedHotkeys": ["ALT+F4"],
         "password_hash": hash_secret("hunter22"),
         "recovery_hash": hash_secret("AAAABBBBCCCCDDDD"),
     }), encoding="utf-8")
@@ -424,3 +430,40 @@ def test_observe_mode_does_not_promote_early(tmp_path):
     clock["t"] += 2 * 86400
     guard.tick()
     assert guard.cfg["mode"] == "observe"
+
+
+def test_short_video_is_skipped_and_next_is_used(tmp_path):
+    (tmp_path / "videos").mkdir(exist_ok=True)
+    (tmp_path / "videos" / "a_short.mp4").write_bytes(b"x")
+    (tmp_path / "videos" / "b_long.mp4").write_bytes(b"x")
+    FakePlayer.durations = {"a_short.mp4": 10.0, "b_long.mp4": 600.0}
+    guard, _, _ = build(tmp_path, min_video_seconds=300)
+    guard.handle(report())
+    assert guard.state == "lock"
+    assert guard.current_video == "b_long.mp4"
+    assert guard.ledger.state["video_meta"]["a_short.mp4"]["dur"] == 10.0
+
+
+def test_all_videos_too_short_means_error(tmp_path):
+    (tmp_path / "videos").mkdir(exist_ok=True)
+    (tmp_path / "videos" / "tiny.mp4").write_bytes(b"x")
+    FakePlayer.durations = {"tiny.mp4": 8.0}
+    guard, _, _ = build(tmp_path, min_video_seconds=300)
+    assert guard.handle(report()) == []
+    assert guard.state == "error"
+
+
+def test_allowlist_blocks_unlisted_videos(tmp_path):
+    (tmp_path / "videos").mkdir(exist_ok=True)
+    (tmp_path / "videos" / "approved.mp4").write_bytes(b"x")
+    (tmp_path / "videos" / "sneaky.mp4").write_bytes(b"x")
+    FakePlayer.durations = {"approved.mp4": 600.0, "sneaky.mp4": 600.0}
+    guard, _, _ = build(tmp_path, allowlist=["approved.mp4"])
+    guard.handle(report())
+    assert guard.current_video == "approved.mp4"
+
+
+def test_allowlist_with_nothing_matching_errors(tmp_path):
+    guard, _, _ = build(tmp_path, allowlist=["does-not-exist.mp4"])
+    assert guard.handle(report()) == []
+    assert guard.state == "error"

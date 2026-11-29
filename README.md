@@ -80,6 +80,8 @@ winget install --id shinchiro.mpv -e
 | `scoreThreshold` | 页面特征打分阈值，默认 40，容易被误判就调高 |
 | `passMinutes` | 过关后通行证时长，默认 20 分钟 |
 | `completeRatio` | 看多少算过关，默认 0.95 |
+| `minVideoSeconds` | 视频最短时长（秒），默认 300；短于它的一律跳过 |
+| `videoAllowlist` | 只允许播放列表里的视频；空数组 = 不限制（建议用 `tools/approve_videos.py --write` 生成） |
 | `blockedHotkeys` | 锁定期要吞掉的键 |
 | `panic.holdMs` | 紧急解锁需要按住多少毫秒 |
 
@@ -112,6 +114,26 @@ winget install --id shinchiro.mpv -e
 | 想彻底清掉 | 双击 `卸载.cmd`，再在 `edge://extensions` 移除扩展 |
 
 ---
+
+## 四·五、防「塞短视频」的两道闸
+
+孩子如果发现 `videos\` 可以直接写，最容易的绕法是丢一个 10 秒的短片进去 —— 因为程序优先放「没看过的视频」。
+现在有两道闸：
+
+1. **最短时长**：`minVideoSeconds`（默认 300 秒）。视频播起来后会读到真实时长，短于此值立刻跳过并换下一个；
+   全部候选都太短 → 解锁（宁可放过，不可锁死）。
+2. **白名单**：`videoAllowlist` 非空时，只有列表里的文件会被播放。
+
+维护白名单：
+
+```bat
+python toolspprove_videos.py          :: 只看当前清单和已知时长
+python toolspprove_videos.py --write  :: 写入白名单
+```
+
+加完新视频后重跑一次 `--write` 即可。
+
+> 注意：白名单是路径级，不防「把白名单里的文件内容换成别的视频」——后者由最短时长拦住。
 
 ## 五、已知限制
 

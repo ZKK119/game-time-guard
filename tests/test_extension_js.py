@@ -1,0 +1,46 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+NODE = shutil.which("node")
+
+POLICY_JS = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { self: {} };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const f = ctx.self.studyGuardShouldSample;
+console.log(JSON.stringify({
+  same_fresh:      f('a', 'a', 1000, 0),
+  url_changed:     f('b', 'a', 1000, 0),
+  interval_reached:f('a', 'a', 7000, 1000),
+  interval_short:  f('a', 'a', 6999, 1000)
+}));
+"""
+
+
+@pytest.fixture(scope="module")
+def policy():
+    if not NODE:
+        pytest.skip("node 不可用")
+    out = subprocess.run([NODE, "-e", POLICY_JS, str(ROOT / "extension" / "policy.js")],
+                         capture_output=True, text=True, check=True)
+    return json.loads(out.stdout)
+
+
+def test_url_change_triggers_immediate_sample(policy):
+    assert policy["url_changed"] is True
+
+
+def test_same_url_does_not_resample_within_interval(policy):
+    assert policy["same_fresh"] is False
+    assert policy["interval_short"] is False
+
+
+def test_same_url_resamples_after_interval(policy):
+    """回归：特征只在 URL 变化时采一次，慢加载的游戏会永久漏判。"""
+    assert policy["interval_reached"] is True

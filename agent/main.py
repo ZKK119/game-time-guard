@@ -112,6 +112,28 @@ class Guard:
         return self._lock(msg.get("tabId"), verdict)
 
     # ---------- 锁定 ----------
+    def _available_videos(self) -> list[tuple[str, str]]:
+        """按白名单与已知时长过滤候选视频。"""
+        allow = set(self.cfg.get("videoAllowlist") or [])
+        min_seconds = float(self.cfg.get("minVideoSeconds") or 0)
+        meta = self.ledger.state.get("video_meta", {})
+        out = []
+        for vid, path in self._videos:
+            if allow and vid not in allow:
+                continue
+            known = (meta.get(vid) or {}).get("dur")
+            if min_seconds and known is not None and 0 < known < min_seconds:
+                continue
+            out.append((vid, path))
+        return out
+
+    def _remember_duration(self, video_id: str, dur: float) -> None:
+        if not dur or dur <= 0:
+            return
+        meta = self.ledger.state.setdefault("video_meta", {})
+        meta[video_id] = {"dur": round(float(dur), 3)}
+        self.ledger.save()
+
     def _ensure_setup(self) -> bool:
         if self.cfg.get("password_hash"):
             return True
@@ -139,31 +161,58 @@ class Guard:
             return []
         if not self._ensure_setup():
             return []
-        video_id = self.ledger.pick_video(self._videos)
-        if video_id is None:
+        candidates = self._available_videos()
+        if not candidates:
             self.state = "error"
+            self._log("error: 没有可用视频（被白名单或最短时长过滤后为空）")
             return []
-        path = dict(self._videos).get(video_id)
+
+        min_seconds = float(self.cfg.get("minVideoSeconds") or 0)
+        # 用户可能刚删过 state/；Lua 脚本不会建目录，必须这里建
+        self._snapshot.parent.mkdir(parents=True, exist_ok=True)
+
+        chosen = None
+        remaining = list(candidates)
+        while remaining:
+            video_id = self.ledger.pick_video(remaining)
+            if video_id is None:
+                break
+            path = dict(remaining)[video_id]
+            player = self._player_factory(Path(path), self._snapshot)
+            if not player.ensure():
+                player.stop()
+                self._log(f"player failed for {video_id}, trying next")
+                remaining = [c for c in remaining if c[0] != video_id]
+                continue
+            snap = player.read_snapshot() or {}
+            dur = float(snap.get("dur") or 0)
+            self._remember_duration(video_id, dur)
+            if min_seconds and 0 < dur < min_seconds:
+                player.stop()
+                self._log(f"skip short video {video_id} dur={dur:.1f}s < {min_seconds:.0f}s")
+                remaining = [c for c in remaining if c[0] != video_id]
+                continue
+            chosen = (video_id, path, player, snap)
+            break
+
+        if chosen is None:
+            self.state = "error"
+            self._log("error: 所有候选视频都不可用，已解锁（宁可放过不可锁死）")
+            return []
+
+        video_id, path, player, snap = chosen
+        self.player = player
         self.current_video = video_id
         self.current_path = path
         self._violations = 0
         self._relaunch = 0
         self._last_poll = 0.0
         self._last_sample_at = 0.0
-        # 用户可能刚删过 state/；Lua 脚本不会建目录，必须这里建
-        self._snapshot.parent.mkdir(parents=True, exist_ok=True)
         self._last_snapshot_at = self._now()
-        self.player = self._player_factory(Path(path), self._snapshot)
-        if not self.player.ensure():
-            self.state = "error"
-            self.player = None
-            self._log("error: mpv 连续拉起失败，已解锁")
-            return []
         # ensure() 期间视频已经在播（首帧加载约 1-2 秒）。这段真实播放进度必须计入基线，
         # 否则第一次采样会表现为「从 0 跳到 2.x」，被防作弊逻辑误判为跳变。
         baseline = 0.0
-        snap = self.player.read_snapshot()
-        if snap and snap.get("pos", -1) >= 0:
+        if snap.get("pos", -1) >= 0:
             baseline = float(snap["pos"])
             state = self.ledger.video_state(video_id)
             state["watched"] = baseline
@@ -172,7 +221,8 @@ class Guard:
         self.hotkeys = self._hotkey_factory(set(self.cfg["blockedHotkeys"]))
         self.hotkeys.install()
         self.state = "lock"
-        self._log(f"lock video={video_id} reason={verdict.reason} baseline={baseline:.2f}")
+        self._log(f"lock video={video_id} reason={verdict.reason} "
+                  f"dur={float(snap.get('dur') or 0):.1f} baseline={baseline:.2f}")
         out: list[dict] = []
         if tab_id is not None:
             out.append({"type": "block", "tabId": tab_id})

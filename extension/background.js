@@ -1,4 +1,4 @@
-importScripts("probe.js");
+importScripts("probe.js", "policy.js");
 
 const HOST = "com.studyguard.host";
 const RECONNECT_MIN = 1000;
@@ -10,6 +10,7 @@ let backoff = RECONNECT_MIN;
 let failures = 0;
 let reporting = false;
 let lastReportKey = "";
+let lastSampleAt = 0;
 
 function badge(text, color) {
   try {
@@ -89,7 +90,14 @@ async function reportOnce() {
     const tab = await activeTab();
     if (!tab || !tab.url || !/^https?:/.test(tab.url)) return;
     const key = `${tab.id}|${tab.url}`;
-    const features = key === lastReportKey ? null : await sample(tab);
+    const now = Date.now();
+    // 关键：不能只在 URL 变化时采样。慢加载的游戏第一次采样帧率/画布还没起来，
+    // 之后同一 URL 不再采样就会永久漏判。所以同一 URL 也按间隔重采。
+    let features = null;
+    if (self.studyGuardShouldSample(key, lastReportKey, now, lastSampleAt)) {
+      features = await sample(tab);
+      lastSampleAt = now;
+    }
     lastReportKey = key;
     port.postMessage({
       type: "report",
@@ -108,12 +116,14 @@ setInterval(reportOnce, REPORT_INTERVAL_MS);
 
 chrome.tabs.onActivated.addListener(() => {
   lastReportKey = "";
+  lastSampleAt = 0;
   reportOnce();
 });
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status === "complete" && tab.active) {
     lastReportKey = "";
+    lastSampleAt = 0;
     reportOnce();
   }
 });

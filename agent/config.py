@@ -14,6 +14,8 @@ DEFAULTS: dict[str, Any] = {
     "passMinutes": 20,
     "passDailyMaxMinutes": 120,
     "completeRatio": 0.95,
+    "minVideoSeconds": 300,
+    "videoAllowlist": [],
     "port": 0,
     "blockedHotkeys": [
         "ALT+F4", "ALT+TAB", "ALT+ESC", "WIN", "WIN+D",
