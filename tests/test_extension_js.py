@@ -28,7 +28,8 @@ def policy():
     if not NODE:
         pytest.skip("node 不可用")
     out = subprocess.run([NODE, "-e", POLICY_JS, str(ROOT / "extension" / "policy.js")],
-                         capture_output=True, text=True, check=True)
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", check=True)
     return json.loads(out.stdout)
 
 
@@ -62,7 +63,8 @@ def test_blocked_url_carries_host_and_reason():
         pytest.skip("node 不可用")
     out = subprocess.run([NODE, "-e", BLOCKED_URL_JS,
                           str(ROOT / "extension" / "policy.js")],
-                         capture_output=True, text=True, check=True).stdout.strip()
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", check=True).stdout.strip()
     assert out.startswith("chrome-extension://abc/blocked.html?")
     assert "host=www.4399.com" in out
     assert "reason=domain" in out
@@ -90,7 +92,8 @@ def test_unlock_combo_requires_all_three_modifiers():
         pytest.skip("node 不可用")
     out = subprocess.run([NODE, "-e", COMBO_JS,
                           str(ROOT / "extension" / "policy.js")],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", check=True).stdout
     r = json.loads(out)
     assert r["full"] is True and r["lower"] is True
     assert r["noAlt"] is False
@@ -121,7 +124,8 @@ def test_study_host_matching_rejects_lookalikes():
         pytest.skip("node 不可用")
     out = subprocess.run([NODE, "-e", STUDY_HOST_JS,
                           str(ROOT / "extension" / "policy.js")],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", check=True).stdout
     r = json.loads(out)
     assert r["exact"] and r["sub"] and r["parent"]
     assert r["evil"] is False      # 域名后缀伪装不能算
