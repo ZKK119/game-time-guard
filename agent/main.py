@@ -86,16 +86,16 @@ class Guard:
         if kind == "hello":
             return [{"type": "hello", "mode": self.cfg["mode"],
                      "state": self.state,
-                     "studyDomains": list(self.cfg.get("studyDomains") or []),
-                     "dailyStudyMinutes": int(self.cfg.get("dailyStudyMinutes") or 0),
-                     "studySeconds": self._study_seconds(),
-                     "quotaMet": self._study_quota_met()}]
+                     "blockMode": self.cfg.get("blockMode", "page"),
+                     "dailyGameMinutes": int(self.cfg.get("dailyGameMinutes") or 0),
+                     "playSeconds": self._play_seconds(),
+                     "quotaMet": self._play_quota_met()}]
         if kind == "report":
             return self._on_report(msg)
         if kind == "unlock":
             return self._on_unlock(msg)
-        if kind == "studyTick":
-            return self._on_study_tick(msg)
+        if kind == "playTick":
+            return self._on_play_tick(msg)
         if kind == "status":
             return [{"type": "status", "state": self.state,
                      "passRemaining": self.ledger.pass_remaining()}]
@@ -115,8 +115,12 @@ class Guard:
             return []
         if not verdict.is_game:
             return []
-        if self._study_quota_met():
-            return []          # 今日学习已达标，游戏放行
+        # 今日游戏时长还有剩余 -> 放行，并告诉扩展"可以开始计时"
+        # （视频模式不走这套额度，仍按看视频判定）
+        if self.cfg.get("blockMode", "page") != "video" and not self._play_quota_met():
+            return [{"type": "verdict", "tabId": msg.get("tabId"),
+                     "decision": "allow", "reason": verdict.reason,
+                     "remainingSeconds": int(max(0, self._play_remaining()) // 1000)}]
         return self._lock(msg.get("tabId"), verdict)
 
     # ---------- 锁定 ----------
@@ -242,32 +246,52 @@ class Guard:
     def _today(self) -> str:
         return time.strftime("%Y-%m-%d", time.localtime(self._now()))
 
-    def _study_seconds(self) -> float:
-        st = self.ledger.state.get("study") or {}
+    def _play_seconds(self) -> float:
+        st = self.ledger.state.get("play") or {}
         if st.get("date") != self._today():
             return 0.0
         return float(st.get("seconds", 0.0))
 
-    def _study_quota_met(self) -> bool:
-        need = int(self.cfg.get("dailyStudyMinutes") or 0) * 60
+    def _play_bonus_seconds(self) -> float:
+        st = self.ledger.state.get("play") or {}
+        if st.get("date") != self._today():
+            return 0.0
+        return float(st.get("bonusSeconds", 0.0))
+
+    def _play_quota_seconds(self) -> float:
+        base = max(0, int(self.cfg.get("dailyGameMinutes") or 0)) * 60.0
+        return max(0.0, base + self._play_bonus_seconds())
+
+    def _play_remaining(self) -> float:
+        return max(0.0, (self._play_quota_seconds() - self._play_seconds()) * 1000.0)
+
+    def _play_quota_met(self) -> bool:
+        need = self._play_quota_seconds()
         if need <= 0:
             return False
-        return self._study_seconds() >= need
+        return self._play_seconds() >= need
 
-    def _on_study_tick(self, msg: dict) -> list[dict]:
-        """扩展每 30 秒上报一次有效学习时长。单次上限 90 秒，防伪造。"""
+    def _on_play_tick(self, msg: dict) -> list[dict]:
+        """扩展每 30 秒上报一次实际游戏时长。单次上限 90 秒，防伪造。"""
         seconds = float(msg.get("seconds") or 0)
         seconds = max(0.0, min(seconds, 90.0))
         today = self._today()
-        st = self.ledger.state.setdefault("study", {"date": today, "seconds": 0.0})
+        st = self.ledger.state.setdefault("play", {"date": today,
+                                                   "seconds": 0.0,
+                                                   "bonusSeconds": 0.0})
         if st.get("date") != today:
             st["date"] = today
             st["seconds"] = 0.0
-        st["seconds"] = float(st.get("seconds", 0.0)) + seconds
+            st["bonusSeconds"] = 0.0
+        # 不允许超出当日额度，记录要精确
+        st["seconds"] = min(self._play_quota_seconds(),
+                            float(st.get("seconds", 0.0)) + seconds)
         self.ledger.save()
-        return [{"type": "study", "seconds": st["seconds"],
-                 "goalSeconds": int(self.cfg.get("dailyStudyMinutes") or 0) * 60,
-                 "quotaMet": self._study_quota_met()}]
+        met = self._play_quota_met()
+        return [{"type": "play", "seconds": st["seconds"],
+                 "goalSeconds": self._play_quota_seconds(),
+                 "quotaMet": met,
+                 "remainingSeconds": int(self._play_remaining() // 1000)}]
 
     def _bump_hits(self) -> int:
         """按天累计命中次数，供页面显示（数字必须是真的）。"""
@@ -280,7 +304,7 @@ class Guard:
         self.ledger.save()
         return int(hits["count"])
 
-    BLOCK_ACTIONS = ("page", "blank", "study", "close")
+    BLOCK_ACTIONS = ("page", "blank", "close")
 
     def _block_with_page(self, tab_id, verdict) -> list[dict]:
         """非视频模式：把动作下发给扩展（警示页 / 空白 / 学习站 / 关闭标签）。"""
@@ -299,7 +323,7 @@ class Guard:
         if tab_id is not None:
             out.append({"type": "block", "tabId": tab_id,
                         "action": action,
-                        "studyUrl": self.cfg.get("studyUrl") or "",
+
                         "reason": verdict.reason, "score": verdict.score,
                         "count": count,
                         "minutes": int(self.cfg["passMinutes"])})
@@ -322,12 +346,25 @@ class Guard:
         if action == "quit":
             self.exit_requested = True
             return [{"type": "unlocked", "action": action}]
-        # 页面模式的核心：口令解锁 = 发一张通行证
-        info = self.ledger.grant_pass(int(self.cfg["passMinutes"]))
-        self.state = "pass"
-        self._log(f"unlock granted pass minutes={info['minutes']}")
+        # 口令解锁 = 给今天追加游戏额度（而不是开一个时间窗）
+        minutes = int(self.cfg["passMinutes"])
+        today = self._today()
+        st = self.ledger.state.setdefault("play", {"date": today,
+                                                   "seconds": 0.0,
+                                                   "bonusSeconds": 0.0})
+        st.setdefault("bonusSeconds", 0.0)
+        if st.get("date") != today:
+            st["date"] = today
+            st["seconds"] = 0.0
+            st["bonusSeconds"] = 0.0
+        st["bonusSeconds"] = float(st["bonusSeconds"]) + minutes * 60.0
+        self.ledger.save()
+        self.state = "idle"
+        self._log(f"unlock: +{minutes}min quota, "
+                  f"remaining={int(self._play_remaining() // 1000)}s")
         return [{"type": "unlocked", "action": action,
-                 "minutes": info["minutes"]}]
+                 "minutes": minutes,
+                 "remainingSeconds": int(self._play_remaining() // 1000)}]
 
     # ---------- 进度 ----------
     def on_foreground(self, info) -> None:

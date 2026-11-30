@@ -38,7 +38,7 @@
       <tr><th>判定依据</th><td><span id="m-reason">—</span></td></tr>
       <tr><th>今日命中</th><td><b id="m-count">—</b> 次（本机日志）</td></tr>
       <tr><th>限制范围</th><td>全部浏览器 · 全部用户配置</td></tr>
-      <tr><th>解除条件</th><td>需管理员验证，单次 <span id="m-pass">30</span> 分钟后重新隔离</td></tr>
+      <tr><th>解除条件</th><td>今日额度已用完；管理员验证可追加 <span id="m-pass">30</span> 分钟</td></tr>
       <tr><th>设备标识</th><td><code id="m-device">—</code></td></tr>
       <tr><th>策略版本</th><td><code id="m-ver">—</code></td></tr>
       </tbody>
@@ -55,8 +55,8 @@
     </form>
 
     <div class="ok" id="done" hidden>
-      <div class="ok-line"><span class="tick">✓</span> 已解除隔离 <b id="m-min">30</b> 分钟</div>
-      <p>到期后再次命中策略将重新隔离。</p>
+      <div class="ok-line"><span class="tick">✓</span> 已追加 <b id="m-min">30</b> 分钟额度</div>
+      <p>额度用完后会再次隔离。</p>
       <button id="back" type="button" class="link" hidden>返回原请求页面</button>
     </div>
   </main>

@@ -1,7 +1,7 @@
 const stateEl = document.getElementById("state");
 const passEl = document.getElementById("pass");
 const errEl = document.getElementById("err");
-const studyEl = document.getElementById("study");
+const playEl = document.getElementById("play");
 
 chrome.storage.local.get(["studySeconds", "studyGoalMinutes", "quotaMet"],
   (data) => {

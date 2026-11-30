@@ -4,7 +4,7 @@ const HOST = "com.studyguard.host";
 const RECONNECT_MIN = 1000;
 const RECONNECT_MAX = 30000;
 const REPORT_INTERVAL_MS = 2000;
-const STUDY_TICK_MS = 30000;      // 每 30 秒结算一次有效学习时长
+const PLAY_TICK_MS = 30000;       // 每 30 秒结算一次游戏时长
 const IDLE_SECONDS = 120;         // 空闲超过 2 分钟不计时
 
 let port = null;
@@ -16,7 +16,8 @@ let lastSampleAt = 0;
 const tabUrls = new Map();
 const pendingUnlocks = new Map();
 
-let study = { domains: [], goalMinutes: 0, seconds: 0, quotaMet: false };
+let play = { goalMinutes: 0, seconds: 0, quotaMet: false };
+const allowedTabs = new Map();   // tabId -> 被判定为"允许游戏"时的 URL
 let idleState = "active";
 
 function badge(text, color) {
@@ -62,31 +63,42 @@ function onHostMessage(msg) {
   failures = 0;
   badge("");
   if (msg.type === "hello") {
-    study = {
-      domains: msg.studyDomains || [],
-      goalMinutes: msg.dailyStudyMinutes || 0,
-      seconds: msg.studySeconds || 0,
+    play = {
+      goalMinutes: msg.dailyGameMinutes || 0,
+      seconds: msg.playSeconds || 0,
       quotaMet: Boolean(msg.quotaMet),
     };
     chrome.storage.local.set({
       lastState: msg.state || "", mode: msg.mode || "",
-      studySeconds: study.seconds, studyGoalMinutes: study.goalMinutes,
-      quotaMet: study.quotaMet,
+      playSeconds: play.seconds, playGoalMinutes: play.goalMinutes,
+      quotaMet: play.quotaMet, blockMode: msg.blockMode || "page",
     });
   }
-  if (msg.type === "study") {
-    study.seconds = msg.seconds || 0;
-    study.quotaMet = Boolean(msg.quotaMet);
+  if (msg.type === "verdict") {
+    const tabId = msg.tabId;
+    if (typeof tabId === "number") {
+      if (msg.decision === "allow") {
+        allowedTabs.set(tabId, tabUrls.get(tabId) || "");
+      } else {
+        allowedTabs.delete(tabId);
+      }
+    }
+  }
+  if (msg.type === "play") {
+    play.seconds = msg.seconds || 0;
+    play.quotaMet = Boolean(msg.quotaMet);
     chrome.storage.local.set({
-      studySeconds: study.seconds, quotaMet: study.quotaMet,
-      studyGoalMinutes: msg.goalSeconds ? Math.round(msg.goalSeconds / 60)
-                                        : study.goalMinutes,
+      playSeconds: play.seconds, quotaMet: play.quotaMet,
+      playRemainingSeconds: msg.remainingSeconds || 0,
+      playGoalMinutes: msg.goalSeconds ? Math.round(msg.goalSeconds / 60)
+                                       : play.goalMinutes,
     });
   }
   if (msg.type === "status") {
     chrome.storage.local.set({ lastState: msg.state || "", mode: msg.mode || "" });
   }
   if (msg.type === "block" && typeof msg.tabId === "number") {
+    allowedTabs.delete(msg.tabId);
     applyBlock(msg);
   }
   if (msg.type === "unlocked" || msg.type === "unlock-failed") {
@@ -107,14 +119,6 @@ function applyBlock(msg) {
     }
     if (action === "blank") {
       chrome.tabs.update(tabId, { url: "about:blank" });
-      return;
-    }
-    if (action === "study") {
-      const url = msg.studyUrl || "https://basic.smartedu.cn/";
-      chrome.storage.local.set({ lastBlock: {
-        url: tabUrls.get(tabId) || "", host: "", at: Date.now(),
-        reason: msg.reason || "", count: msg.count || 0 } });
-      chrome.tabs.update(tabId, { url });
       return;
     }
   } catch (_) {
@@ -216,9 +220,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;                      // 异步回复
 });
 
-// ---------- 每日学习时长（四个条件同时满足才计时） ----------
-async function studyTick() {
-  if (!port || study.quotaMet || !study.domains.length) return;
+// ---------- 游戏时长计时（只有"被放行的游戏页 + 前台 + 不空闲"才计时） ----------
+async function playTick() {
+  if (!port || play.quotaMet || !allowedTabs.size) return;
   if (idleState !== "active") return;                     // 空闲/锁屏不计时
   try {
     const win = await chrome.windows.getLastFocused({ populate: false });
@@ -228,10 +232,9 @@ async function studyTick() {
   }
   const tab = await activeTab();
   if (!tab || !tab.url || !/^https?:/.test(tab.url)) return;
-  let host = "";
-  try { host = new URL(tab.url).hostname; } catch (_) { return; }
-  if (!self.studyGuardIsStudyHost(host, study.domains)) return;   // 不是学习站不计时
-  port.postMessage({ type: "studyTick", seconds: STUDY_TICK_MS / 1000 });
+  if (!allowedTabs.has(tab.id)) return;                   // 不是被放行的游戏页
+  if (allowedTabs.get(tab.id) !== tab.url) return;        // 页面已跳走，重新判定
+  port.postMessage({ type: "playTick", seconds: PLAY_TICK_MS / 1000 });
 }
 
 try {
@@ -242,7 +245,7 @@ try {
 
 connect();
 setInterval(reportOnce, REPORT_INTERVAL_MS);
-setInterval(studyTick, STUDY_TICK_MS);
+setInterval(playTick, PLAY_TICK_MS);
 
 chrome.tabs.onActivated.addListener(() => {
   lastReportKey = "";

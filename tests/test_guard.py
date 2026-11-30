@@ -183,7 +183,7 @@ def test_unlock_with_password_releases_lock(tmp_path):
     out = guard.handle({"type": "unlock", "secret": "hunter22",
                         "action": "release"})
     assert out[0]["type"] == "unlocked"
-    assert guard.state == "pass"          # 解锁即发通行证
+    assert guard.state == "idle"
 
 
 def test_unlock_with_wrong_password_stays_locked(tmp_path):
@@ -353,7 +353,7 @@ def test_panic_hold_unlocks_with_password(tmp_path):
     for _ in range(6):
         clock["t"] += 1
         guard.tick()
-    assert guard.state == "pass"
+    assert guard.state == "idle"
 
 
 def test_panic_with_wrong_password_keeps_lock(tmp_path):
@@ -470,48 +470,120 @@ def test_allowlist_with_nothing_matching_errors(tmp_path):
     assert guard.state == "error"
 
 
-# ---------------- 页面模式（blockMode = "page"） ----------------
+# ---------------- 页面模式 + 游戏时长额度 ----------------
 
-def test_page_mode_blocks_without_any_player(tmp_path):
+def use_quota(guard, seconds, bonus=0.0):
+    guard.ledger.state["play"] = {"date": guard._today(),
+                                  "seconds": float(seconds),
+                                  "bonusSeconds": float(bonus)}
+    guard.ledger.save()
+
+
+def test_quota_available_allows_game_and_tells_extension(tmp_path):
     FakePlayer.instances.clear()
     guard, _, _ = build(tmp_path, block_mode="page")
     out = guard.handle(report())
-    assert out and out[0]["type"] == "block"
-    assert out[0]["tabId"] == 7
+    assert out and out[0]["type"] == "verdict"
+    assert out[0]["decision"] == "allow"
+    assert out[0]["remainingSeconds"] == 60 * 60
+    assert guard.state == "idle"              # 没锁定，不需要播放器
+    assert FakePlayer.instances == []
+
+
+def test_quota_used_blocks_with_action(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60)                  # 60 分钟用完
+    out = guard.handle(report())
+    assert out[0]["type"] == "block"
+    assert out[0]["action"] == "page"
     assert out[0]["reason"] == "domain"
-    assert guard.state == "lock"
-    assert guard.player is None
-    assert FakePlayer.instances == []          # 完全不启动 mpv
 
 
-def test_page_mode_does_not_need_videos(tmp_path):
+def test_page_mode_block_needs_no_videos(tmp_path):
     guard, _, _ = build(tmp_path, block_mode="page")
     for path in (tmp_path / "videos").iterdir():
         path.unlink()
-    out = guard.handle(report())
-    assert out and out[0]["type"] == "block"   # 没有视频也照拦
+    use_quota(guard, 60 * 60)
+    assert guard.handle(report())[0]["type"] == "block"
 
 
-def test_page_mode_unlock_grants_pass_minutes(tmp_path):
+def test_play_tick_accumulates_with_clamp(tmp_path):
     guard, _, _ = build(tmp_path, block_mode="page")
-    guard.handle(report())
+    guard.handle({"type": "playTick", "seconds": 30})
+    guard.handle({"type": "playTick", "seconds": 30})
+    assert guard._play_seconds() == 60
+    guard.handle({"type": "playTick", "seconds": 9999})    # 伪造超长上报
+    assert guard._play_seconds() == 150                      # 9999 被截成 90
+
+
+def test_play_tick_never_exceeds_quota(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60 - 10)             # 只剩 10 秒
+    guard.handle({"type": "playTick", "seconds": 30})
+    assert guard._play_seconds() == 60 * 60    # 不许超额度
+
+
+def test_play_tick_resets_on_new_day(tmp_path):
+    guard, _, clock = build(tmp_path, block_mode="page")
+    guard.handle({"type": "playTick", "seconds": 30})
+    clock["t"] += 86400
+    assert guard._play_seconds() == 0
+
+
+def test_unlock_adds_bonus_quota(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60)
+    assert guard.handle(report())[0]["type"] == "block"
+    guard.handle(report())                      # 进入 lock
     out = guard.handle({"type": "unlock", "secret": "hunter22",
                         "action": "release"})
     assert out[0]["type"] == "unlocked"
     assert out[0]["minutes"] == 20
-    assert guard.state == "pass"
-    # 通行证期内再开游戏不再拦
-    assert guard.handle(report()) == []
+    # 额度被追加，游戏重新放行
+    assert guard.handle(report())[0]["decision"] == "allow"
 
 
-def test_page_mode_wrong_password_keeps_blocking(tmp_path):
+def test_unlock_with_wrong_password_stays_locked(tmp_path):
     guard, _, _ = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60)
     guard.handle(report())
-    out = guard.handle({"type": "unlock", "secret": "nope",
-                        "action": "release"})
+    out = guard.handle({"type": "unlock", "secret": "nope", "action": "release"})
     assert out[0]["type"] == "unlock-failed"
-    assert guard.state == "lock"
-    assert guard.handle(report())[0]["type"] == "block"
+
+
+def test_block_action_blank(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="blank")
+    use_quota(guard, 60 * 60)
+    assert guard.handle(report())[0]["action"] == "blank"
+
+
+def test_block_action_close(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="close")
+    use_quota(guard, 60 * 60)
+    assert guard.handle(report())[0]["action"] == "close"
+
+
+def test_hello_reports_play_state(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle({"type": "playTick", "seconds": 60})
+    hello = guard.handle({"type": "hello"})[0]
+    assert hello["playSeconds"] == 60
+    assert hello["dailyGameMinutes"] == 60
+    assert hello["quotaMet"] is False
+    assert hello["blockMode"] == "page"
+
+
+def test_page_mode_counts_hits_per_day(tmp_path):
+    guard, _, clock = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60)
+    first = guard.handle(report())
+    second = guard.handle(report())
+    assert first[0]["count"] == 1
+    assert second[0]["count"] == 2
+    clock["t"] += 86400
+    use_quota(guard, 60 * 60)          # 新的一天：额度重置，再玩完才会拦
+    third = guard.handle(report())
+    assert third[0]["count"] == 1
 
 
 def test_page_mode_daemon_exits_when_browser_closes(tmp_path):
@@ -529,82 +601,8 @@ def test_page_mode_daemon_exits_when_browser_closes(tmp_path):
             self.sent.append(obj)
 
     guard, _, _ = build(tmp_path, block_mode="page")
+    use_quota(guard, 60 * 60)
     channel = CloseChannel()
     guard.channel = channel
     assert guard.run() == 0
     assert any(m.get("type") == "block" for m in channel.sent)
-
-
-def test_page_mode_counts_hits_per_day(tmp_path):
-    guard, _, clock = build(tmp_path, block_mode="page")
-    first = guard.handle(report())
-    second = guard.handle(report())
-    assert first[0]["count"] == 1
-    assert second[0]["count"] == 2
-    assert second[0]["minutes"] == 20
-    clock["t"] += 86400
-    third = guard.handle(report())
-    assert third[0]["count"] == 1          # 跨天重新计数
-
-
-# ---------------- 每日学习时长 + 动作路由 ----------------
-
-def test_study_tick_accumulates_with_clamp(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="page")
-    guard.handle({"type": "studyTick", "seconds": 30})
-    guard.handle({"type": "studyTick", "seconds": 30})
-    assert guard._study_seconds() == 60
-    guard.handle({"type": "studyTick", "seconds": 9999})   # 伪造超长上报
-    assert guard._study_seconds() == 150                     # 9999 被截成 90，累计 60+90
-
-
-def test_study_tick_resets_on_new_day(tmp_path):
-    guard, _, clock = build(tmp_path, block_mode="page")
-    guard.handle({"type": "studyTick", "seconds": 30})
-    clock["t"] += 86400
-    assert guard._study_seconds() == 0
-
-
-def test_quota_met_allows_games(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="blank")
-    for _ in range(240):                      # 240 × 30s = 120 分钟
-        guard.handle({"type": "studyTick", "seconds": 30})
-    assert guard._study_quota_met()
-    assert guard.handle(report()) == []       # 达标后不再拦
-    assert guard.state != "lock"
-
-
-def test_quota_not_met_blocks(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="blank")
-    guard.handle({"type": "studyTick", "seconds": 30})
-    out = guard.handle(report())
-    assert out[0]["type"] == "block"
-
-
-def test_block_action_blank(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="blank")
-    out = guard.handle(report())
-    assert out[0]["action"] == "blank"
-
-
-def test_block_action_study_carries_url(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="study")
-    guard.cfg["studyUrl"] = "https://basic.smartedu.cn/"
-    out = guard.handle(report())
-    assert out[0]["action"] == "study"
-    assert out[0]["studyUrl"] == "https://basic.smartedu.cn/"
-
-
-def test_block_action_close(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="close")
-    assert guard.handle(report())[0]["action"] == "close"
-
-
-def test_hello_reports_study_state(tmp_path):
-    guard, _, _ = build(tmp_path, block_mode="page")
-    guard.handle({"type": "studyTick", "seconds": 60})
-    hello = guard.handle({"type": "hello"})[0]
-    assert hello["studySeconds"] == 60
-    assert hello["dailyStudyMinutes"] == 120
-    assert hello["quotaMet"] is False
-    assert "basic.smartedu.cn" in hello["studyDomains"]
