@@ -14,7 +14,14 @@
   }
 
   function windowFor(rules, now) {
+    if (SG.RULES && SG.RULES.windowsFor) return SG.RULES.windowsFor(rules, now);
     return (rules.windows || {})[dayKey(now)] || null;
+  }
+
+  function inList(domain, list) {
+    if (!domain) return false;
+    if (SG.RULES && SG.RULES.matchesAny) return SG.RULES.matchesAny(domain, list);
+    return (list || []).includes(domain);
   }
 
   function inWindow(rules, now) {
@@ -58,7 +65,7 @@
   }
 
   /**
-   * @returns {{decision:"ALLOW"|"BLOCK"|"PAUSE", reason:string,
+   * @returns {{decision:"ALLOW"|"BLOCK"|"PAUSE"|"REVIEW", reason:string,
    *            remainingMs:number, nextOpenAt:number|null, grant:object|null}}
    */
   function evaluate({ now, rules, state, domain = "", grants = null }) {
@@ -75,8 +82,8 @@
     if (state.emergencyPaused) {
       return { ...base, decision: "PAUSE", reason: "emergency" };
     }
-    // 2. 家长禁止规则
-    if (domain && (rules.blockedDomains || []).includes(domain)) {
+    // 2. 家长禁止规则（支持子域名）
+    if (inList(domain, rules.blockedDomains)) {
       return { ...base, decision: "BLOCK", reason: "blocked-rule" };
     }
     // 3. 开放时段（带有"允许在时段外使用"的授权可以放行）
@@ -90,6 +97,10 @@
     // 5. 暂停状态
     if (state.paused) {
       return { ...base, decision: "PAUSE", reason: "user-paused" };
+    }
+    // 5.5 待家长确认的疑似游戏：先限制，等家长判定
+    if (inList(domain, rules.reviewDomains)) {
+      return { ...base, decision: "REVIEW", reason: "needs-review" };
     }
     // 6. 有效临时授权
     if (grant) {

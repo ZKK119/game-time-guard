@@ -36,6 +36,7 @@
   function defaultRules() {
     return {
       windows: defaultWindows(),
+      overrides: {},
       dailyMinutes: 60,
       allowedDomains: [],
       blockedDomains: [],

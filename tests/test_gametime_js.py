@@ -6,15 +6,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
-CORE_TEST = ROOT / "tests" / "gametime_core.test.js"
+SUITES = sorted((ROOT / "tests").glob("gametime_*.test.js"))
 
 
 def test_gametime_core_suite_passes():
-    """策略引擎 + 计时器的 24 条核心用例（时间窗口/额度/优先级/暂停/重启恢复）。"""
+    """核心用例：时间窗口/额度/优先级/暂停/重启恢复 + 规则校验/节假日/认证。"""
     if not NODE:
         pytest.skip("node 不可用")
-    out = subprocess.run([NODE, str(CORE_TEST)], capture_output=True,
-                         text=True, encoding="utf-8", errors="replace")
-    if out.returncode != 0:
-        pytest.fail(out.stdout + out.stderr)
-    assert "24/24 passed" in out.stdout
+    assert SUITES, "没有找到 node 用例"
+    for suite in SUITES:
+        out = subprocess.run([NODE, str(suite)], capture_output=True,
+                             text=True, encoding="utf-8", errors="replace")
+        if out.returncode != 0:
+            pytest.fail(f"{suite.name}
+{out.stdout}{out.stderr}")
+        assert "passed" in out.stdout, suite.name

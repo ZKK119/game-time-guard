@@ -60,7 +60,7 @@
    * ctx: { domain 当前前台游戏域名, anyGame 是否有游戏标签, focused 窗口是否在前台 }
    * 只有"有游戏 + 窗口在前台 + 未暂停"才累加；用时间戳差值，所以多标签重叠不会重复计。
    */
-  function accrue(state, now, ctx) {
+  function accrue(state, now, ctx, limits = {}) {
     let anomaly = null;
     const active = ctx.anyGame && ctx.focused && !state.paused && !state.emergencyPaused;
     if (!active) {
@@ -74,6 +74,15 @@
       anomaly = "gap";
       delta = 0;
       state.anomalies.push({ at: now, kind: "gap", gapMs: now - last });
+    }
+    // 封顶 1：时段结束后不再计时（避免关闭后多记几分钟）
+    if (typeof limits.windowEndAt === "number") {
+      if (last >= limits.windowEndAt) delta = 0;
+      else delta = Math.min(delta, limits.windowEndAt - last);
+    }
+    // 封顶 2：不允许超出剩余额度（记录要精确到毫秒）
+    if (typeof limits.remainingMs === "number") {
+      delta = Math.min(delta, Math.max(0, limits.remainingMs));
     }
     if (ctx.domain) startSession(state, now, ctx.domain);
     else if (state.current) state.current.domain = ctx.domain || state.current.domain;
