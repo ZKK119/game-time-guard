@@ -9,7 +9,10 @@ from typing import Any
 
 DEFAULTS: dict[str, Any] = {
     "mode": "observe",
-    "blockMode": "page",
+    "blockMode": "page",              # page | blank | study | close | video
+    "studyUrl": "https://basic.smartedu.cn/",
+    "studyDomains": ["basic.smartedu.cn", "smartedu.cn", "ykt.eduyun.cn"],
+    "dailyStudyMinutes": 120,
     "passMinutes": 30,
     "observeDays": 3,
     "scoreThreshold": 40,

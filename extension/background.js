@@ -4,6 +4,8 @@ const HOST = "com.studyguard.host";
 const RECONNECT_MIN = 1000;
 const RECONNECT_MAX = 30000;
 const REPORT_INTERVAL_MS = 2000;
+const STUDY_TICK_MS = 30000;      // 每 30 秒结算一次有效学习时长
+const IDLE_SECONDS = 120;         // 空闲超过 2 分钟不计时
 
 let port = null;
 let backoff = RECONNECT_MIN;
@@ -13,6 +15,9 @@ let lastReportKey = "";
 let lastSampleAt = 0;
 const tabUrls = new Map();
 const pendingUnlocks = new Map();
+
+let study = { domains: [], goalMinutes: 0, seconds: 0, quotaMet: false };
+let idleState = "active";
 
 function badge(text, color) {
   try {
@@ -56,11 +61,33 @@ function onHostMessage(msg) {
   if (!msg || !msg.type) return;
   failures = 0;
   badge("");
-  if (msg.type === "hello" || msg.type === "status") {
+  if (msg.type === "hello") {
+    study = {
+      domains: msg.studyDomains || [],
+      goalMinutes: msg.dailyStudyMinutes || 0,
+      seconds: msg.studySeconds || 0,
+      quotaMet: Boolean(msg.quotaMet),
+    };
+    chrome.storage.local.set({
+      lastState: msg.state || "", mode: msg.mode || "",
+      studySeconds: study.seconds, studyGoalMinutes: study.goalMinutes,
+      quotaMet: study.quotaMet,
+    });
+  }
+  if (msg.type === "study") {
+    study.seconds = msg.seconds || 0;
+    study.quotaMet = Boolean(msg.quotaMet);
+    chrome.storage.local.set({
+      studySeconds: study.seconds, quotaMet: study.quotaMet,
+      studyGoalMinutes: msg.goalSeconds ? Math.round(msg.goalSeconds / 60)
+                                        : study.goalMinutes,
+    });
+  }
+  if (msg.type === "status") {
     chrome.storage.local.set({ lastState: msg.state || "", mode: msg.mode || "" });
   }
   if (msg.type === "block" && typeof msg.tabId === "number") {
-    showBlocked(msg);
+    applyBlock(msg);
   }
   if (msg.type === "unlocked" || msg.type === "unlock-failed") {
     resolveUnlock(msg);
@@ -68,6 +95,32 @@ function onHostMessage(msg) {
   if (msg.type === "pass") {
     chrome.storage.local.set({ lastPass: msg.minutes });
   }
+}
+
+function applyBlock(msg) {
+  const tabId = msg.tabId;
+  const action = msg.action || "page";
+  try {
+    if (action === "close") {
+      chrome.tabs.remove(tabId);
+      return;
+    }
+    if (action === "blank") {
+      chrome.tabs.update(tabId, { url: "about:blank" });
+      return;
+    }
+    if (action === "study") {
+      const url = msg.studyUrl || "https://basic.smartedu.cn/";
+      chrome.storage.local.set({ lastBlock: {
+        url: tabUrls.get(tabId) || "", host: "", at: Date.now(),
+        reason: msg.reason || "", count: msg.count || 0 } });
+      chrome.tabs.update(tabId, { url });
+      return;
+    }
+  } catch (_) {
+    return;
+  }
+  showBlocked(msg);          // 默认：本机策略拦截页
 }
 
 function showBlocked(msg) {
@@ -163,8 +216,33 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;                      // 异步回复
 });
 
+// ---------- 每日学习时长（四个条件同时满足才计时） ----------
+async function studyTick() {
+  if (!port || study.quotaMet || !study.domains.length) return;
+  if (idleState !== "active") return;                     // 空闲/锁屏不计时
+  try {
+    const win = await chrome.windows.getLastFocused({ populate: false });
+    if (!win || !win.focused) return;                     // 浏览器不在前台不计时
+  } catch (_) {
+    return;
+  }
+  const tab = await activeTab();
+  if (!tab || !tab.url || !/^https?:/.test(tab.url)) return;
+  let host = "";
+  try { host = new URL(tab.url).hostname; } catch (_) { return; }
+  if (!self.studyGuardIsStudyHost(host, study.domains)) return;   // 不是学习站不计时
+  port.postMessage({ type: "studyTick", seconds: STUDY_TICK_MS / 1000 });
+}
+
+try {
+  chrome.idle.setDetectionInterval(IDLE_SECONDS);
+  chrome.idle.queryState(IDLE_SECONDS).then((state) => { idleState = state; });
+  chrome.idle.onStateChanged.addListener((state) => { idleState = state; });
+} catch (_) {}
+
 connect();
 setInterval(reportOnce, REPORT_INTERVAL_MS);
+setInterval(studyTick, STUDY_TICK_MS);
 
 chrome.tabs.onActivated.addListener(() => {
   lastReportKey = "";

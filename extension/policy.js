@@ -25,3 +25,15 @@ self.studyGuardIsUnlockCombo = function (event) {
     String(event.key).toLowerCase() === "u"
   );
 };
+
+// 学习站判定：域名等于或在白名单域名之下（纯函数，node 可测）
+self.studyGuardIsStudyHost = function (host, domains) {
+  const h = String(host || "").toLowerCase().replace(/^[.]+|[.]+$/g, "");
+  if (!h) return false;
+  for (const raw of domains || []) {
+    const d = String(raw || "").toLowerCase().replace(/^[.]+|[.]+$/g, "");
+    if (!d) continue;
+    if (h === d || h.endsWith("." + d)) return true;
+  }
+  return false;
+};

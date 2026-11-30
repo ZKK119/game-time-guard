@@ -85,11 +85,17 @@ class Guard:
         kind = msg.get("type")
         if kind == "hello":
             return [{"type": "hello", "mode": self.cfg["mode"],
-                     "state": self.state}]
+                     "state": self.state,
+                     "studyDomains": list(self.cfg.get("studyDomains") or []),
+                     "dailyStudyMinutes": int(self.cfg.get("dailyStudyMinutes") or 0),
+                     "studySeconds": self._study_seconds(),
+                     "quotaMet": self._study_quota_met()}]
         if kind == "report":
             return self._on_report(msg)
         if kind == "unlock":
             return self._on_unlock(msg)
+        if kind == "studyTick":
+            return self._on_study_tick(msg)
         if kind == "status":
             return [{"type": "status", "state": self.state,
                      "passRemaining": self.ledger.pass_remaining()}]
@@ -109,6 +115,8 @@ class Guard:
             return []
         if not verdict.is_game:
             return []
+        if self._study_quota_met():
+            return []          # 今日学习已达标，游戏放行
         return self._lock(msg.get("tabId"), verdict)
 
     # ---------- 锁定 ----------
@@ -152,7 +160,7 @@ class Guard:
         return True
 
     def _lock(self, tab_id, verdict) -> list[dict]:
-        if self.cfg.get("blockMode", "page") == "page":
+        if self.cfg.get("blockMode", "page") != "video":
             return self._block_with_page(tab_id, verdict)
         # 每次锁定都重新扫目录：用户可能在运行中新增/删除视频
         self._videos = self._scan_videos()
@@ -230,6 +238,37 @@ class Guard:
             out.append({"type": "block", "tabId": tab_id})
         return out
 
+    # ---------- 每日学习时长 ----------
+    def _today(self) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(self._now()))
+
+    def _study_seconds(self) -> float:
+        st = self.ledger.state.get("study") or {}
+        if st.get("date") != self._today():
+            return 0.0
+        return float(st.get("seconds", 0.0))
+
+    def _study_quota_met(self) -> bool:
+        need = int(self.cfg.get("dailyStudyMinutes") or 0) * 60
+        if need <= 0:
+            return False
+        return self._study_seconds() >= need
+
+    def _on_study_tick(self, msg: dict) -> list[dict]:
+        """扩展每 30 秒上报一次有效学习时长。单次上限 90 秒，防伪造。"""
+        seconds = float(msg.get("seconds") or 0)
+        seconds = max(0.0, min(seconds, 90.0))
+        today = self._today()
+        st = self.ledger.state.setdefault("study", {"date": today, "seconds": 0.0})
+        if st.get("date") != today:
+            st["date"] = today
+            st["seconds"] = 0.0
+        st["seconds"] = float(st.get("seconds", 0.0)) + seconds
+        self.ledger.save()
+        return [{"type": "study", "seconds": st["seconds"],
+                 "goalSeconds": int(self.cfg.get("dailyStudyMinutes") or 0) * 60,
+                 "quotaMet": self._study_quota_met()}]
+
     def _bump_hits(self) -> int:
         """按天累计命中次数，供页面显示（数字必须是真的）。"""
         today = time.strftime("%Y-%m-%d", time.localtime(self._now()))
@@ -241,9 +280,12 @@ class Guard:
         self.ledger.save()
         return int(hits["count"])
 
+    BLOCK_ACTIONS = ("page", "blank", "study", "close")
+
     def _block_with_page(self, tab_id, verdict) -> list[dict]:
-        """页面模式：不播视频，只让扩展跳拦截页并记住触发原因。"""
-        if not self._ensure_setup():
+        """非视频模式：把动作下发给扩展（警示页 / 空白 / 学习站 / 关闭标签）。"""
+        # 只有拦截页模式存在"管理员验证"，其它模式不需要口令
+        if self.cfg.get("blockMode", "page") == "page" and not self._ensure_setup():
             return []
         self.state = "lock"
         self.current_video = None
@@ -251,9 +293,13 @@ class Guard:
         count = self._bump_hits()
         self._log(f"block(page) reason={verdict.reason} score={verdict.score} "
                   f"hits={count}")
+        mode = self.cfg.get("blockMode", "page")
+        action = mode if mode in self.BLOCK_ACTIONS else "page"
         out: list[dict] = []
         if tab_id is not None:
             out.append({"type": "block", "tabId": tab_id,
+                        "action": action,
+                        "studyUrl": self.cfg.get("studyUrl") or "",
                         "reason": verdict.reason, "score": verdict.score,
                         "count": count,
                         "minutes": int(self.cfg["passMinutes"])})

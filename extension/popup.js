@@ -1,6 +1,17 @@
 const stateEl = document.getElementById("state");
 const passEl = document.getElementById("pass");
 const errEl = document.getElementById("err");
+const studyEl = document.getElementById("study");
+
+chrome.storage.local.get(["studySeconds", "studyGoalMinutes", "quotaMet"],
+  (data) => {
+    const sec = Math.round(data.studySeconds || 0);
+    const goal = Math.round(data.studyGoalMinutes || 0);
+    const done = `${Math.floor(sec / 60)} 分钟`;
+    studyEl.textContent = goal
+      ? `${done} / ${goal} 分钟${data.quotaMet ? "（已达标）" : ""}`
+      : done;
+  });
 
 let port = null;
 try {

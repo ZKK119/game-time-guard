@@ -545,3 +545,66 @@ def test_page_mode_counts_hits_per_day(tmp_path):
     clock["t"] += 86400
     third = guard.handle(report())
     assert third[0]["count"] == 1          # 跨天重新计数
+
+
+# ---------------- 每日学习时长 + 动作路由 ----------------
+
+def test_study_tick_accumulates_with_clamp(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle({"type": "studyTick", "seconds": 30})
+    guard.handle({"type": "studyTick", "seconds": 30})
+    assert guard._study_seconds() == 60
+    guard.handle({"type": "studyTick", "seconds": 9999})   # 伪造超长上报
+    assert guard._study_seconds() == 150                     # 9999 被截成 90，累计 60+90
+
+
+def test_study_tick_resets_on_new_day(tmp_path):
+    guard, _, clock = build(tmp_path, block_mode="page")
+    guard.handle({"type": "studyTick", "seconds": 30})
+    clock["t"] += 86400
+    assert guard._study_seconds() == 0
+
+
+def test_quota_met_allows_games(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="blank")
+    for _ in range(240):                      # 240 × 30s = 120 分钟
+        guard.handle({"type": "studyTick", "seconds": 30})
+    assert guard._study_quota_met()
+    assert guard.handle(report()) == []       # 达标后不再拦
+    assert guard.state != "lock"
+
+
+def test_quota_not_met_blocks(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="blank")
+    guard.handle({"type": "studyTick", "seconds": 30})
+    out = guard.handle(report())
+    assert out[0]["type"] == "block"
+
+
+def test_block_action_blank(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="blank")
+    out = guard.handle(report())
+    assert out[0]["action"] == "blank"
+
+
+def test_block_action_study_carries_url(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="study")
+    guard.cfg["studyUrl"] = "https://basic.smartedu.cn/"
+    out = guard.handle(report())
+    assert out[0]["action"] == "study"
+    assert out[0]["studyUrl"] == "https://basic.smartedu.cn/"
+
+
+def test_block_action_close(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="close")
+    assert guard.handle(report())[0]["action"] == "close"
+
+
+def test_hello_reports_study_state(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle({"type": "studyTick", "seconds": 60})
+    hello = guard.handle({"type": "hello"})[0]
+    assert hello["studySeconds"] == 60
+    assert hello["dailyStudyMinutes"] == 120
+    assert hello["quotaMet"] is False
+    assert "basic.smartedu.cn" in hello["studyDomains"]

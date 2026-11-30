@@ -96,3 +96,34 @@ def test_unlock_combo_requires_all_three_modifiers():
     assert r["noAlt"] is False
     assert r["wrongKey"] is False
     assert r["plain"] is False
+
+
+STUDY_HOST_JS = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { self: {}, URLSearchParams, URL };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const f = ctx.self.studyGuardIsStudyHost;
+const d = ['basic.smartedu.cn', 'smartedu.cn'];
+console.log(JSON.stringify({
+  exact:  f('basic.smartedu.cn', d),
+  sub:    f('www.basic.smartedu.cn', d),
+  parent: f('smartedu.cn', d),
+  evil:   f('basic.smartedu.cn.evil.com', d),
+  other:  f('4399.com', d),
+  empty:  f('', d)
+}));
+"""
+
+
+def test_study_host_matching_rejects_lookalikes():
+    if not NODE:
+        pytest.skip("node 不可用")
+    out = subprocess.run([NODE, "-e", STUDY_HOST_JS,
+                          str(ROOT / "extension" / "policy.js")],
+                         capture_output=True, text=True, check=True).stdout
+    r = json.loads(out)
+    assert r["exact"] and r["sub"] and r["parent"]
+    assert r["evil"] is False      # 域名后缀伪装不能算
+    assert r["other"] is False
+    assert r["empty"] is False
