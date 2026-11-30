@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "家庭游戏时间管理",
+  "version": "0.1.0",
+  "description": "识别网页游戏，按家庭时间规则与每日额度管理，纯本地存储、无后台程序",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "alarms",
+    "idle",
+    "unlimitedStorage"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "家庭游戏时间"
+  }
+}

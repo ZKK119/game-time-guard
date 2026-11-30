@@ -1,0 +1,78 @@
+// 存储模型与默认规则（纯数据，无 chrome API，可在 node 里测试）
+(() => {
+  const SG = (globalThis.SG = globalThis.SG || {});
+
+  const STORAGE = {
+    auth: "sg.auth",         // { salt, hash, iterations, recoveryHash, createdAt }
+    rules: "sg.rules",       // { windows, dailyMinutes, allowedDomains, blockedDomains, reviewDomains }
+    state: "sg.state",       // 当日计时状态（见 createState）
+    records: "sg.records",   // { "2026-11-30": { sessions: [], summary: {} } }
+    notice: "sg.notice",     // { seenFull: false }
+    admin: "sg.admin",       // { failCount, lockedUntil }
+    log: "sg.log",           // [ { at, action, detail } ]
+  };
+
+  // Date.getDay(): 0=周日
+  const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+  function hm(text) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(text || "").trim());
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return h * 60 + min;
+  }
+
+  function defaultWindows() {
+    return {
+      mon: null, tue: null, wed: null, thu: null,
+      fri: { start: hm("18:00"), end: hm("21:00") },
+      sat: { start: hm("09:00"), end: hm("21:00") },
+      sun: { start: hm("09:00"), end: hm("20:00") },
+    };
+  }
+
+  function defaultRules() {
+    return {
+      windows: defaultWindows(),
+      dailyMinutes: 60,
+      allowedDomains: [],
+      blockedDomains: [],
+      reviewDomains: [],
+      grants: [],
+    };
+  }
+
+  function createState(now) {
+    return {
+      date: dateKey(now),
+      usedMs: 0,
+      bonusMs: 0,
+      paused: false,
+      pausedAt: null,
+      emergencyPaused: false,
+      lastTickAt: now,
+      current: null,
+      sessions: [],
+      anomalies: [],
+    };
+  }
+
+  function dateKey(now) {
+    const d = new Date(now);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  SG.SCHEMA = {
+    version: 1,
+    STORAGE,
+    DAY_KEYS,
+    hm,
+    defaultWindows,
+    defaultRules,
+    createState,
+    dateKey,
+  };
+})();
