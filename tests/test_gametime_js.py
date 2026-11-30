@@ -15,9 +15,10 @@ def test_gametime_core_suite_passes():
         pytest.skip("node 不可用")
     assert SUITES, "没有找到 node 用例"
     for suite in SUITES:
-        out = subprocess.run([NODE, str(suite)], capture_output=True,
-                             text=True, encoding="utf-8", errors="replace")
+        out = subprocess.run(
+            [NODE, str(suite)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
         if out.returncode != 0:
-            pytest.fail(f"{suite.name}
-{out.stdout}{out.stderr}")
+            pytest.fail(suite.name + "\n" + out.stdout + out.stderr)
         assert "passed" in out.stdout, suite.name
