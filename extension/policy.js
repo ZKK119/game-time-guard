@@ -25,3 +25,13 @@ self.studyGuardIsUnlockCombo = function (event) {
     String(event.key).toLowerCase() === "u"
   );
 };
+
+// 由时间戳差值算本次应上报的游玩秒数（纯函数，node 可测）
+// 返回 0 表示这一段不计时（休眠/挂起/时钟异常）
+self.studyGuardPlayDelta = function (now, lastAt) {
+  if (!lastAt) return 0;
+  const seconds = (Number(now) - Number(lastAt)) / 1000;
+  if (!(seconds > 0)) return 0;
+  if (seconds > 120) return 0;              // 超过 2 分钟：休眠或挂起，不补记
+  return Math.min(90, Math.max(1, Math.floor(seconds)));
+};

@@ -99,3 +99,36 @@ def test_unlock_combo_requires_all_three_modifiers():
     assert r["noAlt"] is False
     assert r["wrongKey"] is False
     assert r["plain"] is False
+
+
+PLAY_DELTA_JS = r"""
+const fs = require('fs'), vm = require('vm');
+const ctx = { self: {}, URLSearchParams, URL };
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const f = ctx.self.studyGuardPlayDelta;
+console.log(JSON.stringify({
+  first:   f(1000000, 0),
+  thirty:  f(1000000 + 30000, 1000000),
+  short:   f(1000500, 1000000),
+  long:    f(1000000 + 300000, 1000000),
+  capped:  f(1000000 + 100000, 1000000),
+  back:    f(1000000, 1000000 + 1000)
+}));
+"""
+
+
+def test_play_delta_accounting():
+    if not NODE:
+        pytest.skip("node 不可用")
+    out = subprocess.run([NODE, "-e", PLAY_DELTA_JS,
+                          str(ROOT / "extension" / "policy.js")],
+                         capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", check=True).stdout
+    r = json.loads(out)
+    assert r["first"] == 0            # 没有上一次时间戳
+    assert r["thirty"] == 30
+    assert r["short"] == 1            # 不足 1 秒按 1 秒
+    assert r["long"] == 0             # 超过 2 分钟视为休眠，不补记
+    assert r["capped"] == 90          # 单次上限 90 秒
+    assert r["back"] == 0             # 时钟回拨

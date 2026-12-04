@@ -4,7 +4,9 @@ const HOST = "com.studyguard.host";
 const RECONNECT_MIN = 1000;
 const RECONNECT_MAX = 30000;
 const REPORT_INTERVAL_MS = 2000;
-const PLAY_TICK_MS = 30000;       // 每 30 秒结算一次游戏时长
+const PLAY_TICK_MS = 30000;       // 兜底节拍（SW 活跃时）
+const TICK_ALARM = "sg-tick";     // MV3 可靠的节拍源
+const TICK_ALARM_MIN = 0.5;       // 30 秒
 const IDLE_SECONDS = 120;         // 空闲超过 2 分钟不计时
 
 let port = null;
@@ -19,6 +21,7 @@ const pendingUnlocks = new Map();
 let play = { goalMinutes: 0, seconds: 0, quotaMet: false };
 const allowedTabs = new Map();   // tabId -> 被判定为"允许游戏"时的 URL
 let idleState = "active";
+let lastPlayAt = 0;
 
 function badge(text, color) {
   try {
@@ -222,19 +225,43 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ---------- 游戏时长计时（只有"被放行的游戏页 + 前台 + 不空闲"才计时） ----------
 async function playTick() {
-  if (!port || play.quotaMet || !allowedTabs.size) return;
-  if (idleState !== "active") return;                     // 空闲/锁屏不计时
-  try {
-    const win = await chrome.windows.getLastFocused({ populate: false });
-    if (!win || !win.focused) return;                     // 浏览器不在前台不计时
-  } catch (_) {
+  const now = Date.now();
+  let countable = Boolean(port) && !play.quotaMet && allowedTabs.size > 0;
+  if (countable && idleState !== "active") countable = false;      // 空闲/锁屏不计时
+  if (countable) {
+    try {
+      const win = await chrome.windows.getLastFocused({ populate: false });
+      if (!win || !win.focused) countable = false;                 // 浏览器不在前台
+    } catch (_) {
+      countable = false;
+    }
+  }
+  let tab = null;
+  if (countable) {
+    tab = await activeTab();
+    if (!tab || !tab.url || !/^https?:/.test(tab.url)) countable = false;
+    else if (!allowedTabs.has(tab.id)) countable = false;          // 不是被放行的游戏页
+    else if (allowedTabs.get(tab.id) !== tab.url) countable = false; // 页面已跳走
+  }
+  if (!countable) {
+    lastPlayAt = now;                 // 不计时的区间，之后不能补记
     return;
   }
-  const tab = await activeTab();
-  if (!tab || !tab.url || !/^https?:/.test(tab.url)) return;
-  if (!allowedTabs.has(tab.id)) return;                   // 不是被放行的游戏页
-  if (allowedTabs.get(tab.id) !== tab.url) return;        // 页面已跳走，重新判定
-  port.postMessage({ type: "playTick", seconds: PLAY_TICK_MS / 1000 });
+  const seconds = self.studyGuardPlayDelta(now, lastPlayAt);
+  lastPlayAt = now;
+  if (seconds > 0) port.postMessage({ type: "playTick", seconds });
+}
+
+function ensureAlarm() {
+  try {
+    chrome.alarms.create(TICK_ALARM, { periodInMinutes: TICK_ALARM_MIN });
+  } catch (_) {}
+}
+
+function onAlarm(alarm) {
+  if (!alarm || alarm.name !== TICK_ALARM) return;
+  reportOnce();
+  playTick();
 }
 
 try {
@@ -242,6 +269,13 @@ try {
   chrome.idle.queryState(IDLE_SECONDS).then((state) => { idleState = state; });
   chrome.idle.onStateChanged.addListener((state) => { idleState = state; });
 } catch (_) {}
+
+try {
+  chrome.alarms.onAlarm.addListener(onAlarm);
+  chrome.runtime.onInstalled.addListener(ensureAlarm);
+  chrome.runtime.onStartup.addListener(ensureAlarm);
+} catch (_) {}
+ensureAlarm();
 
 connect();
 setInterval(reportOnce, REPORT_INTERVAL_MS);

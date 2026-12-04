@@ -153,7 +153,7 @@ python tools\set_password.py
 |---|---|
 | `mode` | `observe` 只记日志；`enforce` 真拦截 |
 | `blockMode` | `study` 跳学习站（默认）/ `blank` 空白 / `close` 关标签 / `page` 警示页 / `video` 看视频 |
-| `dailyGameMinutes` | 每天可以玩多少分钟，默认 60 |
+| `dailyGameMinutes` | 每天可以玩多少分钟，默认 60；**设 0 = 全天禁止，只能家长解锁追加** |
 | `scoreThreshold` | 页面特征打分阈值，默认 40，容易被误判就调高 |
 | `passMinutes` | 过关后通行证时长，默认 20 分钟 |
 | `completeRatio` | 看多少算过关，默认 0.95 |

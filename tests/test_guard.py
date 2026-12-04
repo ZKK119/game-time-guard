@@ -606,3 +606,20 @@ def test_page_mode_daemon_exits_when_browser_closes(tmp_path):
     guard.channel = channel
     assert guard.run() == 0
     assert any(m.get("type") == "block" for m in channel.sent)
+
+
+def test_zero_daily_quota_blocks_everything(tmp_path):
+    """额度 0 = 全天禁止（不是不限制）。"""
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.cfg["dailyGameMinutes"] = 0
+    out = guard.handle(report())
+    assert out[0]["type"] == "block"
+    assert guard._play_quota_met() is True
+
+
+def test_zero_quota_can_be_extended_by_unlock(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.cfg["dailyGameMinutes"] = 0
+    guard.handle(report())
+    guard.handle({"type": "unlock", "secret": "hunter22", "action": "release"})
+    assert guard.handle(report())[0]["decision"] == "allow"

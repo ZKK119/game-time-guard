@@ -266,10 +266,8 @@ class Guard:
         return max(0.0, (self._play_quota_seconds() - self._play_seconds()) * 1000.0)
 
     def _play_quota_met(self) -> bool:
-        need = self._play_quota_seconds()
-        if need <= 0:
-            return False
-        return self._play_seconds() >= need
+        """额度为 0 表示"全天禁止，只能家长手动追加"，不是"不限制"。"""
+        return self._play_seconds() >= self._play_quota_seconds()
 
     def _on_play_tick(self, msg: dict) -> list[dict]:
         """扩展每 30 秒上报一次实际游戏时长。单次上限 90 秒，防伪造。"""
