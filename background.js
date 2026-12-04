@@ -1,4 +1,5 @@
 // 后台：每 30 秒判定一次当前标签，决定「放行并计时」还是「拦截」
+try { chrome.storage.local.set({ swStartedAt: Date.now() }); } catch (_) {}
 importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
@@ -75,7 +76,8 @@ function blockUrl(tab, verdict, decision, st, rules) {
   const quota = SG.POLICY.totalQuotaMs(rules, st);
   const params = new URLSearchParams({
     host: verdict.host || "",
-    reason: verdict.reason || "",
+    // 用策略原因（outside-window / quota-exhausted / emergency…），不是识别原因
+    reason: decision.reason || verdict.reason || "",
     decision: decision.decision,
     at: String(Date.now()),
     used: String(Math.floor((st.usedMs || 0) / 1000)),
@@ -93,7 +95,7 @@ async function redirect(tab, verdict, decision, st, rules) {
     await chrome.storage.local.set({
       lastBlock: {
         host: verdict.host || "",
-        reason: verdict.reason || "",
+        reason: decision.reason || verdict.reason || "",
         decision: decision.decision,
         at: Date.now(),
         usedSeconds: Math.floor((st.usedMs || 0) / 1000),
@@ -105,8 +107,21 @@ async function redirect(tab, verdict, decision, st, rules) {
   } catch (_) {}
 }
 
+let ticking = false;
+
 async function tick() {
+  if (ticking) return;              // 并发保护：启动 tick 与事件 tick 不叠加
+  ticking = true;
+  try {
+    await tickOnce();
+  } finally {
+    ticking = false;
+  }
+}
+
+async function tickOnce() {
   const now = Date.now();
+  try { chrome.storage.local.set({ swTickAt: now }); } catch (_) {}
   const rules = await SG.STORE.getRules();
   let st = (await SG.STORE.getState()) || SG.SCHEMA.createState(now);
   st = SG.TIMER.recover(st, now).state;

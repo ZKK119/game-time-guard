@@ -84,6 +84,7 @@ pages/
   popup.html/js        状态弹窗
   dashboard.html/js    家长后台（规则/今日/名单）
   block.html/js        孩子端拦截页
+  reload.html/js       改了代码后重载扩展（替代扩展页按钮）
 dev/serve.js           本地假游戏页（测试识别用）
 tests/*.test.js        node 用例
 ```
@@ -99,6 +100,15 @@ python -m pytest -q                      # 一次跑完上面全部
 ```
 
 本地假游戏页：`node dev/serve.js`，浏览器打开 `http://127.0.0.1:8899/`。
+
+## 维护：改了代码怎么让它生效
+
+后台 Service Worker 会被浏览器缓存，**光刷新页面不会更新后台脚本**。两个办法：
+
+1. 打开 `pages/reload.html`（扩展自己的重载页），它会调用 `chrome.runtime.reload()`；
+2. 或者 `chrome://extensions` 里点「重新加载」。
+
+弹窗底部有两行诊断信息：「后台心跳」「后台启动 / 最近 tick」——如果显示「从未」，说明后台没跑起来。
 
 ## 已知限制
 

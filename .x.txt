@@ -1,0 +1,120 @@
+msedge (pid 27064, msedge)
+  Window: id:657056 "家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge" (2582x1390 @ -11,-11)
+  Visible elements: 111  Focused: none  Coordinates: window
+  Truncated: no
+  Screenshot captured (png, 92493 bytes, 2582x1390, unknown)
+
+App=msedge (pid 27064)
+Window: "家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge", App: msedge.
+
+0 窗口 家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge
+	1 窗格 (disabled)
+	2 区域 家庭游戏时间 - Microsoft Edge
+		3 区域
+			4 区域
+				5 区域
+					6 按钮 最小化
+					7 按钮 还原
+					8 按钮 关闭
+				9 区域
+					10 区域
+						11 工具栏 应用栏
+							12 按钮 返回
+							13 按钮 刷新
+							14 按钮 主页
+							15 组
+								16 按钮 查看站点信息, Secondary Actions: Expand
+								17 编辑 地址和搜索栏, Value: extension://oleeahioopcbodemmdikcipldhchiggc/pages/popup.html, Secondary Actions: SetValue, Expand
+								18 区域
+								19 区域
+									20 按钮 将此页面添加到收藏夹(Ctrl+D), Secondary Actions: Expand
+							21 组
+								22 图像 搜索图标, Secondary Actions: Expand
+								23 编辑 搜索框, Secondary Actions: SetValue, Expand
+							24 区域
+								25 按钮 家庭游戏时间，! 无需访问, Secondary Actions: Expand
+								26 按钮 扩展, Secondary Actions: Expand
+								27 区域
+							28 区域
+								29 按钮 收藏夹
+								30 按钮 历史记录
+							31 按钮 屏幕截图
+							32 按钮 (disabled) 共享
+							33 按钮 个人 个人资料, Secondary Actions: Expand
+							34 按钮 设置及其他 (Alt+F)
+						35 工具栏 收藏夹栏
+							36 工具栏 保存的选项卡组
+								37 按钮 标签页组, Secondary Actions: Expand
+							38 分隔符 分隔符
+							39 书签文件夹按钮 影视
+							40 书签文件夹按钮 电影资源
+							41 书签文件夹按钮 资产评估
+							42 书签文件夹按钮 加速器
+							43 书签文件夹按钮 在线工具
+							44 书签文件夹按钮 软件资源下载
+							45 书签文件夹按钮 学习类
+							46 书签文件夹按钮 ChatGPT
+							47 书签文件夹按钮 虚假身份
+							48 书签文件夹按钮 Clash 偷跑
+							49 书签文件夹按钮 路由器
+							50 书签文件夹按钮 安卓电视
+							51 书签文件夹按钮 软路由
+							52 书签按钮 (42封未读) 网易邮箱6.0版
+							53 书签按钮 苹果软件列表
+							54 按钮 包含隐藏的收藏夹的菜单, Secondary Actions: Expand
+							55 书签文件夹按钮 其他收藏夹, Secondary Actions: Expand
+							56 分隔符 分隔符
+					57 区域
+						58 区域
+							59 区域
+								60 区域
+									61 区域
+										62 区域
+										63 文档 家庭游戏时间, Value: chrome-extension://oleeahioopcbodemmdikcipldhchiggc/pages/popup.html, Secondary Actions: SetValue, Scroll
+											64 标题 家庭游戏时间
+											65 文本 今日已用
+											66 文本 0 分 0 秒
+											67 文本 每日额度
+											68 文本 60 分 0 秒
+											69 文本 剩余
+											70 文本 60 分 0 秒
+											71 文本 当前状态
+											72 文本 正常
+											73 按钮 家长设置…
+											74 文本 后台心跳：22:09:29
+											75 文本 后台启动：从未
+											76 文本 设置需要家长口令。孩子端没有修改入口。
+								77 编辑, Secondary Actions: SetValue
+					78 选项卡 标签页栏
+						79 按钮 搜索标签页, Secondary Actions: Expand
+						80 区域 view_25
+							81 选项卡
+								82 选项卡项目 扩展, Secondary Actions: Select
+									83 按钮 关闭标签页
+								84 选项卡项目 小游戏,4399小游戏,小游戏大全,双人小游戏大全 - www.4399.com, Secondary Actions: Select
+									85 按钮 关闭标签页
+								86 选项卡项目 家庭游戏时间 - 内存使用量 - 35.5 MB, Secondary Actions: Select
+									87 按钮 关闭标签页
+								88 区域
+									89 区域
+										90 区域
+									91 区域
+							92 区域
+						93 按钮 新建标签页
+						94 区域
+			95 区域
+		96 窗格 关闭开发人员模式?
+			97 窗格 (disabled)
+			98 警报 关闭开发人员模式?
+				99 区域
+					100 区域
+						101 区域
+							102 标题 关闭开发人员模式?
+						103 按钮 关闭
+						104 区域
+							105 区域
+								106 文本 扩展正在开发人员模式下运行。如果你没有积极开发，建议关闭它以帮助保护你的设备。
+								107 链接 了解更多信息, Secondary Actions: SetValue
+							108 区域
+							109 按钮 关闭
+							110 按钮 以后再说

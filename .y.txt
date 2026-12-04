@@ -1,0 +1,91 @@
+msedge (pid 17752, msedge)
+  Window: id:2624472 "家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge" (2582x1390 @ -11,-11)
+  Visible elements: 82  Focused: none  Coordinates: window
+  Truncated: no
+  Screenshot captured (png, 91968 bytes, 2582x1390, unknown)
+
+App=msedge (pid 17752)
+Window: "家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge", App: msedge.
+
+0 窗口 家庭游戏时间 和另外 2 个页面 - 个人 - Microsoft​ Edge
+	1 窗格 (disabled)
+	2 区域 家庭游戏时间 - Microsoft Edge
+		3 区域
+			4 区域
+				5 区域
+					6 按钮 最小化
+					7 按钮 还原
+					8 按钮 关闭
+				9 区域
+					10 区域
+						11 工具栏 应用栏
+							12 按钮 返回
+							13 按钮 刷新
+							14 按钮 主页
+							15 组
+								16 按钮 查看站点信息, Secondary Actions: Expand
+								17 编辑 地址和搜索栏, Value: extension://oleeahioopcbodemmdikcipldhchiggc/pages/popup.html, Secondary Actions: SetValue, Expand
+								18 区域
+								19 区域
+									20 按钮 将此页面添加到收藏夹(Ctrl+D), Secondary Actions: Expand
+							21 组
+								22 图像 搜索图标, Secondary Actions: Expand
+								23 编辑 搜索框, Secondary Actions: SetValue, Expand
+							24 区域
+								25 按钮 家庭游戏时间，! 无需访问, Secondary Actions: Expand
+								26 按钮 扩展, Secondary Actions: Expand
+								27 区域
+							28 区域
+								29 按钮 收藏夹
+								30 按钮 历史记录
+							31 按钮 屏幕截图
+							32 按钮 (disabled) 共享
+							33 按钮 个人 个人资料, Secondary Actions: Expand
+							34 按钮 设置及其他 (Alt+F)
+						35 工具栏 收藏夹栏
+							36 工具栏 保存的选项卡组
+								37 按钮 标签页组, Secondary Actions: Expand
+							38 分隔符 分隔符
+							39 书签文件夹按钮 影视
+							40 书签文件夹按钮 电影资源
+							41 书签文件夹按钮 资产评估
+							42 书签文件夹按钮 加速器
+							43 书签文件夹按钮 在线工具
+							44 书签文件夹按钮 软件资源下载
+							45 书签文件夹按钮 学习类
+							46 书签文件夹按钮 ChatGPT
+							47 书签文件夹按钮 虚假身份
+							48 书签文件夹按钮 Clash 偷跑
+							49 书签文件夹按钮 路由器
+							50 书签文件夹按钮 安卓电视
+							51 书签文件夹按钮 软路由
+							52 书签按钮 (42封未读) 网易邮箱6.0版
+							53 书签按钮 苹果软件列表
+							54 按钮 包含隐藏的收藏夹的菜单, Secondary Actions: Expand
+							55 书签文件夹按钮 其他收藏夹, Secondary Actions: Expand
+							56 分隔符 分隔符
+					57 区域
+						58 区域
+							59 区域
+								60 区域
+									61 区域
+										62 区域
+								63 编辑, Secondary Actions: SetValue
+					64 选项卡 标签页栏
+						65 按钮 搜索标签页, Secondary Actions: Expand
+						66 区域 view_25
+							67 选项卡
+								68 选项卡项目 扩展, Secondary Actions: Select
+									69 按钮 关闭标签页
+								70 选项卡项目 小游戏,4399小游戏,小游戏大全,双人小游戏大全 - www.4399.com, Secondary Actions: Select
+									71 按钮 关闭标签页
+								72 选项卡项目 家庭游戏时间 - 内存使用量 - 33.4 MB, Secondary Actions: Select
+									73 按钮 关闭标签页
+								74 区域
+									75 区域
+										76 区域
+									77 区域
+							78 区域
+						79 按钮 新建标签页
+						80 区域
+			81 区域

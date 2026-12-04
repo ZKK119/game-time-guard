@@ -1,0 +1,106 @@
+msedge (pid 34296, msedge)
+  Window: id:265684 "游戏访问受限 - 个人 - Microsoft​ Edge" (2582x1390 @ -11,-11)
+  Visible elements: 97  Focused: none  Coordinates: window
+  Truncated: no
+  Screenshot captured (png, 154245 bytes, 2582x1390, unknown)
+
+App=msedge (pid 34296)
+Window: "游戏访问受限 - 个人 - Microsoft​ Edge", App: msedge.
+
+0 窗口 游戏访问受限 - 个人 - Microsoft​ Edge
+	1 窗格 (disabled)
+	2 区域 游戏访问受限 - Microsoft Edge
+		3 区域
+			4 区域
+				5 区域
+					6 按钮 最小化
+					7 按钮 还原
+					8 按钮 关闭
+				9 区域
+					10 区域
+						11 工具栏 应用栏
+							12 按钮 返回
+							13 按钮 刷新
+							14 按钮 主页
+							15 组
+								16 按钮 查看站点信息, Secondary Actions: Expand
+								17 编辑 地址和搜索栏, Value: extension://oleeahioopcbodemmdikcipldhchiggc/pages/block.html?host=www.4399.com&reason=outside-window&decision=BLOCK&at=1796394489293&used=0&quota=3600&next=1796432400000, Secondary Actions: SetValue, Expand
+								18 区域
+								19 区域
+									20 按钮 将此页面添加到收藏夹(Ctrl+D), Secondary Actions: Expand
+							21 组
+								22 图像 搜索图标, Secondary Actions: Expand
+								23 编辑 搜索框, Secondary Actions: SetValue, Expand
+							24 区域
+								25 按钮 家庭游戏时间，0 无需访问, Secondary Actions: Expand
+								26 按钮 扩展, Secondary Actions: Expand
+								27 区域
+							28 区域
+								29 按钮 收藏夹
+								30 按钮 历史记录
+							31 按钮 屏幕截图
+							32 按钮 (disabled) 共享
+							33 按钮 个人 个人资料, Secondary Actions: Expand
+							34 按钮 设置及其他 (Alt+F)
+						35 工具栏 收藏夹栏
+							36 工具栏 保存的选项卡组
+								37 按钮 标签页组, Secondary Actions: Expand
+							38 分隔符 分隔符
+							39 书签文件夹按钮 影视
+							40 书签文件夹按钮 电影资源
+							41 书签文件夹按钮 资产评估
+							42 书签文件夹按钮 加速器
+							43 书签文件夹按钮 在线工具
+							44 书签文件夹按钮 软件资源下载
+							45 书签文件夹按钮 学习类
+							46 书签文件夹按钮 ChatGPT
+							47 书签文件夹按钮 虚假身份
+							48 书签文件夹按钮 Clash 偷跑
+							49 书签文件夹按钮 路由器
+							50 书签文件夹按钮 安卓电视
+							51 书签文件夹按钮 软路由
+							52 书签按钮 (42封未读) 网易邮箱6.0版
+							53 书签按钮 苹果软件列表
+							54 按钮 包含隐藏的收藏夹的菜单, Secondary Actions: Expand
+							55 书签文件夹按钮 其他收藏夹, Secondary Actions: Expand
+							56 分隔符 分隔符
+					57 区域
+						58 区域
+							59 区域
+								60 区域
+									61 区域
+										62 区域
+										63 文档 游戏访问受限, Value: chrome-extension://oleeahioopcbodemmdikcipldhchiggc/pages/block.html?host=www.4399.com&reason=outside-window&decision=BLOCK&at=1796394489293&used=0&quota=3600&next=1796432400000, Secondary Actions: SetValue, Scroll
+											64 主要
+												65 标题 当前不在允许的游戏时段
+												66 文本 本设备已开启家庭游戏时间管理，当前访问被限制。
+												67 列表
+													68 字词 目标站点
+														69 文本 目标站点
+													70 文本 www.4399.com
+													71 字词 今日已玩
+														72 文本 今日已玩
+													73 文本 0 分钟
+													74 字词 每日额度
+														75 文本 每日额度
+													76 文本 60 分钟
+													77 字词 下次开放
+														78 文本 下次开放
+													79 文本 周六 09:00
+												80 文本 本页面由浏览器扩展在本机拦截产生，不是网站或游戏平台的处罚。
+												81 按钮 关闭此页
+								82 编辑, Secondary Actions: SetValue
+					83 选项卡 标签页栏
+						84 按钮 搜索标签页, Secondary Actions: Expand
+						85 区域 view_25
+							86 选项卡
+								87 选项卡项目 游戏访问受限 - 内存使用量 - 173 MB, Secondary Actions: Select
+									88 按钮 关闭标签页
+								89 区域
+									90 区域
+										91 区域
+									92 区域
+							93 区域
+						94 按钮 新建标签页
+						95 区域
+			96 区域

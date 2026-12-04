@@ -9,7 +9,7 @@
   async function init() {
     const store = chrome.storage.local;
     const keys = ["sg.rules", "sg.state"];
-    const data = await store.get(keys);
+    const data = await store.get([...keys, "swStartedAt", "swTickAt"]);
     const rules = data["sg.rules"] || {};
     let state = data["sg.state"] || {};
 
@@ -26,6 +26,22 @@
     $("quota").textContent = fmt(quotaMs / 1000);
     $("left").textContent = fmt(leftMs / 1000);
     $("fill").style.width = quotaMs ? `${Math.min(100, (usedMs / quotaMs) * 100)}%` : "0%";
+
+    const beat = document.getElementById("beat");
+    if (beat) {
+      const tick = Number(state.lastTickAt || 0);
+      beat.textContent = tick
+        ? "后台心跳：" + new Date(tick).toLocaleTimeString()
+        : "后台心跳：从未运行";
+    }
+    const swEl = document.getElementById("sw");
+    if (swEl) {
+      const boot = Number(data.swStartedAt || 0);
+      const lastTick = Number(data.swTickAt || 0);
+      swEl.textContent = boot
+        ? `后台启动 ${new Date(boot).toLocaleTimeString()} · 最近 tick ${lastTick ? new Date(lastTick).toLocaleTimeString() : "无"}`
+        : "后台启动：从未";
+    }
 
     let status = "正常";
     if (state.emergencyPaused) status = "家长已暂停";

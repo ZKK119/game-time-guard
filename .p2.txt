@@ -1,0 +1,3 @@
+desktop provider timed out after 30000ms
+Next step: Run `orca computer get-app-state --app <app> --json` before retrying so you know whether the UI changed.
+Next step: Retry with a simpler semantic action or `--no-screenshot` if observation is slow; do not repeat the same timed-out action blindly.

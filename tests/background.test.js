@@ -1,0 +1,158 @@
+// 打桩 chrome 环境真实执行 background.js：验证「4399 → 跳拦截页」的完整判定
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const ROOT = path.join(__dirname, "..");
+
+function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
+                   tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {
+  const store = {};
+  const calls = { update: [], badge: [], remove: [] };
+  const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [] };
+  let activeTab = tab;
+
+  const chrome = {
+    runtime: {
+      id: "test",
+      getURL: (p) => "chrome-extension://test/" + p,
+      getManifest: () => ({ version: "1.0.0" }),
+      onInstalled: { addListener: (f) => listeners.installed.push(f) },
+      onStartup: { addListener: (f) => listeners.startup.push(f) },
+    },
+    storage: {
+      local: {
+        get: async (keys) => {
+          const out = {};
+          for (const k of keys) if (k in store) out[k] = JSON.parse(JSON.stringify(store[k]));
+          return out;
+        },
+        set: async (obj) => {
+          for (const [k, v] of Object.entries(obj)) store[k] = JSON.parse(JSON.stringify(v));
+        },
+      },
+    },
+    tabs: {
+      query: async () => [activeTab],
+      update: (id, o) => calls.update.push({ id, ...o }),
+      remove: (id) => calls.remove.push(id),
+      onActivated: { addListener: (f) => listeners.activated.push(f) },
+      onUpdated: { addListener: (f) => listeners.updated.push(f) },
+    },
+    scripting: { executeScript: async () => [{ result: null }] },
+    windows: { getLastFocused: async () => ({ focused: true }) },
+    idle: { queryState: async () => "active" },
+    alarms: {
+      create: () => {},
+      onAlarm: { addListener: (f) => listeners.alarm.push(f) },
+    },
+    action: {
+      setBadgeText: (o) => calls.badge.push(o),
+      setBadgeBackgroundColor: () => {},
+    },
+  };
+
+  class FakeDate extends Date {
+    constructor(...args) { if (args.length === 0) super(now); else super(...args); }
+    static now() { return now; }
+  }
+  const ctx = {
+    console, chrome, URL, URLSearchParams, JSON, Math, Date: FakeDate,
+    Number, Object, Array, String, Boolean, Promise,
+    setTimeout, clearTimeout, setInterval,
+  };
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+  ctx.importScripts = (...files) => {
+    for (const f of files) {
+      vm.runInContext(fs.readFileSync(path.join(ROOT, f), "utf8"), ctx, { filename: f });
+    }
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "background.js"), "utf8"), ctx,
+                  { filename: "background.js" });
+
+  return { ctx, store, calls, listeners, setActive(t) { activeTab = t; } };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 20));
+
+const results = [];
+async function it(name, fn) {
+  try { await fn(); results.push([true, name]); }
+  catch (e) { results.push([false, name, e.message]); }
+}
+
+(async () => {
+  await it("加载后台时写入默认规则与状态", async () => {
+    const env = makeEnv();
+    await flush();
+    assert.ok(env.store["sg.rules"], "没有 sg.rules");
+    assert.ok(env.store["sg.state"], "没有 sg.state");
+    assert.strictEqual(env.store["sg.rules"].dailyMinutes, 60);
+  });
+
+  await it("周五 22:10 打开 4399 → 跳拦截页（不在开放时段）", async () => {
+    const env = makeEnv();
+    await flush();
+    env.calls.update.length = 0;
+    assert.ok(env.listeners.updated.length, "没有注册 tabs.onUpdated");
+    env.listeners.updated[0](1, { status: "complete" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "没有触发跳转");
+    const url = env.calls.update[0].url;
+    assert.ok(url.includes("/pages/block.html"), url);
+    assert.ok(url.includes("host=www.4399.com"), url);
+    assert.ok(url.includes("reason=outside-window"), url);
+  });
+
+  await it("周六 10:00 打开 4399 → 放行并开始计时", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 0, "不该跳转");
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain === "www.4399.com", "没有开始会话");
+  });
+
+  await it("普通网站不拦截", async () => {
+    const env = makeEnv();
+    await flush();
+    env.calls.update.length = 0;
+    env.setActive({ id: 2, url: "https://docs.python.org/3/", title: "Python 文档" });
+    env.listeners.updated[0](2, { status: "complete" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 0);
+  });
+
+  await it("额度为 0（全天禁止）→ 即使在开放时段也拦", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.calls.update.length = 0;
+    env.store["sg.rules"].dailyMinutes = 0;
+    env.listeners.updated[0](1, { status: "complete" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "额度 0 应该拦");
+    assert.ok(env.calls.update[0].url.includes("reason=quota-exhausted"));
+  });
+
+  await it("已在拦截页时不重复跳转（防循环）", async () => {
+    const env = makeEnv({ tab: { id: 1, url: "chrome-extension://test/pages/block.html?host=x", title: "" } });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 0, "拦截页里不该再跳");
+  });
+
+  let failed = 0;
+  for (const [ok, name, msg] of results) {
+    console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);
+    if (!ok) failed += 1;
+  }
+  console.log(`\n${results.length - failed}/${results.length} passed`);
+  process.exit(failed ? 1 : 0);
+})();
