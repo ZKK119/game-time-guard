@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>家长设置 · 家庭游戏时间</title>
+<link rel="stylesheet" href="dashboard.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="bar">
+    <div class="mark"><span></span></div>
+    <div class="title">家长设置</div>
+    <div class="state" id="hint">未登录</div>
+  </header>
+
+  <!-- 首次设置 -->
+  <section id="setup" class="card gate" hidden>
+    <h1>首次设置家长口令</h1>
+    <p class="sub">口令用于进入本页面。程序只保存哈希，无法找回。</p>
+    <input id="s-pass" type="password" placeholder="设置口令（至少 8 位）" autocomplete="new-password">
+    <input id="s-pass2" type="password" placeholder="再输一遍" autocomplete="new-password">
+    <button id="s-go" type="button">生成恢复码</button>
+    <div id="s-code" class="code" hidden>
+      <p>恢复码（只显示这一次，请抄在纸上/手机里）：</p>
+      <pre id="s-code-text"></pre>
+      <label class="check"><input id="s-copied" type="checkbox"> 我已抄写恢复码</label>
+      <button id="s-save" type="button" disabled>完成设置</button>
+    </div>
+    <p class="msg" id="s-msg" role="status"></p>
+  </section>
+
+  <!-- 登录 -->
+  <section id="gate" class="card gate" hidden>
+    <h1>需要家长验证</h1>
+    <p class="sub">设置项只允许家长修改。</p>
+    <input id="g-pass" type="password" placeholder="口令或恢复码" autocomplete="current-password">
+    <button id="g-go" type="button">进入设置</button>
+    <p class="msg" id="g-msg" role="status"></p>
+  </section>
+
+  <!-- 面板 -->
+  <main id="panel" hidden>
+    <nav class="tabs">
+      <button class="tab on" data-tab="rules">时间规则</button>
+      <button class="tab" data-tab="today">今日与紧急</button>
+      <button class="tab" data-tab="lists">名单</button>
+      <button class="tab" data-tab="logout">退出</button>
+    </nav>
+
+    <section class="card view" id="view-rules">
+      <h2>每周开放时段</h2>
+      <p class="sub">勾选表示当天开放。时间段左闭右开（21:00 结束即 21:00 起禁止）。</p>
+      <div id="days" class="days"></div>
+
+      <h2>额度与识别</h2>
+      <div class="grid">
+        <label>每日游戏额度（分钟）
+          <input id="f-daily" type="number" min="0" max="1440" step="5">
+          <small>0 = 全天禁止，只能在这里追加</small>
+        </label>
+        <label>识别阈值（越低越严）
+          <input id="f-threshold" type="number" min="0" max="200" step="5">
+          <small>默认 40；漏判调低，误判调高</small>
+        </label>
+      </div>
+      <button id="save-rules" type="button">保存规则</button>
+      <p class="msg" id="rules-msg" role="status"></p>
+    </section>
+
+    <section class="card view" id="view-today" hidden>
+      <h2>今日</h2>
+      <div class="stats">
+        <div><span class="k">已用</span><span class="v" id="t-used">—</span></div>
+        <div><span class="k">额度</span><span class="v" id="t-quota">—</span></div>
+        <div><span class="k">剩余</span><span class="v" id="t-left">—</span></div>
+      </div>
+      <div class="row">
+        <button id="add15" type="button">追加 15 分钟</button>
+        <button id="add30" type="button">追加 30 分钟</button>
+        <button id="reset" class="ghost" type="button">清空今日</button>
+      </div>
+      <h2>紧急暂停</h2>
+      <p class="sub">暂停后所有游戏立即禁止，且优先于任何时段与额度。</p>
+      <button id="pause" type="button">立即暂停所有游戏</button>
+      <p class="msg" id="today-msg" role="status"></p>
+    </section>
+
+    <section class="card view" id="view-lists" hidden>
+      <h2>游戏名单</h2>
+      <p class="sub">一行一个域名，子域名自动包含（写 foo.com 也拦 www.foo.com）。</p>
+      <textarea id="f-games" rows="8" spellcheck="false"></textarea>
+      <h2>标题关键词</h2>
+      <p class="sub">页面标题命中即判为游戏（一行一个）。</p>
+      <textarea id="f-keywords" rows="4" spellcheck="false"></textarea>
+      <h2>白名单</h2>
+      <p class="sub">永远不会被判为游戏（学习站、学校系统）。</p>
+      <textarea id="f-allow" rows="4" spellcheck="false"></textarea>
+      <button id="save-lists" type="button">保存名单</button>
+      <p class="msg" id="lists-msg" role="status"></p>
+    </section>
+  </main>
+</div>
+<script src="../lib/schema.js"></script>
+<script src="../lib/rules.js"></script>
+<script src="../lib/auth.js"></script>
+<script src="../lib/store.js"></script>
+<script src="dashboard.js"></script>
+</body>
+</html>

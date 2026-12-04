@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>家庭游戏时间</title>
+<style>
+  body { font: 13px/1.7 "Microsoft YaHei", sans-serif; width: 260px; padding: 14px; margin: 0; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  .row { display: flex; justify-content: space-between; padding: 3px 0; }
+  .k { color: #666; }
+  .v { font-family: Consolas, monospace; }
+  .bar { height: 6px; background: #eee; border-radius: 3px; margin: 8px 0 12px; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: #2d7ef7; }
+  button { width: 100%; padding: 8px; font-size: 13px; cursor: pointer; }
+  .muted { color: #888; font-size: 11.5px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1>家庭游戏时间</h1>
+<div class="row"><span class="k">今日已用</span><span class="v" id="used">—</span></div>
+<div class="row"><span class="k">每日额度</span><span class="v" id="quota">—</span></div>
+<div class="row"><span class="k">剩余</span><span class="v" id="left">—</span></div>
+<div class="bar"><i id="fill" style="width:0%"></i></div>
+<div class="row"><span class="k">当前状态</span><span class="v" id="status">—</span></div>
+<button id="open">家长设置…</button>
+<p class="muted">设置需要家长口令。孩子端没有修改入口。</p>
+<script src="popup.js"></script>
+</body>
+</html>

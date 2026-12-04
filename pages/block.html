@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>游戏访问受限</title>
+<link rel="stylesheet" href="block.css">
+</head>
+<body>
+<main class="card">
+  <div class="icon" aria-hidden="true">!</div>
+  <h1 id="title">当前不在游戏开放时间</h1>
+  <p class="lead" id="lead">本设备已开启家庭游戏时间管理，当前访问被限制。</p>
+
+  <dl class="facts">
+    <div><dt>目标站点</dt><dd id="f-host">—</dd></div>
+    <div><dt>今日已玩</dt><dd id="f-used">—</dd></div>
+    <div><dt>每日额度</dt><dd id="f-quota">—</dd></div>
+    <div><dt>下次开放</dt><dd id="f-next">—</dd></div>
+  </dl>
+
+  <p class="note">本页面由浏览器扩展在本机拦截产生，不是网站或游戏平台的处罚。</p>
+  <button id="close" type="button">关闭此页</button>
+</main>
+<script src="block.js"></script>
+</body>
+</html>

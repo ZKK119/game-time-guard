@@ -1,4 +1,0 @@
-// 白名单优先于黑名单，一行一个
-localhost
-127.0.0.1
-canvas.example.edu

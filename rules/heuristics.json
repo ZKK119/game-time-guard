@@ -1,8 +1,0 @@
-{
-  "canvas_ratio": 10,
-  "fps": 10,
-  "engine": 30,
-  "webgl": 20,
-  "pointer_lock": 20,
-  "no_scroll": 10
-}

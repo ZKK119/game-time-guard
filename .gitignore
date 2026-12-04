@@ -1,13 +1,6 @@
-edge-profile/
-logs/
-state/
-videos/
+node_modules/
+.pytest_cache/
 __pycache__/
 *.pyc
-panic.flag
-.solomd/
-.pytest_cache/
-native_host/run_host.bat
-native_host/com.studyguard.host.json
-config.json
-config.json.bad
+*.log
+.DS_Store

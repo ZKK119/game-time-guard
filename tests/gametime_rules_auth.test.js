@@ -4,7 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const root = path.join(__dirname, "..", "game-time", "lib");
+const root = path.join(__dirname, "..", "lib");
 const ctx = { console, crypto: require("crypto").webcrypto,
               TextEncoder, TextDecoder, btoa, atob };
 ctx.globalThis = ctx;
