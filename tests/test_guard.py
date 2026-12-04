@@ -623,3 +623,74 @@ def test_zero_quota_can_be_extended_by_unlock(tmp_path):
     guard.handle(report())
     guard.handle({"type": "unlock", "secret": "hunter22", "action": "release"})
     assert guard.handle(report())[0]["decision"] == "allow"
+
+
+# ---------------- 家长后台（native 通道） ----------------
+
+def test_get_config_payload(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "getConfig", "reqId": "r1"})[0]
+    assert out["type"] == "config" and out["reqId"] == "r1"
+    assert out["blockMode"] == "page"
+    assert out["dailyGameMinutes"] == 60
+    assert "games" in out and "allow" in out
+
+
+def test_set_config_applies_and_persists(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "setConfig", "reqId": "r2",
+                        "patch": {"dailyGameMinutes": 90,
+                                  "blockMode": "blank"}})[0]
+    assert out["type"] == "config"
+    assert out["dailyGameMinutes"] == 90 and out["blockMode"] == "blank"
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["dailyGameMinutes"] == 90
+
+
+def test_set_config_rejects_bad_values(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "setConfig", "reqId": "r3",
+                        "patch": {"dailyGameMinutes": 9999}})[0]
+    assert out["type"] == "config-error"
+    assert out["errors"]
+    assert guard.cfg["dailyGameMinutes"] == 60          # 未改动
+
+
+def test_set_domains_writes_file_and_reloads(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "setDomains", "reqId": "r4", "kind": "game",
+                        "domains": ["https://WWW.NewGame.com/x", "bad domain"]})[0]
+    assert out["type"] == "config"
+    assert "www.newgame.com" in out["games"]
+    assert out["ignored"] == ["bad domain"]
+    text = (tmp_path / "rules" / "game-domains.txt").read_text(encoding="utf-8")
+    assert "www.newgame.com" in text
+    assert "www.newgame.com" in guard.rules.domains      # 已热加载
+
+
+def test_set_domains_rejects_unknown_kind(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "setDomains", "kind": "oops", "domains": []})[0]
+    assert out["type"] == "config-error"
+
+
+def test_reset_today_clears_play_seconds(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    guard.handle({"type": "playTick", "seconds": 90})
+    assert guard._play_seconds() == 90
+    out = guard.handle({"type": "resetToday", "reqId": "r5"})[0]
+    assert out["playSeconds"] == 0
+
+
+def test_verify_secret_does_not_grant_quota(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    before = guard._play_quota_seconds()
+    out = guard.handle({"type": "verifySecret", "secret": "hunter22"})[0]
+    assert out["ok"] is True
+    assert guard._play_quota_seconds() == before          # 没加额度
+
+
+def test_verify_secret_wrong(tmp_path):
+    guard, _, _ = build(tmp_path, block_mode="page")
+    out = guard.handle({"type": "verifySecret", "secret": "nope"})[0]
+    assert out["ok"] is False and out["reason"] == "bad-secret"

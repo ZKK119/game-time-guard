@@ -36,3 +36,11 @@ if (port) {
     });
   });
 }
+
+const adminBtn = document.getElementById("admin");
+if (adminBtn) {
+  adminBtn.addEventListener("click", () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL("admin.html") });
+    window.close();
+  });
+}

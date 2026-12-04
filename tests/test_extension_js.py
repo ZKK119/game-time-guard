@@ -132,3 +132,20 @@ def test_play_delta_accounting():
     assert r["long"] == 0             # 超过 2 分钟视为休眠，不补记
     assert r["capped"] == 90          # 单次上限 90 秒
     assert r["back"] == 0             # 时钟回拨
+
+
+def test_admin_page_ids_exist():
+    """后台脚本里 $('x') 引用的元素必须在 admin.html 里存在（防手滑）。"""
+    import re
+    html = (ROOT / "extension" / "admin.html").read_text(encoding="utf-8")
+    js = (ROOT / "extension" / "admin.js").read_text(encoding="utf-8")
+    ids = set(re.findall(r'id="([^"]+)"', html))
+    used = set(re.findall(r'\$\("([^"]+)"\)', js))
+    assert used <= ids, sorted(used - ids)
+
+
+def test_admin_html_loads_local_assets_only():
+    """后台页不能引外链（MV3 CSP 会拦，也会泄露）。"""
+    html = (ROOT / "extension" / "admin.html").read_text(encoding="utf-8")
+    assert "http://" not in html and "https://" not in html
+    assert "admin.js" in html and "admin.css" in html

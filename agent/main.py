@@ -13,6 +13,8 @@ from pathlib import Path
 from agent import judge as judge_mod
 from agent.auth import AttemptLimiter, normalize_recovery, verify_secret
 from agent.config import load_config, save_config
+from agent.domain_files import read_domains, sanitize_domains, write_domains
+from agent.settings import apply_settings
 from agent.hold import HoldTracker
 from agent.hotkeys import KeyboardBlocker
 from agent.ledger import Ledger
@@ -96,6 +98,17 @@ class Guard:
             return self._on_unlock(msg)
         if kind == "playTick":
             return self._on_play_tick(msg)
+        if kind == "getConfig":
+            return [{"type": "config", "reqId": msg.get("reqId"),
+                     **self._config_payload()}]
+        if kind == "setConfig":
+            return self._on_set_config(msg)
+        if kind == "setDomains":
+            return self._on_set_domains(msg)
+        if kind == "resetToday":
+            return self._on_reset_today(msg)
+        if kind == "verifySecret":
+            return self._on_verify_secret(msg)
         if kind == "status":
             return [{"type": "status", "state": self.state,
                      "passRemaining": self.ledger.pass_remaining()}]
@@ -290,6 +303,96 @@ class Guard:
                  "goalSeconds": self._play_quota_seconds(),
                  "quotaMet": met,
                  "remainingSeconds": int(self._play_remaining() // 1000)}]
+
+    # ---------- 家长后台 ----------
+    def _rules_files(self) -> tuple[Path, Path]:
+        return (self.base / "rules" / "game-domains.txt",
+                self.base / "rules" / "allow-domains.txt")
+
+    def _config_payload(self) -> dict:
+        game_file, allow_file = self._rules_files()
+        games, _ = read_domains(game_file)
+        allow, _ = read_domains(allow_file)
+        return {
+            "mode": self.cfg.get("mode"),
+            "blockMode": self.cfg.get("blockMode", "page"),
+            "dailyGameMinutes": int(self.cfg.get("dailyGameMinutes") or 0),
+            "passMinutes": int(self.cfg.get("passMinutes") or 0),
+            "scoreThreshold": int(self.cfg.get("scoreThreshold") or 0),
+            "playSeconds": self._play_seconds(),
+            "bonusSeconds": self._play_bonus_seconds(),
+            "quotaSeconds": self._play_quota_seconds(),
+            "games": games,
+            "allow": allow,
+        }
+
+    def _reload_rules(self) -> None:
+        self.rules = judge_mod.load_rules(
+            self.base, threshold=int(self.cfg["scoreThreshold"]))
+
+    def _on_verify_secret(self, msg: dict) -> list[dict]:
+        """只校验口令，不改额度（后台登录用，和页面解锁不是一回事）。"""
+        req = msg.get("reqId")
+        if self.limiter.is_locked():
+            return [{"type": "verify", "reqId": req, "ok": False,
+                     "reason": "too-many-attempts"}]
+        secret = str(msg.get("secret", ""))
+        ok = (verify_secret(secret, self.cfg.get("password_hash", ""))
+              or verify_secret(normalize_recovery(secret),
+                               self.cfg.get("recovery_hash", "")))
+        if not ok:
+            self.limiter.register_failure()
+            return [{"type": "verify", "reqId": req, "ok": False,
+                     "reason": "bad-secret"}]
+        self.limiter.reset()
+        self._log("admin login ok")
+        return [{"type": "verify", "reqId": req, "ok": True}]
+
+    def _on_set_config(self, msg: dict) -> list[dict]:
+        patch = msg.get("patch") or {}
+        out, errors = apply_settings(
+            self.cfg,
+            daily_game_minutes=patch.get("dailyGameMinutes"),
+            block_mode=patch.get("blockMode"),
+            pass_minutes=patch.get("passMinutes"),
+            score_threshold=patch.get("scoreThreshold"),
+            mode=patch.get("mode"),
+        )
+        if errors:
+            return [{"type": "config-error", "reqId": msg.get("reqId"),
+                     "errors": errors}]
+        save_config(self.base, out)
+        self.cfg = out
+        self._reload_rules()
+        self._log(f"config updated: {sorted(patch.keys())}")
+        return [{"type": "config", "reqId": msg.get("reqId"),
+                 **self._config_payload()}]
+
+    def _on_set_domains(self, msg: dict) -> list[dict]:
+        kind = msg.get("kind")
+        if kind not in ("game", "allow"):
+            return [{"type": "config-error", "reqId": msg.get("reqId"),
+                     "errors": ["kind 只能是 game 或 allow"]}]
+        game_file, allow_file = self._rules_files()
+        path = game_file if kind == "game" else allow_file
+        good, bad = sanitize_domains(msg.get("domains") or [])
+        _, others = read_domains(path)
+        write_domains(path, good, others)
+        self._reload_rules()
+        self._log(f"domains({kind}) updated: {len(good)} 条, 忽略 {len(bad)} 条")
+        payload = self._config_payload()
+        if bad:
+            payload["ignored"] = bad
+        return [{"type": "config", "reqId": msg.get("reqId"), **payload}]
+
+    def _on_reset_today(self, msg: dict) -> list[dict]:
+        today = self._today()
+        self.ledger.state["play"] = {"date": today, "seconds": 0.0,
+                                     "bonusSeconds": 0.0}
+        self.ledger.save()
+        self._log("reset today's play time")
+        return [{"type": "config", "reqId": msg.get("reqId"),
+                 **self._config_payload()}]
 
     def _bump_hits(self) -> int:
         """按天累计命中次数，供页面显示（数字必须是真的）。"""

@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent.config import load_config, save_config, write_json
+from agent.domain_files import read_domains, write_domains
 from agent.settings import (apply_settings, normalize_domain, play_today_bonus,
                             play_today_seconds)
 
@@ -31,28 +32,6 @@ STATE_FILE = BASE / "state" / "state.json"
 
 def today() -> str:
     return time.strftime("%Y-%m-%d", time.localtime())
-
-
-def read_domains(path: Path) -> tuple[list[str], list[str]]:
-    """返回 (域名, 注释行)；注释与 # 标题关键词原样保留。"""
-    domains: list[str] = []
-    others: list[str] = []
-    if not path.exists():
-        return domains, others
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if line.startswith("//") or line.startswith("#"):
-            others.append(raw)
-        else:
-            domains.append(line)
-    return domains, others
-
-
-def write_domains(path: Path, domains: list[str], others: list[str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(others + domains) + "\n", encoding="utf-8")
 
 
 def cmd_show() -> int:

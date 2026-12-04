@@ -4,6 +4,7 @@
 <style>
   body { font: 13px/1.6 "Microsoft YaHei", sans-serif; width: 270px; padding: 12px; }
   code { background: #f3f3f3; padding: 1px 4px; }
+  button { width: 100%; padding: 8px; font-size: 13px; cursor: pointer; }
   .muted { color: #777; }
 </style>
 <h3>学习守护</h3>
@@ -12,5 +13,6 @@
 <p>通行证剩余：<span id="pass">—</span></p>
 <p id="err" class="muted"></p>
 <p class="muted">紧急解锁：按住 <code>Ctrl+Alt+Shift+Q</code> 5 秒</p>
+<p><button id="admin" type="button">家长设置…</button></p>
 <p class="muted">关闭拦截：在本页上方「管理扩展」里停用（会立即失效）</p>
 <script src="popup.js"></script>

@@ -17,6 +17,7 @@ let lastReportKey = "";
 let lastSampleAt = 0;
 const tabUrls = new Map();
 const pendingUnlocks = new Map();
+const pendingAdmin = new Map();
 
 let play = { goalMinutes: 0, seconds: 0, quotaMet: false };
 const allowedTabs = new Map();   // tabId -> 被判定为"允许游戏"时的 URL
@@ -106,6 +107,12 @@ function onHostMessage(msg) {
   }
   if (msg.type === "unlocked" || msg.type === "unlock-failed") {
     resolveUnlock(msg);
+  }
+  if (msg.reqId && pendingAdmin.has(msg.reqId)) {
+    const entry = pendingAdmin.get(msg.reqId);
+    pendingAdmin.delete(msg.reqId);
+    clearTimeout(entry.timer);
+    entry.resolve({ ok: msg.type !== "config-error", data: msg });
   }
   if (msg.type === "pass") {
     chrome.storage.local.set({ lastPass: msg.minutes });
@@ -202,7 +209,36 @@ async function reportOnce() {
   }
 }
 
+function adminSend(payload, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    if (!port) return resolve({ ok: false, reason: "daemon-down" });
+    const reqId = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const timer = setTimeout(() => {
+      if (pendingAdmin.delete(reqId)) resolve({ ok: false, reason: "timeout" });
+    }, timeoutMs);
+    pendingAdmin.set(reqId, { resolve, timer });
+    port.postMessage({ ...payload, reqId });
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg && msg.type === "admin-login") {
+    adminSend({ type: "verifySecret", secret: msg.secret })
+      .then((r) => {
+        if (!r.ok) return sendResponse({ ok: false, reason: r.reason });
+        sendResponse({ ok: Boolean(r.data && r.data.ok),
+                       reason: r.data && r.data.reason });
+      });
+    return true;
+  }
+  if (msg && msg.type === "admin-request") {
+    const op = msg.op;
+    const payload = msg.payload || {};
+    adminSend({ type: op, ...payload })
+      .then((r) => sendResponse(r))
+      .catch(() => sendResponse({ ok: false, reason: "error" }));
+    return true;
+  }
   if (!msg || msg.type !== "unlock-from-page") return false;
   if (!port) {
     sendResponse({ ok: false, reason: "daemon-down" });
