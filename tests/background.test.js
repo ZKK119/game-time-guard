@@ -4,7 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const ROOT = path.join(__dirname, "..");
+const ROOT = path.join(__dirname, "..", "extension");
 
 function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
                    tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {

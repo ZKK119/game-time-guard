@@ -4,7 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const root = path.join(__dirname, "..", "lib");
+const root = path.join(__dirname, "..", "extension", "lib");
 
 function makeCtx() {
   const store = {};

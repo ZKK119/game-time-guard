@@ -10,7 +10,7 @@
 
 1. Chrome / Edge 打开 `chrome://extensions`（Edge 是 `edge://extensions`）
 2. 打开「开发者模式」
-3. 点「加载解压缩的扩展」，选择本目录（含 `manifest.json` 的这一层）
+3. 点「加载解压缩的扩展」，选择本仓库下的 **`extension`** 文件夹
 4. 装好后点工具栏图标，应能看到「家庭游戏时间」弹窗
 
 ## 首次设置（家长）
@@ -68,10 +68,13 @@
 
 ## 目录结构
 
+扩展源码在 `extension/`（加载扩展时选这个文件夹）：
+
 ```
-manifest.json          扩展清单（MV3）
-background.js          判定 + 拦截 + 计时（每 30 秒一跳）
-lib/
+extension/
+  manifest.json        扩展清单（MV3）
+  background.js        判定 + 拦截 + 计时（每 30 秒一跳）
+  lib/
   schema.js            存储模型与默认规则
   rules.js             规则校验/归一化/预设/节假日例外
   policy-engine.js     决策：ALLOW / BLOCK / PAUSE / REVIEW
@@ -79,12 +82,12 @@ lib/
   judge.js             识别：名单 / 关键词 / 特征打分
   store.js             storage 读写封装（统一校验）
   auth.js              家长认证：PBKDF2 / 锁定 / 会话
-  probe.js             注入页面主世界采集特征
-pages/
+    probe.js           注入页面主世界采集特征
+  pages/
   popup.html/js        状态弹窗
-  dashboard.html/js    家长后台（规则/今日/名单）
-  block.html/js        孩子端拦截页
-  reload.html/js       改了代码后重载扩展（替代扩展页按钮）
+    dashboard.html/js  家长后台（规则/今日/名单）
+    block.html/js      孩子端拦截页
+    reload.html/js     改了代码后重载扩展（替代扩展页按钮）
 dev/serve.js           本地假游戏页（测试识别用）
 tests/*.test.js        node 用例
 ```
