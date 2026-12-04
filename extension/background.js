@@ -82,7 +82,17 @@ function onHostMessage(msg) {
     const tabId = msg.tabId;
     if (typeof tabId === "number") {
       if (msg.decision === "allow") {
-        allowedTabs.set(tabId, tabUrls.get(tabId) || "");
+        const known = tabUrls.get(tabId) || "";
+        if (known) {
+          allowedTabs.set(tabId, known);
+        } else {
+          // SW 重启后 tabUrls 会丢，用 tabs.get 兜底，否则计时永远不启动
+          try {
+            chrome.tabs.get(tabId, (tab) => {
+              if (tab && tab.url) allowedTabs.set(tabId, tab.url);
+            });
+          } catch (_) {}
+        }
       } else {
         allowedTabs.delete(tabId);
       }
@@ -138,7 +148,17 @@ function applyBlock(msg) {
 }
 
 function showBlocked(msg) {
-  const url = tabUrls.get(msg.tabId) || "";
+  const known = tabUrls.get(msg.tabId) || "";
+  if (known) return renderBlocked(msg, known);
+  // 缓存里没有（Service Worker 重启 / 首次）→ 向浏览器要一次
+  try {
+    chrome.tabs.get(msg.tabId, (tab) => renderBlocked(msg, (tab && tab.url) || ""));
+  } catch (_) {
+    renderBlocked(msg, "");
+  }
+}
+
+function renderBlocked(msg, url) {
   let host = "";
   try { host = url ? new URL(url).hostname : ""; } catch (_) {}
   const info = { url, host, at: Date.now(), reason: msg.reason || "",

@@ -6,7 +6,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 NODE = shutil.which("node")
-SUITES = sorted((ROOT / "tests").glob("gametime_*.test.js"))
+SUITES = sorted(list((ROOT / "tests").glob("gametime_*.test.js"))
+                + list((ROOT / "tests").glob("extension_*.test.js")))
 
 
 def test_gametime_core_suite_passes():
