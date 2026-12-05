@@ -73,6 +73,9 @@ namespace SoftwareGuard
         public int IdleSeconds { get; set; }
         public int PollSeconds { get; set; }
         public bool AutoStart { get; set; }
+        public bool HudEnabled { get; set; }
+        public string HudCorner { get; set; }
+        public double HudScale { get; set; }
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -87,6 +90,9 @@ namespace SoftwareGuard
             IdleSeconds = 120;
             PollSeconds = 3;
             AutoStart = false;
+            HudEnabled = true;
+            HudCorner = "tr";
+            HudScale = 1.0;
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -137,6 +143,9 @@ namespace SoftwareGuard
             GraceSeconds = Math.Max(0, Math.Min(300, GraceSeconds));
             IdleSeconds = Math.Max(30, Math.Min(600, IdleSeconds));
             PollSeconds = Math.Max(1, Math.Min(30, PollSeconds));
+            if (HudCorner != "tl" && HudCorner != "tr" && HudCorner != "bl" && HudCorner != "br")
+                HudCorner = "tr";
+            HudScale = Math.Max(0.8, Math.Min(1.8, HudScale <= 0 ? 1.0 : HudScale));
             return this;
         }
     }
@@ -293,6 +302,7 @@ namespace SoftwareGuard
         private NotifyIcon _tray;
         private Timer _timer;
         private AlertForm _alert;
+        private HudForm _hud;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
         private DateTime _pausedUntil = DateTime.MinValue;
@@ -702,6 +712,8 @@ namespace SoftwareGuard
 
             var fg = ForegroundExe();
             var isPlaying = targets.Contains(fg);
+
+            UpdateHud(isPlaying);
             var idle = Native.IdleSeconds();
 
             string reason;
@@ -734,6 +746,31 @@ namespace SoftwareGuard
             else if (!isPlaying)
             {
                 _violationSince = DateTime.MinValue;
+            }
+        }
+
+        private void UpdateHud(bool show)
+        {
+            if (_cfg.HudEnabled && show)
+            {
+                if (_hud == null || _hud.IsDisposed)
+                {
+                    _hud = new HudForm();
+                    _hud.Configure(_cfg.HudCorner, _cfg.HudScale);
+                    _hud.SetValues(_usage.UsedMs, RemainingMs(), Math.Max(1, _cfg.DailyMinutes) * 60000.0);
+                    _hud.Show();
+                    AppendLog("角标已显示（" + _cfg.HudCorner + "，" + _cfg.HudScale.ToString("0.00") + "x）");
+                }
+                else if (!_hud.Visible)
+                {
+                    _hud.Show();
+                }
+                _hud.Configure(_cfg.HudCorner, _cfg.HudScale);
+                _hud.SetValues(_usage.UsedMs, RemainingMs(), Math.Max(1, _cfg.DailyMinutes) * 60000.0);
+            }
+            else if (_hud != null && _hud.Visible)
+            {
+                _hud.Hide();
             }
         }
 
@@ -825,6 +862,7 @@ namespace SoftwareGuard
                     SaveConfig(_cfg);
                     _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
                     SyncAutoStart();
+                    if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
                     UpdateTooltip();
                     AppendLog("设置已保存");
                 }
@@ -887,9 +925,134 @@ namespace SoftwareGuard
             if (!AskPassword("退出守护")) return;
             SaveUsage();
             _timer.Stop();
+            if (_hud != null) { try { _hud.Hide(); _hud.Dispose(); } catch { } _hud = null; }
             _tray.Visible = false;
             _tray.Dispose();
             ExitThread();
+        }
+    }
+
+    // ---------------- 屏幕角标（在游戏画面上常驻显示） ----------------
+    public class HudForm : Form
+    {
+        private readonly Timer _ticker;
+        private double _baseUsedMs;
+        private double _baseLeftMs;
+        private double _baseQuotaMs = 1;
+        private DateTime _baseAt = DateTime.Now;
+        private string _corner = "tr";
+        private double _scale = 1.0;
+
+        public HudForm()
+        {
+            Text = "SoftwareGuardHUD";          // 仅供排查定位，用户看不到
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(12, 17, 28);
+            Opacity = 0.92;
+            DoubleBuffered = true;
+
+            _ticker = new Timer { Interval = 1000 };
+            _ticker.Tick += (s, e) => { Reposition(); Invalidate(); };
+            _ticker.Start();
+            Size = new Size(240, 66);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x80;          // WS_EX_TOOLWINDOW 不进 Alt-Tab
+                cp.ExStyle |= 0x08000000;    // WS_EX_NOACTIVATE 不抢焦点
+                cp.ExStyle |= 0x80000;       // WS_EX_LAYERED
+                cp.ExStyle |= 0x20;          // WS_EX_TRANSPARENT 鼠标穿透
+                return cp;
+            }
+        }
+
+        public void Configure(string corner, double scale)
+        {
+            _corner = corner;
+            _scale = scale <= 0 ? 1.0 : scale;
+            Size = new Size((int)(240 * _scale), (int)(66 * _scale));
+            Reposition();
+            Invalidate();
+        }
+
+        /// 后台每跳给一次真值，界面自己按秒走
+        public void SetValues(double usedMs, double leftMs, double quotaMs)
+        {
+            _baseUsedMs = usedMs;
+            _baseLeftMs = leftMs;
+            _baseQuotaMs = Math.Max(1, quotaMs);
+            _baseAt = DateTime.Now;
+            Invalidate();
+        }
+
+        private static string Clock(double ms)
+        {
+            var total = (int)Math.Max(0, ms / 1000);
+            var h = total / 3600;
+            var m = (total % 3600) / 60;
+            var sec = total % 60;
+            return h > 0
+                ? h + ":" + m.ToString("00") + ":" + sec.ToString("00")
+                : m.ToString("00") + ":" + sec.ToString("00");
+        }
+
+        private void Reposition()
+        {
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            var m = (int)(14 * _scale);
+            if (_corner == "tl") Location = new Point(wa.Left + m, wa.Top + m);
+            else if (_corner == "tr") Location = new Point(wa.Right - Width - m, wa.Top + m);
+            else if (_corner == "bl") Location = new Point(wa.Left + m, wa.Bottom - Height - m);
+            else Location = new Point(wa.Right - Width - m, wa.Bottom - Height - m);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using (var bg = new SolidBrush(Color.FromArgb(12, 17, 28)))
+                g.FillRectangle(bg, ClientRectangle);
+
+            var drift = (DateTime.Now - _baseAt).TotalMilliseconds;
+            var used = _baseUsedMs + drift;
+            var left = Math.Max(0, _baseLeftMs - drift);
+            var leftMin = left / 60000.0;
+            var color = leftMin <= 5 ? Color.FromArgb(248, 113, 113)
+                      : leftMin <= 15 ? Color.FromArgb(251, 191, 36)
+                      : Color.FromArgb(74, 222, 128);
+
+            using (var f = new Font("Consolas", (float)(11 * _scale), FontStyle.Regular))
+            using (var fm = new Font("Consolas", (float)(14 * _scale), FontStyle.Bold))
+            using (var white = new SolidBrush(Color.FromArgb(232, 238, 252)))
+            using (var accent = new SolidBrush(color))
+            {
+                var y = (int)(7 * _scale);
+                g.DrawString("已玩 " + Clock(used), f, white, 11 * (float)_scale, y);
+                var w1 = g.MeasureString("已玩 " + Clock(used), f).Width;
+                g.DrawString("剩 " + Clock(left), fm, accent, 11 * (float)_scale + w1 + 10, y - 2);
+            }
+
+            // 进度条
+            var barTop = (int)(44 * _scale);
+            var barLeft = (int)(11 * _scale);
+            var barW = Width - (int)(22 * _scale);
+            var barH = (int)(5 * _scale);
+            using (var track = new SolidBrush(Color.FromArgb(70, 255, 255, 255)))
+                g.FillRectangle(track, barLeft, barTop, barW, barH);
+            var pct = Math.Max(0, Math.Min(1, _baseLeftMs / _baseQuotaMs));
+            using (var fill = new SolidBrush(color))
+                g.FillRectangle(fill, barLeft, barTop, (int)(barW * pct), barH);
         }
     }
 
@@ -973,6 +1136,9 @@ namespace SoftwareGuard
         private CheckBox _kill;
         private CheckBox _minimize;
         private CheckBox _autoStart;
+        private CheckBox _hudOn;
+        private ComboBox _hudCorner;
+        private NumericUpDown _hudScale;
         private readonly Dictionary<string, CheckBox> _dayOn = new Dictionary<string, CheckBox>();
         private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
         private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
@@ -1120,11 +1286,22 @@ namespace SoftwareGuard
             _kill = new CheckBox { Text = "宽限期结束后结束进程", Left = 20, Top = 96, Width = 260, Checked = true };
             _minimize = new CheckBox { Text = "先最小化窗口", Left = 20, Top = 124, Width = 260, Checked = true };
             _autoStart = new CheckBox { Text = "开机自动启动（当前用户）", Left = 20, Top = 160, Width = 260 };
+            _hudOn = new CheckBox { Text = "在游戏画面上显示计时角标（已玩 / 剩余）", Left = 20, Top = 196, Width = 320, Checked = true };
+            _hudCorner = new ComboBox { Left = 96, Top = 226, Width = 110, DropDownStyle = ComboBoxStyle.DropDownList };
+            _hudCorner.Items.AddRange(new object[] { "右上角", "左上角", "右下角", "左下角" });
+            _hudScale = new NumericUpDown { Left = 300, Top = 226, Width = 70, Minimum = 80, Maximum = 180, Increment = 10, Value = 100 };
             page3.Controls.AddRange(new Control[]
             {
                 new Label { Text = "提示多少秒后自动处理", Left = 20, Top = 23, Width = 160 }, _warn,
                 new Label { Text = "再等多少秒后结束进程", Left = 20, Top = 59, Width = 160 }, _grace,
-                _kill, _minimize, _autoStart,
+                _kill, _minimize, _autoStart, _hudOn,
+                new Label { Text = "角标位置", Left = 20, Top = 229, Width = 70 }, _hudCorner,
+                new Label { Text = "大小 %", Left = 232, Top = 229, Width = 60 }, _hudScale,
+                new Label
+                {
+                    Text = "角标只在被控程序处于前台时出现，鼠标可以穿透，不挡操作。",
+                    Left = 20, Top = 258, Width = 480, Height = 22, ForeColor = Color.DimGray,
+                },
             });
             tabs.TabPages.Add(page3);
 
@@ -1192,6 +1369,11 @@ namespace SoftwareGuard
             _kill.Checked = _cfg.KillProcess;
             _minimize.Checked = _cfg.MinimizeWindow;
             _autoStart.Checked = _cfg.AutoStart;
+            _hudOn.Checked = _cfg.HudEnabled;
+            var corners = new[] { "tr", "tl", "br", "bl" };
+            var idx = Array.IndexOf(corners, _cfg.HudCorner);
+            _hudCorner.SelectedIndex = idx < 0 ? 0 : idx;
+            _hudScale.Value = (decimal)Math.Round(_cfg.HudScale * 100);
 
             foreach (var k in DayKeys)
             {
@@ -1236,6 +1418,10 @@ namespace SoftwareGuard
             cfg.KillProcess = _kill.Checked;
             cfg.MinimizeWindow = _minimize.Checked;
             cfg.AutoStart = _autoStart.Checked;
+            cfg.HudEnabled = _hudOn.Checked;
+            var cornersOut = new[] { "tr", "tl", "br", "bl" };
+            cfg.HudCorner = cornersOut[Math.Max(0, _hudCorner.SelectedIndex)];
+            cfg.HudScale = (double)_hudScale.Value / 100.0;
             cfg.Exceptions = _cfg.Exceptions ?? new Dictionary<string, DayRule>();
             cfg.IdleSeconds = _cfg.IdleSeconds;
             cfg.PollSeconds = _cfg.PollSeconds;
@@ -1457,6 +1643,21 @@ namespace SoftwareGuard
             catch (Exception ex)
             {
                 sb.AppendLine("FAIL  设置窗口构造: " + ex.Message);
+                fail++;
+            }
+
+            try
+            {
+                using (var h = new HudForm())
+                {
+                    h.Configure("br", 1.2);
+                    h.SetValues(754000, 2846000, 3600000);
+                    check("角标窗口能构造并设置数值", h.Width > 0);
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  角标窗口: " + ex.Message);
                 fail++;
             }
 
