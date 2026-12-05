@@ -26,10 +26,10 @@ body {
   width: 42px; height: 42px; border-radius: 50%;
   border: 2px solid var(--red); color: var(--red);
   display: grid; place-items: center; font-size: 24px; font-weight: 700;
-  margin-bottom: 16px;
+  margin: 0 auto 16px;
 }
-h1 { font-size: 22px; margin: 0 0 8px; }
-.lead { color: var(--muted); margin: 0 0 20px; }
+h1 { font-size: 22px; margin: 0 0 8px; text-align: center; }
+.lead { color: var(--muted); margin: 0 0 20px; text-align: center; }
 .facts { margin: 0 0 18px; border-top: 1px solid var(--line); }
 .facts > div {
   display: grid; grid-template-columns: 96px 1fr;
@@ -37,12 +37,13 @@ h1 { font-size: 22px; margin: 0 0 8px; }
 }
 dt { color: var(--muted); font-size: 13px; }
 dd { margin: 0; font-family: var(--mono); font-size: 13px; }
-.note { color: #5f6d7e; font-size: 12px; margin: 0 0 18px; }
+.note { color: #5f6d7e; font-size: 12px; margin: 0 0 18px; text-align: center; line-height: 1.7; }
 button {
   border: 1px solid #33404f; background: #1a222c; color: #dbe4ee;
   padding: 9px 20px; font-size: 13px; cursor: pointer;
 }
 button:hover { background: #222c37; }
+.card > button { display: block; margin: 0 auto; }
 
 /* 顶部保护声明 */
 .guard {
@@ -54,7 +55,7 @@ button:hover { background: #222c37; }
   border-radius: 12px;
   background: #fff6e8;
   border: 1px solid #ffd9a3;
-  text-align: left;
+  text-align: center;
 }
-.guard strong { font-size: 17px; color: #8a5a00; }
-.guard span { font-size: 14.5px; line-height: 1.6; color: #6b4a12; }
+.guard strong { font-size: 17px; color: #8a5a00; text-align: center; }
+.guard span { font-size: 14.5px; line-height: 1.65; color: #6b4a12; text-align: center; }
