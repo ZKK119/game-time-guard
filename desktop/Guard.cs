@@ -312,6 +312,12 @@ namespace SoftwareGuard
             _timer.Start();
 
             SyncAutoStart();
+            if (!IsElevated())
+            {
+                _tray.ShowBalloonTip(10000, "当前未以管理员身份运行",
+                    "普通权限下：任务管理器可以结束本程序，也无法管控以管理员身份运行的游戏客户端。"
+                    + "建议用「安装.cmd」以管理员方式安装。", ToolTipIcon.Warning);
+            }
             if (_cfg.Targets.Count == 0)
             {
                 _tray.ShowBalloonTip(8000, "软件时长守护", "还没有添加要管控的程序。右键托盘图标 → 设置 → 添加程序。",
@@ -481,6 +487,42 @@ namespace SoftwareGuard
             {
                 File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\t" + line + "\r\n",
                     new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ---------- 权限 ----------
+        private static bool IsElevated()
+        {
+            try
+            {
+                using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                    return new System.Security.Principal.WindowsPrincipal(id)
+                        .IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        private static void RunHidden(string file, string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(file, args)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.StandardOutput.ReadToEnd();
+                        p.StandardError.ReadToEnd();
+                        p.WaitForExit(8000);
+                    }
+                }
             }
             catch { }
         }
@@ -766,23 +808,52 @@ namespace SoftwareGuard
             }
         }
 
+        private void RemoveRunKey()
+        {
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (key != null && key.GetValue("SoftwareGuard") != null)
+                        key.DeleteValue("SoftwareGuard", false);
+                }
+            }
+            catch { }
+        }
+
+        /// 提权运行时用计划任务（最高权限、普通用户杀不掉）；
+        /// 普通权限时退回注册表 Run 项（弱一档，但不需要管理员）。
         private void SyncAutoStart()
         {
             try
             {
-                var key = Registry.CurrentUser.OpenSubKey(
-                    @"Software\Microsoft\Windows\CurrentVersion\Run", true);
-                if (key == null) return;
                 var exe = Application.ExecutablePath;
-                if (_cfg.AutoStart)
+                if (IsElevated())
                 {
-                    var current = key.GetValue("SoftwareGuard") as string;
-                    var want = "\"" + exe + "\"";
-                    if (current != want) key.SetValue("SoftwareGuard", want);
+                    if (_cfg.AutoStart)
+                        RunHidden("schtasks", "/create /tn \"SoftwareGuard\" /tr \"\\\"" + exe
+                            + "\\\"\" /sc onlogon /rl highest /f");
+                    else
+                        RunHidden("schtasks", "/delete /tn \"SoftwareGuard\" /f");
+                    RemoveRunKey();          // 避免和旧的 Run 项重复启动
+                    return;
                 }
-                else if (key.GetValue("SoftwareGuard") != null)
+
+                using (var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run", true))
                 {
-                    key.DeleteValue("SoftwareGuard", false);
+                    if (key == null) return;
+                    if (_cfg.AutoStart)
+                    {
+                        var current = key.GetValue("SoftwareGuard") as string;
+                        var want = "\"" + exe + "\"";
+                        if (current != want) key.SetValue("SoftwareGuard", want);
+                    }
+                    else if (key.GetValue("SoftwareGuard") != null)
+                    {
+                        key.DeleteValue("SoftwareGuard", false);
+                    }
                 }
             }
             catch { }
