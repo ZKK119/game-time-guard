@@ -30,7 +30,7 @@
     const w = weights || {};
     let score = 0;
     const hits = [];
-    if (Number(features.canvas_ratio || 0) >= 0.6) {
+    if (Number(features.canvas_ratio || 0) >= 0.35) {
       score += Number(w.canvas_ratio || 0);
       hits.push("canvas_ratio");
     }

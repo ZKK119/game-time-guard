@@ -30,9 +30,14 @@ function makeEnv() {
   }
 
   const keyboardHandlers = {};
+  const contexts = {};
+  class FakeCanvas {
+    getContext(type) { contexts.last = type; return {}; }
+  }
   const window = {
     addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
     RTCPeerConnection: FakePC,
+    HTMLCanvasElement: FakeCanvas,
   };
   const navigator = {
     keyboard: {
@@ -49,7 +54,7 @@ function makeEnv() {
   ctx.window.navigator = navigator;
   vm.createContext(ctx);
   vm.runInContext(src, ctx, { filename: "watch.js" });
-  return { ctx, window, navigator, clock, listeners, intervals, keyboardHandlers, FakePC };
+  return { ctx, window, navigator, clock, listeners, intervals, keyboardHandlers, FakePC, FakeCanvas };
 }
 
 const results = [];
@@ -121,6 +126,17 @@ async function it(name, fn) {
     const rtc = env.window.__sgWatchSnapshot().rtc;
     assert.strictEqual(rtc.outVideo, true);
     assert.ok(rtc.outKbps > 1000, "上行码率没算出来：" + rtc.outKbps);
+  });
+
+  await it("记录页面真实使用的渲染后端", () => {
+    const env = makeEnv();
+    const canvas = new env.FakeCanvas();
+    canvas.getContext("2d");
+    assert.strictEqual(env.window.__sgWatchSnapshot().canvasGpu, "", "2d 不该被当成 GPU");
+    canvas.getContext("webgl");
+    assert.strictEqual(env.window.__sgWatchSnapshot().canvasGpu, "webgl");
+    canvas.getContext("webgpu");
+    assert.strictEqual(env.window.__sgWatchSnapshot().canvasGpu, "webgpu");
   });
 
   await it("重复注入不会叠加监听器", () => {

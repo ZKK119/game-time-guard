@@ -8,7 +8,7 @@ const assert = require("assert");
 const ROOT = path.join(__dirname, "..", "extension");
 const src = fs.readFileSync(path.join(ROOT, "lib", "probe.js"), "utf8");
 
-function makeEnv({ globals = {}, gpu = false, swf = false, canvases = [] } = {}) {
+function makeEnv({ globals = {}, gpu = false, canvasGpu = "", swf = false, canvases = [] } = {}) {
   const fakeCanvas = () => ({
     getBoundingClientRect: () => ({ width: 100, height: 100 }),
     getContext: () => null,
@@ -29,6 +29,8 @@ function makeEnv({ globals = {}, gpu = false, swf = false, canvases = [] } = {})
   };
   const window = {
     innerWidth: 1600, innerHeight: 900, document,
+    __sgWatchSnapshot: () => ({ keyRate: 0, touchRate: 0, keyboardLock: false,
+                                canvasGpu, rtc: { inKbps: 0, outKbps: 0, outVideo: false, pcs: 0 } }),
     ...globals,
   };
   const navigator = { gpu: gpu ? { requestAdapter() {} } : undefined };
@@ -73,9 +75,14 @@ async function it(name, fn) {
     assert.ok(c.engines.includes("EmulatorJS"));
   });
 
-  await it("识别 WebGPU", async () => {
-    const f = await makeEnv({ gpu: true }).studyGuardProbe();
+  await it("识别 WebGPU：页面真的创建了 webgpu 画布才算", async () => {
+    const f = await makeEnv({ canvasGpu: "webgpu" }).studyGuardProbe();
     assert.strictEqual(f.webgpu, true);
+  });
+
+  await it("只有 navigator.gpu 存在不算 WebGPU（每个页面都有，会误判）", async () => {
+    const f = await makeEnv({ gpu: true, canvasGpu: "" }).studyGuardProbe();
+    assert.strictEqual(f.webgpu, false);
   });
 
   await it("识别页面里的 .swf 嵌入", async () => {

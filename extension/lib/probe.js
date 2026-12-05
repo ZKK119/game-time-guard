@@ -37,14 +37,6 @@ self.studyGuardProbe = async function studyGuardProbe() {
     return { ratio: Math.min(1, ratio), playing };
   }
 
-  function hasWebGPU() {
-    try {
-      return Boolean(navigator.gpu && typeof navigator.gpu.requestAdapter === "function");
-    } catch (_) {
-      return false;
-    }
-  }
-
   function flashEmbed() {
     try {
       return Boolean(document.querySelector(
@@ -78,7 +70,10 @@ self.studyGuardProbe = async function studyGuardProbe() {
     pointer_lock: Boolean(document.pointerLockElement),
     no_scroll: noScroll(),
     iframes: frameCount,
-    webgpu: hasWebGPU(),
+    href: String((window.location && window.location.href) || "").slice(0, 140),
+    canvases: document.querySelectorAll("canvas").length,
+    // 只有页面真的创建了 webgpu 画布才算；光有 navigator.gpu 不算（每个页面都有）
+    webgpu: Boolean(watch && watch.canvasGpu === "webgpu"),
     flash_embed: flashEmbed(),
     // ---- 云游戏 / 串流信号 ----
     video_ratio: video.ratio,

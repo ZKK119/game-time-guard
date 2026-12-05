@@ -8,6 +8,7 @@
     keys: [],
     touches: [],
     keyboardLock: false,
+    canvasGpu: "",
     rtc: { inKbps: 0, outKbps: 0, outVideo: false, pcs: 0 },
   });
 
@@ -22,6 +23,24 @@
   try {
     window.addEventListener("keydown", () => mark(W.keys), { capture: true, passive: true });
     window.addEventListener("touchstart", () => mark(W.touches), { capture: true, passive: true });
+  } catch (_) {}
+
+  // ---- 真实渲染后端：页面实际调用了 getContext("webgpu"/"webgl") 才算 ----
+  // 只看 navigator.gpu 是否存在没意义：现代浏览器每个页面都有。
+  try {
+    const proto = window.HTMLCanvasElement && window.HTMLCanvasElement.prototype;
+    if (proto && typeof proto.getContext === "function" && !proto.__sgWrapped) {
+      const origGetContext = proto.getContext;
+      proto.getContext = function (type, ...rest) {
+        try {
+          const t = String(type || "").toLowerCase();
+          if (t.indexOf("webgpu") === 0) W.canvasGpu = "webgpu";
+          else if (t.indexOf("webgl") === 0 && W.canvasGpu !== "webgpu") W.canvasGpu = "webgl";
+        } catch (_) {}
+        return origGetContext.call(this, type, ...rest);
+      };
+      proto.__sgWrapped = true;
+    }
   } catch (_) {}
 
   // ---- 键盘锁定：云游戏几乎都会 lock 掉 Esc ----
@@ -112,6 +131,7 @@
       keyRate: rate(W.keys, now),
       touchRate: rate(W.touches, now),
       keyboardLock: Boolean(W.keyboardLock),
+      canvasGpu: W.canvasGpu || "",
       rtc: { ...W.rtc },
     };
   };

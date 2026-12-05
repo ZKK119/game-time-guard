@@ -73,6 +73,8 @@ function mergeFrames(results) {
     rtc_in_kbps: 0,
     rtc_out_kbps: 0,
     rtc_out_video: false,
+    iframes: 0,
+    frameDetails: [],
   };
   let seen = false;
   for (const frame of frames) {
@@ -95,6 +97,13 @@ function mergeFrames(results) {
     merged.rtc_in_kbps = Math.max(merged.rtc_in_kbps, Number(x.rtc_in_kbps) || 0);
     merged.rtc_out_kbps = Math.max(merged.rtc_out_kbps, Number(x.rtc_out_kbps) || 0);
     merged.rtc_out_video = merged.rtc_out_video || Boolean(x.rtc_out_video);
+    merged.iframes = Math.max(merged.iframes, Number(x.iframes) || 0);
+    merged.frameDetails.push({
+      id: frame.frameId,
+      href: String(x.href || "").slice(0, 90),
+      canvases: Number(x.canvases) || 0,
+      ratio: Math.round((Number(x.canvas_ratio) || 0) * 100) / 100,
+    });
     for (const name of x.engines || []) {
       if (!merged.engines.includes(name)) merged.engines.push(name);
     }
@@ -399,6 +408,43 @@ async function tick() {
 
 let lastBeatAt = 0;
 
+let lastJudgeKey = "";
+
+/** 记录每次「结论变化」的判定，供诊断页查看（同一个站同一结论不重复记） */
+async function logJudgement(verdict, decision, features) {
+  try {
+    const key = [verdict.host, verdict.reason, verdict.game ? "G" : "N",
+                 decision ? decision.decision : ""].join("|");
+    if (key === lastJudgeKey) return;
+    lastJudgeKey = key;
+    const data = await chrome.storage.local.get(["sg.judgeLog"]);
+    const list = Array.isArray(data["sg.judgeLog"]) ? data["sg.judgeLog"] : [];
+    list.push({
+      at: Date.now(),
+      host: verdict.host || "",
+      game: Boolean(verdict.game),
+      reason: verdict.reason || "",
+      score: Number(verdict.score) || 0,
+      hits: (verdict.hits || []).slice(0, 5),
+      action: decision ? decision.decision : "",
+      why: decision ? decision.reason : "",
+      feat: features
+        ? {
+            frames_detail: (features.frameDetails || []).slice(0, 6),
+            frames: Number(features.frames) || 1,
+            iframes: Number(features.iframes) || 0,
+            canvas: Math.round((Number(features.canvas_ratio) || 0) * 100) / 100,
+            fps: Math.round(Number(features.fps) || 0),
+            engines: (features.engines || []).join(","),
+            video: Math.round((Number(features.video_ratio) || 0) * 100) / 100,
+            rtc: Number(features.rtc_in_kbps) || 0,
+          }
+        : null,
+    });
+    await chrome.storage.local.set({ "sg.judgeLog": list.slice(-80) });
+  } catch (_) {}
+}
+
 async function tickOnce() {
   const now = Date.now();
   // 心跳只用于诊断，最多 2 分钟写一次（每次写盘都是一次磁盘 IO）
@@ -424,13 +470,15 @@ async function tickOnce() {
   }
 
   // 先用 URL/标题判：命中名单或关键词就不用往页面里注入脚本（省 CPU）
+  let features = null;
   let verdict = SG.JUDGE.prejudge({ url: tab.url, title: tab.title, rules });
   if (!verdict) {
-    const features = await probe(tab);
+    features = await probe(tab);
     verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
   }
 
   if (!verdict.game) {
+    await logJudgement(verdict, null, features);
     const closed = SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
     // 只在这几种情况下写盘：刚关掉一个会话 / 跨天 / 状态本身过期
@@ -444,6 +492,7 @@ async function tickOnce() {
   }
 
   const decision = SG.POLICY.evaluate({ now, rules, state: st, domain: verdict.host });
+  await logJudgement(verdict, decision, features);
 
   if (decision.decision === "ALLOW") {
     const win = SG.POLICY.windowFor(rules, now);
@@ -562,6 +611,18 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   // loading 就开始判：已知游戏域名可以在页面还没渲染完时就拦下来
   if (info.status === "loading" || info.status === "complete") eventTick(tabId, info);
 });
+// 页面里的点击/按键（"点一下才开始"的游戏）：立刻判一次，别等 30 秒
+let lastInputTickAt = 0;
+try {
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (!msg || msg.type !== "sg-input") return;
+    const now = Date.now();
+    if (now - lastInputTickAt < 1500) return;
+    lastInputTickAt = now;
+    tick();
+  });
+} catch (_) {}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   for (const key of Array.from(probeCache.keys())) {
     if (key.startsWith(tabId + "|")) probeCache.delete(key);

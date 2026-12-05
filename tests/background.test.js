@@ -10,7 +10,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
                    tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {
   const store = {};
   const calls = { update: [], badge: [], remove: [], inject: [] };
-  const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [] };
+  const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [], message: [] };
   let activeTab = tab;
 
   const chrome = {
@@ -20,6 +20,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
       getManifest: () => ({ version: "1.0.0" }),
       onInstalled: { addListener: (f) => listeners.installed.push(f) },
       onStartup: { addListener: (f) => listeners.startup.push(f) },
+      onMessage: { addListener: (f) => listeners.message.push(f) },
     },
     storage: {
       local: {
@@ -406,6 +407,17 @@ async function it(name, fn) {
     assert.ok(notice, "提示应该还在（第三行还有内容）");
     assert.strictEqual(notice.args[0].title, "");
     assert.strictEqual(notice.args[0].text, "  ");
+  });
+
+  await it("页面点击会立刻判定（点一下才开始的游戏）", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.state"].usedMs = 60 * 60 * 1000;
+    env.calls.update.length = 0;
+    assert.ok(env.listeners.message.length, "没有注册 onMessage");
+    env.listeners.message[0]({ type: "sg-input" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "点击后没有立刻判定");
   });
 
   let failed = 0;

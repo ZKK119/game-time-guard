@@ -5,3 +5,7 @@ __pycache__/
 *.log
 .DS_Store
 dist/
+.log*.txt
+.w
+.w2
+.shot.png

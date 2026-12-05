@@ -204,6 +204,19 @@ it("只有残缺的 .swf 横幅、没有 canvas → 不判游戏", () => {
   assert.strictEqual(v.game, false, "score=" + v.score);
 });
 
+it("canvas 占视口 40% 也算（不再要求 60%）", () => {
+  const v = JUDGE.judge({ url: "https://gpu.example/demo", title: "Demo", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 0.4, fps: 60, webgpu: true } });
+  assert.strictEqual(v.score, 40, "分数不对：" + v.score);
+  assert.strictEqual(v.game, true);
+});
+
+it("canvas 只有 20% → 不算", () => {
+  const v = JUDGE.judge({ url: "https://x.example/", title: "x", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 0.2, fps: 60 } });
+  assert.strictEqual(v.score, 10, "只该拿帧率分：" + v.score);
+});
+
 let failed = 0;
 for (const [ok, name, msg] of results) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);
