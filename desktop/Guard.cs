@@ -1675,43 +1675,52 @@ namespace SoftwareGuard
         {
             _mode = mode;
             Text = mode == Mode.Set ? "设置家长口令" : "请输入家长口令";
-            ClientSize = new Size(380, mode == Mode.Set ? 190 : 140);
+            // 布局按"标签 20 高 + 6px 间隙"排；标签一律 AutoSize=false，
+            // 否则自动高度变化后，它的底色块会压到下面的输入框上
+            var setMode = mode == Mode.Set;
+            ClientSize = new Size(380, setMode ? 246 : 176);
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterScreen;
             MaximizeBox = false;
             MinimizeBox = false;
+            BackColor = Color.White;
             Font = new Font("Microsoft YaHei UI", 9f);
 
             var tip = new Label
             {
-                Text = mode == Mode.Set
-                    ? "第一次使用，请设置家长口令（至少 6 位）。\r\n孩子没有口令就进不了设置、也退不掉守护。"
+                Text = setMode
+                    ? "第一次使用，请设置家长口令（至少 6 位）。" + Environment.NewLine
+                      + "孩子没有口令就进不了设置、也退不掉守护。"
                     : "修改设置、暂停或退出都需要家长口令。",
-                Left = 16, Top = 12, Width = 348, Height = 46, ForeColor = Color.DimGray,
+                Left = 16, Top = 12, Width = 348, Height = setMode ? 42 : 20,
+                AutoSize = false, ForeColor = Color.FromArgb(90, 98, 110),
             };
-            _p1 = new TextBox { Left = 16, Top = 66, Width = 348, UseSystemPasswordChar = true };
+            var lb1 = new Label { Text = "口令", Left = 16, Top = 62, Width = 60, Height = 20, AutoSize = false };
+            _p1 = new TextBox { Left = 16, Top = 84, Width = 348, UseSystemPasswordChar = true };
             Controls.Add(tip);
-            Controls.Add(new Label { Text = "口令", Left = 16, Top = 48, Width = 60 });
+            Controls.Add(lb1);
             Controls.Add(_p1);
 
-            if (mode == Mode.Set)
+            if (setMode)
             {
-                _p2 = new TextBox { Left = 16, Top = 110, Width = 348, UseSystemPasswordChar = true };
-                Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 92, Width = 70 });
+                Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 118, Width = 70, Height = 20, AutoSize = false });
+                _p2 = new TextBox { Left = 16, Top = 140, Width = 348, UseSystemPasswordChar = true };
                 Controls.Add(_p2);
             }
 
+            var okTop = setMode ? 178 : 122;
             var ok = new Button
             {
-                Text = mode == Mode.Set ? "保存口令" : "确定",
-                Left = 178, Top = mode == Mode.Set ? 148 : 100, Width = 90, Height = 30,
+                Text = setMode ? "保存口令" : "确定",
+                Left = 178, Top = okTop, Width = 90, Height = 30,
                 DialogResult = DialogResult.None,
             };
             var cancel = new Button
             {
-                Text = "取消", Left = 274, Top = mode == Mode.Set ? 148 : 100, Width = 90, Height = 30,
+                Text = "取消", Left = 274, Top = okTop, Width = 90, Height = 30,
                 DialogResult = DialogResult.Cancel,
             };
+
             ok.Click += (s, e) =>
             {
                 if (_p1.Text.Length < 6)
@@ -1905,9 +1914,45 @@ namespace SoftwareGuard
                 fail++;
             }
 
+            try
+            {
+                var bad1 = new List<string>();
+                using (var d1 = new PasswordDialog(PasswordDialog.Mode.Set)) bad1.AddRange(OverlapCheck.Find(d1));
+                using (var d2 = new PasswordDialog(PasswordDialog.Mode.Verify)) bad1.AddRange(OverlapCheck.Find(d2));
+                sb.AppendLine((bad1.Count == 0 ? "PASS  " : "FAIL  ") + "口令窗口无控件重叠"
+                              + (bad1.Count == 0 ? "" : "：" + string.Join("；", bad1.ToArray())));
+                if (bad1.Count == 0) pass++; else fail++;
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  口令窗口: " + ex.Message);
+                fail++;
+            }
+
             sb.AppendLine();
             sb.AppendLine(pass + " passed, " + fail + " failed");
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+        }
+    }
+
+    internal static class OverlapCheck
+    {
+        public static List<string> Find(Control root)
+        {
+            var bad = new List<string>();
+            foreach (Control a in root.Controls)
+            {
+                var la = a as Label;
+                if (la == null) continue;
+                foreach (Control b in root.Controls)
+                {
+                    if (ReferenceEquals(a, b) || b is Label) continue;
+                    bool xo = a.Left < b.Right && b.Left < a.Right;
+                    bool yo = a.Top < b.Bottom && b.Top < a.Bottom;
+                    if (xo && yo) bad.Add(la.Text.Replace(Environment.NewLine, " ") + " 压住 " + b.GetType().Name);
+                }
+            }
+            return bad;
         }
     }
 
@@ -1935,6 +1980,19 @@ namespace SoftwareGuard
                         }
                     }
                 }
+            }
+            using (var d = new PasswordDialog(PasswordDialog.Mode.Set))
+            {
+                sb.AppendLine("== 口令窗口（设置） == client=" + d.ClientSize);
+                foreach (Control c in d.Controls)
+                {
+                    var text = c is Label ? ((Label)c).Text.Replace(Environment.NewLine, " / ")
+                             : (c is TextBox ? "<输入框>" : (c is Button ? c.Text : ""));
+                    sb.AppendLine(string.Format("{0}|{1},{2} {3}x{4}|bottom={5}|{6}",
+                        c.GetType().Name, c.Left, c.Top, c.Width, c.Height, c.Top + c.Height, text));
+                }
+                var ov = OverlapCheck.Find(d);
+                sb.AppendLine("重叠: " + (ov.Count == 0 ? "无" : string.Join("；", ov.ToArray())));
             }
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
