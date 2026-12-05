@@ -113,3 +113,5 @@ button.ghost { background: transparent; color: var(--muted); }
 #view-texts label.sub { display: block; margin: 10px 0 3px; }
 #view-texts input[type=text], #view-texts textarea { width: 100%; }
 #view-texts code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+
+#view-texts .sub b { color: #c0392b; font-weight: 600; }

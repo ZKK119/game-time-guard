@@ -90,7 +90,7 @@
 
     <section class="card view" id="view-texts" hidden>
       <h2>开场提示</h2>
-      <p class="sub">孩子看到的所有文字都在这里改，保存后立即生效。占位符：<code>{used}</code> <code>{left}</code> <code>{quota}</code> <code>{host}</code> <code>{next}</code> <code>{percent}</code></p>
+      <p class="sub">孩子看到的所有文字都在这里改，保存后立即生效；<b>留空 = 这一行不显示</b>，想恢复就点「恢复默认文案」。占位符：<code>{used}</code> <code>{left}</code> <code>{quota}</code> <code>{host}</code> <code>{next}</code> <code>{percent}</code></p>
       <label class="sub" for="t-notice-title">标题</label>
       <input id="t-notice-title" type="text" maxlength="40">
       <label class="sub" for="t-notice-text">正文（可以换行）</label>
@@ -118,6 +118,8 @@
       <div class="inline">
         <label><input type="checkbox" id="t-legal-on"> 在拦截页显示（默认收起，点开才看到）</label>
       </div>
+      <label class="sub" for="t-legal-summary">收起时显示的标题（留空则不显示文字，仍可点开）</label>
+      <input id="t-legal-summary" type="text" maxlength="40">
       <textarea id="t-legal-text" rows="7" maxlength="2000"></textarea>
 
       <div class="inline">

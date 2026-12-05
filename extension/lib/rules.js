@@ -125,9 +125,10 @@
     if (src.noticeSeconds !== undefined && noticeSeconds !== Number(src.noticeSeconds)) {
       errors.push("noticeSeconds 超出 3–30，已修正");
     }
+    // 传 undefined 用默认值；明确传了就尊重它——包括留空（留空 = 界面上不显示这一行）
     const text = (value, fallback, max) => {
-      const v = String(value === undefined ? fallback : value).replace(/\r\n/g, "\n").trim();
-      return v ? v.slice(0, max) : fallback;
+      if (value === undefined) return fallback;
+      return String(value).replace(/\r\n/g, "\n").slice(0, max);
     };
     const noticeTitle = text(src.noticeTitle, base.noticeTitle, 40);
     const noticeText = text(src.noticeText, base.noticeText, 200);
@@ -138,8 +139,10 @@
     const blockGuardText = text(src.blockGuardText, base.blockGuardText, 120);
     const blockLead = text(src.blockLead, base.blockLead, 120);
     const blockNote = text(src.blockNote, base.blockNote, 200);
-    const legalText = String(src.legalText === undefined ? base.legalText : src.legalText)
-      .replace(/\r\n/g, "\n").trim().slice(0, 2000) || base.legalText;
+    const legalText = src.legalText === undefined
+      ? base.legalText
+      : String(src.legalText).replace(/\r\n/g, "\n").slice(0, 2000);
+    const legalSummary = text(src.legalSummary, base.legalSummary, 40);
     const legalEnabled = src.legalEnabled === undefined ? base.legalEnabled : src.legalEnabled === true;
 
     const CORNERS = ["tl", "tr", "bl", "br"];
@@ -196,6 +199,7 @@
         blockLead,
         blockNote,
         legalEnabled,
+        legalSummary,
         legalText,
         version: SCHEMA.version,
       },

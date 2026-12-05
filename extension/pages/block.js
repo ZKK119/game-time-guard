@@ -52,20 +52,39 @@
       next: fmtNext(lastBlock.nextOpenAt),
     };
 
+    // 留空 = 这个元素直接不显示（避免留下空行）
     const set = (id, text) => {
       const el = $(id);
-      if (el && text) el.textContent = fill(text, vars);
+      if (!el) return;
+      const value = text === undefined || text === null ? "" : String(text);
+      if (!value.trim()) { el.hidden = true; return; }
+      el.hidden = false;
+      el.textContent = fill(value, vars);
     };
     set("guard-title", rules.blockGuardTitle);
     set("guard-text", rules.blockGuardText);
     set("note", rules.blockNote);
 
+    const guard = document.querySelector(".guard");
+    if (guard) {
+      const empty = (!$("guard-title") || $("guard-title").hidden)
+        && (!$("guard-text") || $("guard-text").hidden);
+      guard.hidden = empty;
+    }
+
     const legal = $("legal");
     const legalText = $("legal-text");
+    const summaryEl = legal && legal.querySelector("summary");
     if (legal && legalText) {
       const on = rules.legalEnabled === true && String(rules.legalText || "").trim();
       legal.hidden = !on;
-      if (on) legalText.textContent = fill(rules.legalText, vars);
+      if (on) {
+        legalText.textContent = fill(rules.legalText, vars);
+        if (summaryEl) {
+          const label = String(rules.legalSummary === undefined ? "" : rules.legalSummary);
+          summaryEl.textContent = label.trim() ? label : "​"; // 留空时保留可点区域
+        }
+      }
     }
   }
 
@@ -87,9 +106,13 @@
     } catch (_) {}
     const leadEl = $("lead");
     if (decision === "PAUSE") {
+      leadEl.hidden = false;
       leadEl.textContent = "家长已暂停游戏。恢复后可以继续使用剩余时长。";
+    } else if (!String(leadText || "").trim()) {
+      leadEl.hidden = true;                       // 留空 = 不显示
     } else {
-      leadEl.textContent = leadText || "本设备由家长设置，规则可在扩展后台调整。";
+      leadEl.hidden = false;
+      leadEl.textContent = leadText;
     }
 
     const info = {

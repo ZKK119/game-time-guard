@@ -223,6 +223,31 @@ it("开始提示能跑、带出文案、位置与缩放生效", () => {
   assert.ok(box.style.cssText.includes("scale(1.25)"), box.style.cssText);
 });
 
+it("留空的行不渲染", () => {
+  const env = makeEnv();
+  load(noticeSrc, "showGuardNotice", env)({
+    title: "只留标题", text: "", sub: "   ", holdMs: 5000, pos: "center", scale: 1,
+  });
+  const box = env.documentElement.children[0];
+  assert.ok(box, "标题非空应该还在");
+  assert.strictEqual(box.children.length, 1, "空行不该渲染出来");
+});
+
+it("三行都留空就不弹提示", () => {
+  const env = makeEnv();
+  let appended = 0;
+  const raw = env.documentElement.appendChild;
+  env.documentElement.appendChild = function (c) { appended += 1; return raw.call(this, c); };
+  load(noticeSrc, "showGuardNotice", env)({ title: "", text: "  ", sub: "", holdMs: 5000 });
+  assert.strictEqual(appended, 0, "全空时不该出现提示卡");
+});
+
+it("角标小字留空时隐藏这一行", () => {
+  const env = makeEnv();
+  load(hudSrc, "renderHud", env)({ ...basePayload, hint: "", hintDanger: "" });
+  assert.strictEqual(env.nodes.hint.style.display, "none");
+});
+
 let failed = 0;
 for (const [ok, name, msg] of results) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

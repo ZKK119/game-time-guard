@@ -190,7 +190,7 @@ function evalAt(now, rules, state, domain = "") {
   });
 
   // ---------- 输出 ----------
-  await it("文案字段：超长截断、空值回落默认、换行保留", () => {
+  await it("文案字段：超长截断、留空保持为空、换行保留", () => {
     const d = SCHEMA.defaultRules();
     const r = RULES.validateRules({
       ...d,
@@ -200,9 +200,11 @@ function evalAt(now, rules, state, domain = "") {
       legalEnabled: true,
     }).rules;
     assert.strictEqual(r.noticeTitle.length, 40, "标题没截断");
-    assert.strictEqual(r.noticeText, d.noticeText, "空文案应回落默认");
+    assert.strictEqual(r.noticeText, "   ", "留空/空格应原样保留（表示不显示）");
     assert.strictEqual(r.legalText, "第一行" + String.fromCharCode(10) + "第二行", "换行丢了");
     assert.strictEqual(r.legalEnabled, true, "开关没生效");
+    const untouched = RULES.validateRules({ ...d }).rules;
+    assert.strictEqual(untouched.noticeTitle, d.noticeTitle, "没传字段应回落到默认");
   });
 
   let failed = 0;

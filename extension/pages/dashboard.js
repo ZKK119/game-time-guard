@@ -19,6 +19,7 @@
     ["t-guard-text", "blockGuardText"],
     ["t-lead", "blockLead"],
     ["t-note", "blockNote"],
+    ["t-legal-summary", "legalSummary"],
   ];
 
   const pad = (n) => String(n).padStart(2, "0");
@@ -251,10 +252,18 @@
       const el = $(id);
       if (el) el.textContent = text;
     };
-    set("pv-hud-hint", val("t-hud-hint") || rules.hudHint || "");
-    set("pv-notice-title", val("t-notice-title") || rules.noticeTitle || "");
-    set("pv-notice-text", val("t-notice-text") || rules.noticeText || "");
-    set("pv-notice-sub", val("t-notice-sub") || rules.noticeSub || "");
+    // 留空就隐藏对应的预览行，跟真实效果一致
+    const setLine = (id, text) => {
+      const el = $(id);
+      if (!el) return;
+      const value = String(text || "");
+      el.textContent = value;
+      el.style.display = value.trim() ? "" : "none";
+    };
+    setLine("pv-hud-hint", val("t-hud-hint"));
+    setLine("pv-notice-title", val("t-notice-title"));
+    setLine("pv-notice-text", val("t-notice-text"));
+    setLine("pv-notice-sub", val("t-notice-sub"));
   }
 
   for (const [id] of TEXT_FIELDS) {

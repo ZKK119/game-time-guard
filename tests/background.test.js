@@ -393,6 +393,21 @@ async function it(name, fn) {
     assert.strictEqual(hud.args[0].hintDanger, "快没了");
   });
 
+  await it("文案留空时原样传下去（由渲染层隐藏）", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].noticeTitle = "";
+    env.store["sg.rules"].noticeText = "  ";
+    env.store["sg.state"].current = null;
+    env.calls.inject.length = 0;
+    env.setNow(env.nowMs + 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const notice = env.calls.inject.filter((c) => c.func && c.func.name === "showGuardNotice")[0];
+    assert.ok(notice, "提示应该还在（第三行还有内容）");
+    assert.strictEqual(notice.args[0].title, "");
+    assert.strictEqual(notice.args[0].text, "  ");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

@@ -261,7 +261,9 @@ function renderHud(payload) {
       }
       if (hintEl) {
         const danger = leftMin <= 5;
-        hintEl.textContent = String(danger ? (payload.hintDanger || "") : (payload.hint || ""));
+        const hintText = String(danger ? (payload.hintDanger || "") : (payload.hint || ""));
+        hintEl.textContent = hintText;
+        hintEl.style.display = hintText.trim() ? "block" : "none";   // 留空 = 不显示这一行
         hintEl.style.color = danger ? "#fca5a5" : "#9fb0cc";
       }
       el.style.borderColor = leftMin <= 5 ? "rgba(248,113,113,.85)" : "rgba(255,255,255,.16)";
@@ -317,21 +319,21 @@ function showGuardNotice(payload) {
       + "box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;"
       + "font:500 15px/1.6 system-ui,'Microsoft YaHei',sans-serif;transition:opacity .8s";
     // 用 textContent 而不是 innerHTML：家长可改文案，不能让其中的 < > 破坏排版
-    const titleEl = document.createElement("div");
-    titleEl.style.cssText = "font-size:26px;font-weight:800;letter-spacing:1px;margin-bottom:10px;white-space:pre-line";
-    titleEl.textContent = String(payload.title || "健康游戏保护");
-
-    const textEl = document.createElement("div");
-    textEl.style.cssText = "font-size:17px;font-weight:600;line-height:1.7;white-space:pre-line";
-    textEl.textContent = String(payload.text || "");
-
-    const subEl = document.createElement("div");
-    subEl.style.cssText = "margin-top:12px;font-size:13px;color:#9fb0cc;white-space:pre-line";
-    subEl.textContent = String(payload.sub || "");
-
-    box.appendChild(titleEl);
-    box.appendChild(textEl);
-    box.appendChild(subEl);
+    const rows = [
+      { text: String(payload.title || ""), css: "font-size:26px;font-weight:800;letter-spacing:1px;margin-bottom:10px;white-space:pre-line" },
+      { text: String(payload.text || ""), css: "font-size:17px;font-weight:600;line-height:1.7;white-space:pre-line" },
+      { text: String(payload.sub || ""), css: "margin-top:12px;font-size:13px;color:#9fb0cc;white-space:pre-line" },
+    ];
+    let shown = 0;
+    for (const row of rows) {
+      if (!row.text.trim()) continue;          // 留空 = 这一行不显示
+      const el = document.createElement("div");
+      el.style.cssText = row.css;
+      el.textContent = row.text;
+      box.appendChild(el);
+      shown += 1;
+    }
+    if (!shown) return;                        // 三行都留空就不弹了
     host.appendChild(box);
     const hold = Math.max(3000, Number(payload.holdMs) || 8000);
     setTimeout(() => { box.style.opacity = "0"; }, hold);
