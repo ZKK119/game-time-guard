@@ -63,8 +63,8 @@
       allowDomains: [],
       reviewDomains: [],
       grants: [],
-      alertEnabled: true,        // 玩满 N 分钟在页面上提醒一次
-      alertMinutes: 10,
+      hudEnabled: true,          // 玩游戏时在页面角落常驻显示「已玩 / 剩余」
+      hudPosition: "right",      // right | left
     };
   }
 
@@ -80,7 +80,6 @@
       current: null,
       sessions: [],
       anomalies: [],
-      remindBucket: 0,          // 今天已经提醒到第几个 N 分钟（防重复提醒）
     };
   }
 

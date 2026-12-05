@@ -77,21 +77,66 @@ function setBadge(remainingMs) {
   } catch (_) {}
 }
 
-/** 在游戏页面上弹一条提醒（注入函数必须自包含，不能引用外部变量） */
-function toastInPage(text) {
+/** 在游戏页角落常驻显示「已玩 / 剩余」（每跳刷新，不弹窗、不挡操作） */
+function renderHud(payload) {
   try {
-    const old = document.getElementById("sg-remind-toast");
-    if (old) old.remove();
-    const box = document.createElement("div");
-    box.id = "sg-remind-toast";
-    box.textContent = text;
-    box.style.cssText = "position:fixed;z-index:2147483647;top:18px;left:50%;transform:translateX(-50%);"
-      + "padding:12px 20px;border-radius:10px;background:rgba(18,24,38,.94);color:#fff;"
-      + "font:600 14px/1.5 system-ui,'Microsoft YaHei',sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.35);"
-      + "pointer-events:none;transition:opacity .6s;max-width:80vw;text-align:center";
-    document.documentElement.appendChild(box);
-    setTimeout(() => { box.style.opacity = "0"; }, 5000);
-    setTimeout(() => { try { box.remove(); } catch (_) {} }, 5800);
+    const ID = "sg-hud";
+    const host = document.fullscreenElement || document.documentElement;
+    let el = document.getElementById(ID);
+    if (!el) {
+      el = document.createElement("div");
+      el.id = ID;
+      el.style.cssText = "position:fixed;z-index:2147483647;display:flex;align-items:center;gap:8px;"
+        + "padding:7px 11px;border-radius:10px;background:rgba(17,24,39,.84);color:#fff;"
+        + "font:600 13px/1.45 system-ui,'Microsoft YaHei',sans-serif;pointer-events:none;"
+        + "box-shadow:0 4px 14px rgba(0,0,0,.28);white-space:nowrap;transition:opacity .3s";
+      el.innerHTML = '<span data-k="a"></span><span data-k="b"></span>'
+        + '<span style="width:52px;height:4px;background:rgba(255,255,255,.25);border-radius:2px;overflow:hidden">'
+        + '<i data-k="bar" style="display:block;height:100%;width:0;background:#4ade80"></i></span>';
+    }
+    // 全屏播放/全屏游戏时，fixed 元素必须挂到全屏元素里才看得见
+    if (el.parentNode !== host) host.appendChild(el);
+
+    const left = Math.max(0, Number(payload.leftMin) || 0);
+    const color = left <= 5 ? "#f87171" : left <= 15 ? "#fbbf24" : "#4ade80";
+    el.style.top = "14px";
+    el.style.left = payload.position === "left" ? "14px" : "auto";
+    el.style.right = payload.position === "left" ? "auto" : "14px";
+
+    const a = el.querySelector('[data-k="a"]');
+    const b = el.querySelector('[data-k="b"]');
+    const bar = el.querySelector('[data-k="bar"]');
+    if (a) a.textContent = "已玩 " + (Number(payload.usedMin) || 0) + " 分";
+    if (b) { b.textContent = "剩 " + left + " 分"; b.style.color = color; }
+    if (bar) {
+      const quota = Number(payload.quotaMin) || 0;
+      const pct = quota > 0 ? Math.max(0, Math.min(100, (left / quota) * 100)) : 0;
+      bar.style.width = pct + "%";
+      bar.style.background = color;
+    }
+    el.dataset.at = String(Date.now());
+    el.style.opacity = "1";
+
+    // 进出全屏时立刻跟随，不用等下一跳
+    if (!window.__sgHudFs) {
+      window.__sgHudFs = true;
+      document.addEventListener("fullscreenchange", () => {
+        const node = document.getElementById("sg-hud");
+        if (!node) return;
+        const h = document.fullscreenElement || document.documentElement;
+        if (node.parentNode !== h) h.appendChild(node);
+      });
+    }
+
+    // 超过 2 分钟没刷新 → 变淡（说明已离开或后台停了），不误导
+    if (!window.__sgHudTimer) {
+      window.__sgHudTimer = setInterval(() => {
+        const node = document.getElementById("sg-hud");
+        if (!node) return;
+        const stale = Date.now() - Number(node.dataset.at || 0) > 120000;
+        node.style.opacity = stale ? "0.45" : "1";
+      }, 15000);
+    }
   } catch (_) {}
 }
 
@@ -102,27 +147,6 @@ async function flushSessions(st, now) {
     const records = await SG.STORE.getRecords();
     await SG.STORE.saveRecords(SG.RECORDS.archive(records, st, now));
   } catch (_) {}
-}
-
-/** 玩满 N 分钟提醒一次：按 usedMs 分档，同一档只提醒一次，不依赖定时器 */
-async function maybeRemind(tab, st, rules) {
-  if (rules.alertEnabled === false) return null;
-  const step = Math.max(1, Math.round(Number(rules.alertMinutes) || 10));
-  const bucket = Math.floor(Number(st.usedMs || 0) / (step * 60000));
-  if (bucket <= Number(st.remindBucket || 0)) return null;
-  st.remindBucket = bucket;
-  const leftMin = Math.max(0, Math.ceil(SG.TIMER.remainingMs(st, rules) / 60000));
-  const text = `已玩 ${bucket * step} 分钟 · 今日还剩 ${leftMin} 分钟`;
-  const host = (st.current && st.current.domain) || "";
-  try {
-    await chrome.storage.local.set({ lastRemind: { at: Date.now(), text, host } });
-  } catch (_) {}
-  if (tab && typeof tab.id === "number" && tab.id >= 0) {
-    try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: toastInPage, args: [text] });
-    } catch (_) {}
-  }
-  return text;
 }
 
 function blockUrl(tab, verdict, decision, st, rules) {
@@ -230,16 +254,33 @@ async function tickOnce() {
     );
     st = res.state;
     if (st.current) st.current.title = String(tab.title || "").slice(0, 160);
-    await maybeRemind(tab, st, rules);      // 可能改写 st.remindBucket
     await flushSessions(st, now);
     await SG.STORE.saveState(st);
 
-    // 刚好吃满额度 → 立刻拦截
-    if (SG.TIMER.remainingMs(st, rules) <= 0) {
+    const leftMs = SG.TIMER.remainingMs(st, rules);
+    if (leftMs <= 0) {
+      // 刚好吃满额度 → 立刻拦截
       await redirect(tab, verdict, { ...decision, decision: "BLOCK", reason: "quota-exhausted" },
                      st, rules);
+      setBadge(0);
+      return;
     }
-    setBadge(SG.TIMER.remainingMs(st, rules));
+
+    if (rules.hudEnabled !== false) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: renderHud,
+          args: [{
+            usedMin: Math.floor(Number(st.usedMs || 0) / 60000),
+            leftMin: Math.ceil(leftMs / 60000),
+            quotaMin: Math.ceil(SG.POLICY.totalQuotaMs(rules, st) / 60000),
+            position: rules.hudPosition === "left" ? "left" : "right",
+          }],
+        });
+      } catch (_) {}
+    }
+    setBadge(leftMs);
     return;
   }
 

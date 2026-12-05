@@ -113,11 +113,10 @@
         }
       }
     }
-    const alertMinutes = src.alertMinutes === undefined
-      ? base.alertMinutes
-      : clampInt(src.alertMinutes, 1, 120, base.alertMinutes);
-    if (src.alertMinutes !== undefined && alertMinutes !== Number(src.alertMinutes)) {
-      errors.push("alertMinutes 超出 1–120，已修正");
+    const hudPositionRaw = src.hudPosition === undefined ? base.hudPosition : src.hudPosition;
+    const hudPosition = hudPositionRaw === "left" ? "left" : "right";
+    if (src.hudPosition !== undefined && hudPosition !== src.hudPosition) {
+      errors.push("hudPosition 只能是 left / right，已改为 right");
     }
     const keywords = (src.titleKeywords === undefined
       ? base.titleKeywords
@@ -139,8 +138,8 @@
         allowDomains: normalizeDomains(src.allowDomains),
         reviewDomains: normalizeDomains(src.reviewDomains),
         grants: Array.isArray(src.grants) ? src.grants : [],
-        alertEnabled: src.alertEnabled === undefined ? base.alertEnabled : src.alertEnabled !== false,
-        alertMinutes,
+        hudEnabled: src.hudEnabled === undefined ? base.hudEnabled : src.hudEnabled !== false,
+        hudPosition,
         version: SCHEMA.version,
       },
     };

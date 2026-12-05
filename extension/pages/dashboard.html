@@ -91,15 +91,19 @@
       <p class="sub" id="rec-total">—</p>
       <div id="rec-hosts" class="bars"></div>
 
-      <h2>提醒</h2>
-      <p class="sub">游戏过程中，每满设定分钟数就在游戏页面上弹一次提醒。</p>
+      <h2>页面显示</h2>
+      <p class="sub">玩游戏时在页面角落常驻显示「已玩 / 剩余」，不弹窗、不挡操作；全屏游戏也看得见。</p>
       <div class="inline">
-        <label><input type="checkbox" id="f-alert"> 开启提醒，每</label>
-        <input id="f-alert-min" type="number" min="1" max="120" step="1" value="10">
-        <span>分钟一次</span>
+        <label><input type="checkbox" id="f-hud"> 显示</label>
+        <label>位置
+          <select id="f-hud-pos">
+            <option value="right">右上角</option>
+            <option value="left">左上角</option>
+          </select>
+        </label>
       </div>
-      <button id="save-alert" type="button">保存提醒设置</button>
-      <p class="msg" id="alert-msg" role="status"></p>
+      <button id="save-hud" type="button">保存显示设置</button>
+      <p class="msg" id="hud-msg" role="status"></p>
 
       <h2>最近日志</h2>
       <div id="rec-log" class="log"></div>

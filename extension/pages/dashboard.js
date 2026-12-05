@@ -234,8 +234,8 @@
       box.appendChild(row);
     }
 
-    $("f-alert").checked = rules.alertEnabled !== false;
-    $("f-alert-min").value = rules.alertMinutes || 10;
+    $("f-hud").checked = rules.hudEnabled !== false;
+    $("f-hud-pos").value = rules.hudPosition === "left" ? "left" : "right";
 
     const log = $("rec-log");
     log.textContent = "";
@@ -258,19 +258,21 @@
     }
   }
 
-  $("save-alert").addEventListener("click", async () => {
-    setMsg($("alert-msg"), "保存中…");
+  $("save-hud").addEventListener("click", async () => {
+    setMsg($("hud-msg"), "保存中…");
     const result = await SG.STORE.saveRules({
       ...rules,
-      alertEnabled: $("f-alert").checked,
-      alertMinutes: Number($("f-alert-min").value) || 10,
+      hudEnabled: $("f-hud").checked,
+      hudPosition: $("f-hud-pos").value === "left" ? "left" : "right",
     });
     rules = result.rules;
     await renderRecords();
-    setMsg($("alert-msg"),
+    setMsg($("hud-msg"),
       result.errors.length
         ? "已保存，但有修正：" + result.errors.join("；")
-        : "已保存：每 " + rules.alertMinutes + " 分钟" + (rules.alertEnabled ? "提醒一次" : "不提醒") + "。",
+        : (rules.hudEnabled
+            ? "已保存：在游戏页" + (rules.hudPosition === "left" ? "左上角" : "右上角") + "常驻显示。"
+            : "已保存：不显示。"),
       result.errors.length ? "err" : "ok");
   });
 
