@@ -19,7 +19,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.2")]
+[assembly: System.Reflection.AssemblyVersion("1.7.4")]
 
 namespace SoftwareGuard
 {
@@ -84,6 +84,10 @@ namespace SoftwareGuard
         public string AlertButton { get; set; }
         public string AlertPos { get; set; }
         public double AlertScale { get; set; }
+        public bool StartNoticeEnabled { get; set; }
+        public int StartNoticeSeconds { get; set; }
+        public string StartNoticeTitle { get; set; }
+        public string StartNoticeText { get; set; }
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -107,6 +111,11 @@ namespace SoftwareGuard
             AlertButton = "知道了";
             AlertPos = "center";
             AlertScale = 1.0;
+            StartNoticeEnabled = true;
+            StartNoticeSeconds = 6;
+            StartNoticeTitle = "健康游戏保护已启动";
+            StartNoticeText = "本机已启用家长设置的软件时间保护。" + Environment.NewLine
+                            + "今日剩余 {left}，用完会自动提示退出。";
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -162,7 +171,12 @@ namespace SoftwareGuard
             HudScale = Math.Max(0.8, Math.Min(1.8, HudScale <= 0 ? 1.0 : HudScale));
             if (AlertPos != "top" && AlertPos != "center" && AlertPos != "bottom") AlertPos = "center";
             AlertScale = Math.Max(0.8, Math.Min(1.6, AlertScale <= 0 ? 1.0 : AlertScale));
+            StartNoticeSeconds = Math.Max(2, Math.Min(30, StartNoticeSeconds));
             var d2 = CreateDefault();
+            if (StartNoticeTitle == null) StartNoticeTitle = d2.StartNoticeTitle;
+            if (StartNoticeText == null) StartNoticeText = d2.StartNoticeText;
+            StartNoticeTitle = StartNoticeTitle.Length > 40 ? StartNoticeTitle.Substring(0, 40) : StartNoticeTitle;
+            StartNoticeText = StartNoticeText.Length > 200 ? StartNoticeText.Substring(0, 200) : StartNoticeText;
             if (AlertHeading == null) AlertHeading = d2.AlertHeading;
             if (AlertBody == null) AlertBody = d2.AlertBody;
             if (AlertCountdown == null) AlertCountdown = d2.AlertCountdown;
@@ -425,6 +439,9 @@ namespace SoftwareGuard
         private Timer _timer;
         private AlertForm _alert;
         private HudForm _hud;
+        private NoticeForm _notice;
+        private bool _playing;
+        private DateTime _lastPlayAt = DateTime.MinValue;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
         private DateTime _pausedUntil = DateTime.MinValue;
@@ -841,6 +858,21 @@ namespace SoftwareGuard
             var isPlaying = targets.Contains(fg);
 
             UpdateHud(isPlaying);
+
+            if (isPlaying)
+            {
+                if (!_playing)
+                {
+                    _playing = true;
+                    ShowStartNotice();
+                }
+                _lastPlayAt = now;
+            }
+            else if (_playing && (now - _lastPlayAt).TotalMinutes >= 2)
+            {
+                _playing = false;          // 离开超过 2 分钟，下次再进来重新提示
+            }
+
             var idle = Native.IdleSeconds();
 
             string reason;
@@ -874,6 +906,27 @@ namespace SoftwareGuard
             {
                 _violationSince = DateTime.MinValue;
             }
+        }
+
+        /// 目标程序一到前台就提示一次（同一次连续玩只提示一次）
+        private void ShowStartNotice()
+        {
+            if (!_cfg.StartNoticeEnabled) return;
+            try
+            {
+                var leftMin = Math.Max(0, Math.Round(RemainingMs() / 60000.0));
+                var usedMin = Math.Round(_usage.UsedMs / 60000.0, 1);
+                var body = (_cfg.StartNoticeText ?? "")
+                    .Replace("{left}", leftMin + " 分钟")
+                    .Replace("{used}", usedMin + " 分钟")
+                    .Replace("{quota}", _cfg.DailyMinutes + " 分钟");
+                if (_notice != null) { try { _notice.Close(); } catch { } _notice = null; }
+                _notice = new NoticeForm(_cfg.StartNoticeTitle, body, _cfg.StartNoticeSeconds);
+                _notice.FormClosed += (s2, e2) => { _notice = null; };
+                _notice.Show();
+                AppendLog("开始提示已显示（" + _cfg.StartNoticeSeconds + " 秒）");
+            }
+            catch { }
         }
 
         private void UpdateHud(bool show)
@@ -1344,6 +1397,11 @@ namespace SoftwareGuard
         private Button _presetBtn;
         private Button _resetAlertBtn;
         private Button _previewAlertBtn;
+        private CheckBox _startOn;
+        private NumericUpDown _startSec;
+        private TextBox _startTitle;
+        private TextBox _startText;
+        private Button _startResetBtn;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
@@ -1651,6 +1709,52 @@ namespace SoftwareGuard
 
             AddPage("提示文案", page5);
 
+            // ---- 第 6 页：开始提示 ----
+            var page6 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
+            var tip6 = new Label
+            {
+                Text = "被管控的程序一到前台就提示一次（连续玩只提示一次；离开 2 分钟以上再进会重新提示）。",
+                Left = 14, Top = 10, Width = 540, Height = 20, AutoSize = false,
+                ForeColor = Theme.Muted, Font = Theme.Ui(8.5f),
+            };
+            _startOn = new CheckBox { Text = "开始玩时显示提示", Left = 14, Top = 40, Width = 240, Height = 24, Checked = true };
+            var secLb = new Label { Text = "显示秒数", Left = 280, Top = 43, Width = 64, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
+            _startSec = new NumericUpDown { Left = 350, Top = 40, Width = 70, Minimum = 2, Maximum = 30, Value = 6 };
+            var titleLb2 = new Label { Text = "标题", Left = 14, Top = 80, Width = 60, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
+            _startTitle = new TextBox { Left = 14, Top = 102, Width = 540, MaxLength = 40 };
+            var textLb2 = new Label
+            {
+                Text = "正文（可用 {left} {used} {quota}，可换行）", Left = 14, Top = 140, Width = 420,
+                Height = 20, AutoSize = false, ForeColor = Theme.Ink,
+            };
+            _startText = new TextBox { Left = 14, Top = 162, Width = 540, Height = 60, Multiline = true, MaxLength = 200 };
+            _startResetBtn = new Button { Text = "恢复默认", Left = 14, Top = 238, Width = 96, Height = 32 };
+            var previewStart = new Button { Text = "预览", Left = 118, Top = 238, Width = 80, Height = 32 };
+
+            page6.Controls.AddRange(new Control[]
+            {
+                tip6, _startOn, secLb, _startSec, titleLb2, _startTitle, textLb2, _startText,
+                _startResetBtn, previewStart,
+            });
+
+            _startResetBtn.Click += (s2, e2) =>
+            {
+                var d6 = Config.CreateDefault();
+                _startTitle.Text = d6.StartNoticeTitle;
+                _startText.Text = d6.StartNoticeText;
+                _startSec.Value = d6.StartNoticeSeconds;
+                _startOn.Checked = true;
+            };
+            previewStart.Click += (s2, e2) =>
+            {
+                var demo = new NoticeForm(
+                    _startTitle.Text,
+                    _startText.Text.Replace("{left}", "47 分钟").Replace("{used}", "12.3 分钟").Replace("{quota}", "60 分钟"),
+                    (int)_startSec.Value);
+                demo.Show();
+            };
+            AddPage("开始提示", page6);
+
             // 底部按钮
             _footer = new Panel { Dock = DockStyle.Bottom, Height = 64, BackColor = Theme.Bg };
             var footLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Line };
@@ -1760,6 +1864,10 @@ namespace SoftwareGuard
             _alertButton.Text = _cfg.AlertButton;
             _alertPos.SelectedIndex = _cfg.AlertPos == "top" ? 0 : _cfg.AlertPos == "bottom" ? 2 : 1;
             _alertScale.Value = (decimal)Math.Round(_cfg.AlertScale * 100);
+            _startOn.Checked = _cfg.StartNoticeEnabled;
+            _startSec.Value = _cfg.StartNoticeSeconds;
+            _startTitle.Text = _cfg.StartNoticeTitle;
+            _startText.Text = _cfg.StartNoticeText;
 
             foreach (var k in DayKeys)
             {
@@ -1816,6 +1924,10 @@ namespace SoftwareGuard
             cfg.AlertButton = _alertButton.Text;
             cfg.AlertPos = PosValue();
             cfg.AlertScale = (double)_alertScale.Value / 100.0;
+            cfg.StartNoticeEnabled = _startOn.Checked;
+            cfg.StartNoticeSeconds = (int)_startSec.Value;
+            cfg.StartNoticeTitle = _startTitle.Text;
+            cfg.StartNoticeText = _startText.Text;
             cfg.Exceptions = _cfg.Exceptions ?? new Dictionary<string, DayRule>();
             cfg.IdleSeconds = _cfg.IdleSeconds;
             cfg.PollSeconds = _cfg.PollSeconds;
@@ -1963,6 +2075,63 @@ namespace SoftwareGuard
             Controls.Add(cancel);
             AcceptButton = ok;
             CancelButton = cancel;
+        }
+    }
+
+    // ---------------- 开始玩时的提示 ----------------
+    public class NoticeForm : Form
+    {
+        private readonly Timer _closer;
+
+        public NoticeForm(string title, string body, int seconds)
+        {
+            Text = "SoftwareGuardNotice";
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(18, 24, 32);
+            ForeColor = Color.White;
+            ClientSize = new Size(430, 172);
+            try { using (var g = CreateGraphics()) { } } catch { }
+
+            var titleLb = new Label
+            {
+                Text = title ?? "", Left = 20, Top = 20, Width = 390, Height = 34, AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter, Font = Theme.Bold(15f),
+                ForeColor = Color.FromArgb(255, 196, 120),
+            };
+            var bodyLb = new Label
+            {
+                Text = body ?? "", Left = 20, Top = 62, Width = 390, Height = 60, AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter, Font = Theme.Ui(9.5f),
+                ForeColor = Color.FromArgb(205, 214, 226),
+            };
+            var ok = new Button { Text = "知道了", Left = 165, Top = 128, Width = 100, Height = 30 };
+            Theme.Button(ok, false);
+            ok.BackColor = Color.FromArgb(45, 126, 247);
+            ok.ForeColor = Color.White;
+            ok.FlatAppearance.BorderSize = 0;
+            ok.Click += (s2, e2) => Close();
+
+            Controls.Add(titleLb);
+            Controls.Add(bodyLb);
+            Controls.Add(ok);
+
+            var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            Left = wa.Left + (wa.Width - Width) / 2;
+            Top = wa.Top + (int)(wa.Height * 0.12);
+
+            _closer = new Timer { Interval = Math.Max(2, seconds) * 1000 };
+            _closer.Tick += (s2, e2) => { _closer.Stop(); Close(); };
+            _closer.Start();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _closer.Stop();
+            base.OnFormClosed(e);
         }
     }
 
@@ -2115,7 +2284,7 @@ namespace SoftwareGuard
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
-                    check("设置窗口构造成功且有 5 个页面", f.Pages != null && f.Pages.Count == 5);
+                    check("设置窗口构造成功且有 6 个页面", f.Pages != null && f.Pages.Count == 6);
                 }
             }
             catch (Exception ex)
@@ -2222,6 +2391,10 @@ namespace SoftwareGuard
                 var mB = macOf(authB);
                 check("改口令后旧密钥解不开", !Auth.FixedEquals(mA, mB));
                 check("改口令后新密钥能解开", Auth.FixedEquals(mB, macOf(authB)));
+                using (var nt = new NoticeForm("健康游戏保护已启动", "今日剩余 47 分钟。", 3))
+                {
+                    check("开始提示窗可构造", nt.Width > 300);
+                }
                 using (var d = new ChangePasswordDialog(authA))
                 {
                     check("改口令对话框可构造且无重叠", OverlapCheck.Find(d).Count == 0);
