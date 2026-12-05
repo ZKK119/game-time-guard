@@ -311,6 +311,103 @@ namespace SoftwareGuard
     }
 
     // ---------------- 主程序 ----------------
+    // ---------------- 视觉规范（与浏览器扩展同一套配色） ----------------
+    internal static class Theme
+    {
+        public static readonly Color Bg = Color.FromArgb(246, 248, 251);
+        public static readonly Color Card = Color.White;
+        public static readonly Color Ink = Color.FromArgb(29, 37, 50);
+        public static readonly Color Muted = Color.FromArgb(122, 135, 152);
+        public static readonly Color Line = Color.FromArgb(228, 233, 242);
+        public static readonly Color Accent = Color.FromArgb(45, 126, 247);
+        public static readonly Color AccentDark = Color.FromArgb(29, 106, 224);
+        public static readonly Color SoftAccent = Color.FromArgb(234, 242, 255);
+        public static readonly Color Danger = Color.FromArgb(229, 72, 77);
+        public static readonly Color Warn = Color.FromArgb(229, 161, 59);
+
+        public static Font Ui(float size) { return new Font("Microsoft YaHei UI", size, FontStyle.Regular); }
+        public static Font Bold(float size) { return new Font("Microsoft YaHei UI", size, FontStyle.Bold); }
+
+        public static void Button(Button b, bool primary)
+        {
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = primary ? 0 : 1;
+            b.FlatAppearance.BorderColor = Line;
+            b.FlatAppearance.MouseOverBackColor = primary ? AccentDark : SoftAccent;
+            b.FlatAppearance.MouseDownBackColor = primary ? AccentDark : Color.FromArgb(216, 229, 250);
+            b.BackColor = primary ? Accent : Card;
+            b.ForeColor = primary ? Color.White : Ink;
+            b.Font = primary ? Bold(9f) : Ui(9f);
+            b.Cursor = Cursors.Hand;
+            b.Height = 32;
+        }
+
+        public static void Grid(DataGridView g)
+        {
+            g.BorderStyle = BorderStyle.None;
+            g.BackgroundColor = Card;
+            g.EnableHeadersVisualStyles = false;
+            g.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+            g.ColumnHeadersHeight = 34;
+            g.ColumnHeadersDefaultCellStyle = new DataGridViewCellStyle
+            {
+                BackColor = Bg,
+                ForeColor = Muted,
+                Font = Bold(9f),
+                SelectionBackColor = Bg,
+                SelectionForeColor = Muted,
+                Alignment = DataGridViewContentAlignment.MiddleLeft,
+                Padding = new Padding(8, 0, 0, 0),
+            };
+            g.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+            g.GridColor = Line;
+            g.RowHeadersVisible = false;
+            g.RowTemplate.Height = 30;
+            var cell = new DataGridViewCellStyle
+            {
+                BackColor = Card,
+                ForeColor = Ink,
+                Font = Ui(9f),
+                SelectionBackColor = SoftAccent,
+                SelectionForeColor = Ink,
+                Padding = new Padding(8, 0, 0, 0),
+            };
+            g.DefaultCellStyle = cell;
+            g.AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle(cell) { BackColor = Color.FromArgb(250, 251, 253) };
+        }
+
+        public static void Tabs(TabControl tabs)
+        {
+            tabs.DrawMode = TabDrawMode.OwnerDrawFixed;
+            tabs.Appearance = TabAppearance.Normal;
+            tabs.SizeMode = TabSizeMode.Fixed;
+            var need = 0;
+            using (var f = Bold(9.5f))
+                foreach (TabPage tp in tabs.TabPages)
+                    need = Math.Max(need, TextRenderer.MeasureText(tp.Text, f).Width);
+            tabs.ItemSize = new Size(Math.Max(96, need + 28), 34);
+            tabs.DrawItem += (s2, e) =>
+            {
+                var g = e.Graphics;
+                var rect = tabs.GetTabRect(e.Index);
+                bool sel = e.Index == tabs.SelectedIndex;
+                using (var bg = new SolidBrush(Card)) g.FillRectangle(bg, rect);
+                using (var f = sel ? Bold(9.5f) : Ui(9.5f))
+                using (var br = new SolidBrush(sel ? Accent : Muted))
+                {
+                    var size = g.MeasureString(tabs.TabPages[e.Index].Text, f);
+                    g.DrawString(tabs.TabPages[e.Index].Text, f, br,
+                        rect.X + (rect.Width - size.Width) / 2, rect.Y + (rect.Height - size.Height) / 2);
+                }
+                if (sel)
+                {
+                    using (var pen = new Pen(Accent, 2))
+                        g.DrawLine(pen, rect.Left + 8, rect.Bottom - 2, rect.Right - 8, rect.Bottom - 2);
+                }
+            };
+        }
+    }
+
     public class GuardApp : ApplicationContext
     {
         private readonly string _dir;
@@ -1221,6 +1318,18 @@ namespace SoftwareGuard
         private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
         private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
         private DataGridView _exGrid;
+        private TabControl _tabs;
+        private Button _saveBtn;
+        private Button _cancelBtn;
+        private Button _addBtn;
+        private Button _addNameBtn;
+        private Button _delBtn;
+        private Button _exAddBtn;
+        private Button _exAddHolidayBtn;
+        private Button _exDelBtn;
+        private Button _presetBtn;
+        private Button _resetAlertBtn;
+        private Button _previewAlertBtn;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
@@ -1242,8 +1351,8 @@ namespace SoftwareGuard
 
         private void BuildLayout()
         {
-            var tabs = new TabControl { Dock = DockStyle.Fill };
-            Controls.Add(tabs);
+            _tabs = new TabControl { Dock = DockStyle.Fill };
+            Controls.Add(_tabs);
 
             // 1) 程序
             var page1 = new TabPage("管控的程序");
@@ -1268,10 +1377,10 @@ namespace SoftwareGuard
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 15 });
 
             var bar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
-            var add = new Button { Text = "添加程序…", Left = 6, Top = 7, Width = 110, Height = 28 };
-            var addName = new Button { Text = "按名称添加", Left = 122, Top = 7, Width = 100, Height = 28 };
-            var del = new Button { Text = "移除选中", Left = 228, Top = 7, Width = 90, Height = 28 };
-            add.Click += (s, e) =>
+            _addBtn = new Button { Text = "添加程序…", Left = 6, Top = 7, Width = 110, Height = 28 };
+            _addNameBtn = new Button { Text = "按名称添加", Left = 122, Top = 7, Width = 100, Height = 28 };
+            _delBtn = new Button { Text = "移除选中", Left = 228, Top = 7, Width = 90, Height = 28 };
+            _addBtn.Click += (s, e) =>
             {
                 using (var d = new OpenFileDialog { Filter = "程序 (*.exe)|*.exe", Multiselect = true })
                 {
@@ -1279,7 +1388,7 @@ namespace SoftwareGuard
                     foreach (var f in d.FileNames) _grid.Rows.Add(f, false, true);
                 }
             };
-            addName.Click += (s, e) =>
+            _addNameBtn.Click += (s, e) =>
             {
                 using (var f = new InputBox("输入进程名（例如 Game.exe）")) 
                 {
@@ -1287,15 +1396,15 @@ namespace SoftwareGuard
                         _grid.Rows.Add(f.Value.Trim(), false, true);
                 }
             };
-            del.Click += (s, e) =>
+            _delBtn.Click += (s, e) =>
             {
                 foreach (DataGridViewRow row in _grid.SelectedRows) _grid.Rows.Remove(row);
             };
-            bar.Controls.AddRange(new Control[] { add, addName, del });
+            bar.Controls.AddRange(new Control[] { _addBtn, _addNameBtn, _delBtn });
             page1.Controls.Add(_grid);
             page1.Controls.Add(bar);
             page1.Controls.Add(label);
-            tabs.TabPages.Add(page1);
+            _tabs.TabPages.Add(page1);
 
             // 2) 时间
             var page2 = new TabPage("时间规则");
@@ -1332,12 +1441,12 @@ namespace SoftwareGuard
                 Text = "时段外、或额度用完 → 先提示再关。额度按“前台窗口 + 有键鼠操作”累计。",
                 Left = 16, Top = 356, Width = 520, Height = 40, ForeColor = Color.DimGray,
             };
-            var preset = new Button
+            _presetBtn = new Button
             {
                 Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
                 Left = 16, Top = 400, Width = 420, Height = 30,
             };
-            preset.Click += (s2, e2) =>
+            _presetBtn.Click += (s2, e2) =>
             {
                 foreach (var k in DayKeys)
                 {
@@ -1353,9 +1462,9 @@ namespace SoftwareGuard
                     + "法定节假日请到「例外日期」页逐天添加，时段同样填 20:00–21:00。",
                     "按国标预设", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
-            page2.Controls.Add(preset);
+            page2.Controls.Add(_presetBtn);
             page2.Controls.AddRange(new Control[] { quotaLabel, _daily, dayPanel, hint });
-            tabs.TabPages.Add(page2);
+            _tabs.TabPages.Add(page2);
 
             // 3) 行为
             var page3 = new TabPage("到时行为");
@@ -1381,7 +1490,7 @@ namespace SoftwareGuard
                     Left = 20, Top = 258, Width = 480, Height = 22, ForeColor = Color.DimGray,
                 },
             });
-            tabs.TabPages.Add(page3);
+            _tabs.TabPages.Add(page3);
 
             // 4) 例外日期
             var page4 = new TabPage("例外日期");
@@ -1406,20 +1515,20 @@ namespace SoftwareGuard
             _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "end", HeaderText = "结束 HH:mm", FillWeight = 26 });
 
             var exBar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
-            var exAdd = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 90, Height = 28 };
-            var exAddHoliday = new Button { Text = "添加为 20:00–21:00", Left = 102, Top = 7, Width = 150, Height = 28 };
-            var exDel = new Button { Text = "移除选中", Left = 258, Top = 7, Width = 90, Height = 28 };
-            exAdd.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
-            exAddHoliday.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
-            exDel.Click += (s2, e2) =>
+            _exAddBtn = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 90, Height = 28 };
+            _exAddHolidayBtn = new Button { Text = "添加为 20:00–21:00", Left = 102, Top = 7, Width = 150, Height = 28 };
+            _exDelBtn = new Button { Text = "移除选中", Left = 258, Top = 7, Width = 90, Height = 28 };
+            _exAddBtn.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
+            _exAddHolidayBtn.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
+            _exDelBtn.Click += (s2, e2) =>
             {
                 foreach (DataGridViewRow row in _exGrid.SelectedRows) _exGrid.Rows.Remove(row);
             };
-            exBar.Controls.AddRange(new Control[] { exAdd, exAddHoliday, exDel });
+            exBar.Controls.AddRange(new Control[] { _exAddBtn, _exAddHolidayBtn, _exDelBtn });
             page4.Controls.Add(_exGrid);
             page4.Controls.Add(exBar);
             page4.Controls.Add(exTip);
-            tabs.TabPages.Add(page4);
+            _tabs.TabPages.Add(page4);
 
             // 5) 提示文案
             var page5 = new TabPage("提示文案");
@@ -1445,8 +1554,8 @@ namespace SoftwareGuard
             {
                 Left = 238, Top = 288, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
             };
-            var previewAlert = new Button { Text = "预览提示", Left = 330, Top = 286, Width = 100, Height = 28 };
-            var resetAlert = new Button { Text = "恢复默认文案", Left = 14, Top = 330, Width = 120, Height = 28 };
+            _previewAlertBtn = new Button { Text = "预览提示", Left = 330, Top = 286, Width = 100, Height = 28 };
+            _resetAlertBtn = new Button { Text = "恢复默认文案", Left = 14, Top = 330, Width = 120, Height = 28 };
 
             page5.Controls.AddRange(new Control[]
             {
@@ -1458,8 +1567,8 @@ namespace SoftwareGuard
                 mkLabel(288, 44, 20, "位置"), _alertPos,
                 new Label { Left = 172, Top = 288, Width = 62, Height = 20, AutoSize = false, Text = "大小 %" },
                 _alertScale,
-                previewAlert,
-                resetAlert,
+                _previewAlertBtn,
+                _resetAlertBtn,
                 new Label
                 {
                     Text = "提示窗会置顶显示；倒计时结束后最小化，宽限期后再结束进程。",
@@ -1467,7 +1576,7 @@ namespace SoftwareGuard
                 },
             });
 
-            resetAlert.Click += (s2, e2) =>
+            _resetAlertBtn.Click += (s2, e2) =>
             {
                 var d = Config.CreateDefault();
                 _alertHeading.Text = d.AlertHeading;
@@ -1478,7 +1587,7 @@ namespace SoftwareGuard
                 _alertScale.Value = 100;
             };
 
-            previewAlert.Click += (s2, e2) =>
+            _previewAlertBtn.Click += (s2, e2) =>
             {
                 var tmp = Config.CreateDefault();
                 tmp.AlertHeading = _alertHeading.Text;
@@ -1499,19 +1608,19 @@ namespace SoftwareGuard
                 closer.Start();
             };
 
-            tabs.TabPages.Add(page5);
+            _tabs.TabPages.Add(page5);
 
             // 底部按钮
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48 };
-            var ok = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30 };
-            var cancel = new Button { Text = "取消", Left = 450, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
-            ok.Click += (s, e) =>
+            _saveBtn = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30 };
+            _cancelBtn = new Button { Text = "取消", Left = 450, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
+            _saveBtn.Click += (s, e) =>
             {
                 if (!Collect()) return;
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            bottom.Controls.AddRange(new Control[] { ok, cancel });
+            bottom.Controls.AddRange(new Control[] { _saveBtn, _cancelBtn });
             Controls.Add(bottom);
         }
 
@@ -1688,8 +1797,8 @@ namespace SoftwareGuard
             StartPosition = FormStartPosition.CenterScreen;
             MaximizeBox = false;
             MinimizeBox = false;
-            BackColor = Color.White;
-            Font = new Font("Microsoft YaHei UI", 9f);
+            BackColor = Theme.Card;
+            Font = Theme.Ui(9f);
 
             var tip = new Label
             {
@@ -1698,9 +1807,9 @@ namespace SoftwareGuard
                       + "孩子没有口令就进不了设置、也退不掉守护。"
                     : "修改设置、暂停或退出都需要家长口令。",
                 Left = 16, Top = 12, Width = 348, Height = setMode ? 42 : 20,
-                AutoSize = false, ForeColor = Color.FromArgb(90, 98, 110),
+                AutoSize = false, ForeColor = Theme.Muted, Font = Theme.Ui(8.5f),
             };
-            var lb1 = new Label { Text = "口令", Left = 16, Top = 62, Width = 60, Height = 20, AutoSize = false };
+            var lb1 = new Label { Text = "口令", Left = 16, Top = 62, Width = 60, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
             _p1 = new TextBox { Left = 16, Top = 84, Width = 348, UseSystemPasswordChar = true };
             Controls.Add(tip);
             Controls.Add(lb1);
@@ -1708,7 +1817,7 @@ namespace SoftwareGuard
 
             if (setMode)
             {
-                Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 118, Width = 70, Height = 20, AutoSize = false });
+                Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 118, Width = 70, Height = 20, AutoSize = false, ForeColor = Theme.Ink });
                 _p2 = new TextBox { Left = 16, Top = 140, Width = 348, UseSystemPasswordChar = true };
                 Controls.Add(_p2);
             }
@@ -1741,6 +1850,8 @@ namespace SoftwareGuard
                 DialogResult = DialogResult.OK;
                 Close();
             };
+            Theme.Button(ok, true);
+            Theme.Button(cancel, false);
             Controls.Add(ok);
             Controls.Add(cancel);
             AcceptButton = ok;
