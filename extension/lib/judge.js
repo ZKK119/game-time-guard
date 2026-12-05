@@ -3,7 +3,8 @@
   const SG = (globalThis.SG = globalThis.SG || {});
 
   // 与 probe.js 采集的字段一一对应
-  const ENGINES = ["Phaser", "PIXI", "Unity", "Cocos", "Emscripten", "Babylon"];
+  const ENGINES = ["Phaser", "PIXI", "Unity", "Cocos", "Emscripten", "Babylon",
+                   "Ruffle", "EmulatorJS"];
 
   function hostOf(url) {
     try {
@@ -73,6 +74,16 @@
     if (features.keyboard_lock) {
       score += Number(w.keyboard_lock || 0);
       hits.push("keyboard_lock");
+    }
+    // WebGPU 游戏：canvas + 帧率只有 20 分，必须靠这条补足
+    if (features.webgpu) {
+      score += Number(w.webgpu || 0);
+      hits.push("webgpu");
+    }
+    // 页面里嵌了 .swf（Flash 老游戏），Ruffle 还没初始化时的兜底
+    if (features.flash_embed) {
+      score += Number(w.flash || 0);
+      hits.push("flash_embed");
     }
     return { score, hits };
   }

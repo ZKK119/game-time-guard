@@ -68,6 +68,8 @@ function mergeFrames(results) {
     input_key_rate: 0,
     input_touch_rate: 0,
     keyboard_lock: false,
+    webgpu: false,
+    flash_embed: false,
     rtc_in_kbps: 0,
     rtc_out_kbps: 0,
     rtc_out_video: false,
@@ -88,6 +90,8 @@ function mergeFrames(results) {
     merged.input_key_rate = Math.max(merged.input_key_rate, Number(x.input_key_rate) || 0);
     merged.input_touch_rate = Math.max(merged.input_touch_rate, Number(x.input_touch_rate) || 0);
     merged.keyboard_lock = merged.keyboard_lock || Boolean(x.keyboard_lock);
+    merged.webgpu = merged.webgpu || Boolean(x.webgpu);
+    merged.flash_embed = merged.flash_embed || Boolean(x.flash_embed);
     merged.rtc_in_kbps = Math.max(merged.rtc_in_kbps, Number(x.rtc_in_kbps) || 0);
     merged.rtc_out_kbps = Math.max(merged.rtc_out_kbps, Number(x.rtc_out_kbps) || 0);
     merged.rtc_out_video = merged.rtc_out_video || Boolean(x.rtc_out_video);

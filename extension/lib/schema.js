@@ -52,6 +52,8 @@
     stream_rtc: 50,          // 入站视频流 + 无上行视频（云游戏铁证）
     stream_video: 40,        // 全屏视频 + 键盘/手柄/指针锁
     keyboard_lock: 25,       // 调用了 keyboard.lock
+    webgpu: 20,              // 用 WebGPU 渲染（不是 WebGL）
+    flash: 20,               // 页面里嵌了 .swf（Flash 时代的老游戏）
   };
 
   function defaultRules() {

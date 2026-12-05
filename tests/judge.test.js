@@ -163,6 +163,47 @@ it("低码率（<1Mbps）的入站流不算云游戏", () => {
   assert.strictEqual(v.game, false, "score=" + v.score);
 });
 
+// ---------- Flash 模拟 / WebGPU ----------
+it("Ruffle 跑 Flash 游戏（canvas + 帧率 + Ruffle）→ 判为游戏", () => {
+  const v = JUDGE.judge({ url: "https://flash.example/play", title: "Game", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 1, fps: 60, engines: ["Ruffle"] } });
+  assert.strictEqual(v.game, true, "score=" + v.score);
+  assert.ok(v.hits.includes("engine:Ruffle"));
+});
+
+it("EmulatorJS 老游戏 → 判为游戏", () => {
+  const v = JUDGE.judge({ url: "https://emu.example/play", title: "Retro", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 0.9, fps: 60, engines: ["EmulatorJS"] } });
+  assert.strictEqual(v.game, true, "score=" + v.score);
+});
+
+it("WebGPU 游戏（canvas + 帧率 + webgpu）→ 刚好到阈值，判为游戏", () => {
+  const v = JUDGE.judge({ url: "https://gpu.example/game", title: "Play", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 1, fps: 60, webgpu: true } });
+  assert.strictEqual(v.score, 40, "分数应该是 40，实际 " + v.score);
+  assert.strictEqual(v.game, true);
+  assert.ok(v.hits.includes("webgpu"));
+});
+
+it("只有 WebGPU、没有 canvas/帧率（3D 演示站）→ 不误判", () => {
+  const v = JUDGE.judge({ url: "https://three.example/demo", title: "Samples", rules: rules(),
+    features: { ...STREAM_BASE, webgpu: true } });
+  assert.strictEqual(v.game, false, "score=" + v.score);
+});
+
+it("嵌了 .swf 且有大 canvas → 判为游戏（Ruffle 还没初始化的兜底）", () => {
+  const v = JUDGE.judge({ url: "https://old.example/game.swf", title: "Old Game", rules: rules(),
+    features: { ...STREAM_BASE, canvas_ratio: 0.8, fps: 30, flash_embed: true } });
+  assert.strictEqual(v.game, true, "score=" + v.score);
+  assert.ok(v.hits.includes("flash_embed"));
+});
+
+it("只有残缺的 .swf 横幅、没有 canvas → 不判游戏", () => {
+  const v = JUDGE.judge({ url: "https://old.example/", title: "首页", rules: rules(),
+    features: { ...STREAM_BASE, flash_embed: true } });
+  assert.strictEqual(v.game, false, "score=" + v.score);
+});
+
 let failed = 0;
 for (const [ok, name, msg] of results) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

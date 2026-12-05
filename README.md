@@ -122,6 +122,15 @@ python -m pytest -q                      # 一次跑完上面全部
 后台每 30 秒一跳（Chrome 定时器最小粒度），但一跳通常只是「读两个键 + 内存里比对」。
 内存：采样缓存上限 40 条、记录每天 300 条、只留 30 天。
 
+## Flash 模拟 / WebGPU / 老游戏模拟器
+
+| 类型 | 新增信号 | 权重 |
+|---|---|---|
+| Flash 游戏（Ruffle 渲染） | 页面里有 `window.RufflePlayer` | 算引擎 +30（Ruffle 默认 canvas2d，光靠 canvas+帧率只有 20 分，不够） |
+| 老游戏模拟器 | `window.EmulatorJS` / `EJS_player` / `EJS_emulator` | 算引擎 +30 |
+| WebGPU 游戏 | `navigator.gpu.requestAdapter` 可用 | +20（配 canvas 10 + 帧率 10 = 40 刚好到线） |
+| 页面嵌了 `.swf` | `embed/object/iframe` 指向 .swf | +20（Ruffle 初始化的兜底；单独 20 分不会误判） |
+
 ## 云游戏 / 串流怎么认（没有 canvas 的）
 
 云游戏只有视频流，没有 canvas、WebGL、引擎全局量，特征层永远是 0 分。所以另开一路信号：

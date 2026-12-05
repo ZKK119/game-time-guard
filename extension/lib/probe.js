@@ -11,6 +11,9 @@ self.studyGuardProbe = async function studyGuardProbe() {
     if (window.cc || window.cocos) found.push("Cocos");
     if (window.Module && window.Module.asm) found.push("Emscripten");
     if (window.BABYLON) found.push("Babylon");
+    // Flash 模拟器（Ruffle）与老游戏模拟器（EmulatorJS）：没有这两个全局量就认不出来
+    if (window.RufflePlayer) found.push("Ruffle");
+    if (window.EmulatorJS || window.EJS_player || window.EJS_emulator) found.push("EmulatorJS");
     return found;
   }
 
@@ -32,6 +35,24 @@ self.studyGuardProbe = async function studyGuardProbe() {
       if (!v.paused && v.readyState >= 2) playing = true;
     }
     return { ratio: Math.min(1, ratio), playing };
+  }
+
+  function hasWebGPU() {
+    try {
+      return Boolean(navigator.gpu && typeof navigator.gpu.requestAdapter === "function");
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function flashEmbed() {
+    try {
+      return Boolean(document.querySelector(
+        'embed[type*="shockwave"], object[type*="shockwave"], embed[src$=".swf"], iframe[src*=".swf"]'
+      ));
+    } catch (_) {
+      return false;
+    }
   }
 
   function gamepadOn() {
@@ -57,6 +78,8 @@ self.studyGuardProbe = async function studyGuardProbe() {
     pointer_lock: Boolean(document.pointerLockElement),
     no_scroll: noScroll(),
     iframes: frameCount,
+    webgpu: hasWebGPU(),
+    flash_embed: flashEmbed(),
     // ---- 云游戏 / 串流信号 ----
     video_ratio: video.ratio,
     video_playing: video.playing,
