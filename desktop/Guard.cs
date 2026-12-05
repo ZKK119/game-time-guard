@@ -11,6 +11,10 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using Timer = System.Windows.Forms.Timer;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -19,7 +23,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.4")]
+[assembly: System.Reflection.AssemblyVersion("1.7.5")]
 
 namespace SoftwareGuard
 {
@@ -88,6 +92,12 @@ namespace SoftwareGuard
         public int StartNoticeSeconds { get; set; }
         public string StartNoticeTitle { get; set; }
         public string StartNoticeText { get; set; }
+        public string QuotaMode { get; set; }        // daily | weekly
+        public int WeeklyMinutes { get; set; }
+        public bool BridgeEnabled { get; set; }      // 本机接口（给插件当账本）
+        public int BridgePort { get; set; }
+        public string BridgeToken { get; set; }      // 配对码
+        public bool ExtensionEnabled { get; set; }   // 是否允许浏览器插件生效
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -116,9 +126,25 @@ namespace SoftwareGuard
             StartNoticeTitle = "健康游戏保护已启动";
             StartNoticeText = "本机已启用家长设置的软件时间保护。" + Environment.NewLine
                             + "今日剩余 {left}，用完会自动提示退出。";
+            QuotaMode = "daily";
+            WeeklyMinutes = 300;
+            BridgeEnabled = true;
+            BridgePort = 17866;
+            BridgeToken = MakeToken();
+            ExtensionEnabled = true;
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
+        }
+
+        /// 8 位配对码（数字+大写字母，去掉易混字符）
+        public static string MakeToken()
+        {
+            const string chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+            var rnd = new Random(Guid.NewGuid().GetHashCode());
+            var sb = new StringBuilder();
+            for (var i = 0; i < 8; i++) sb.Append(chars[rnd.Next(chars.Length)]);
+            return sb.ToString();
         }
 
         public static Config CreateDefault()
@@ -177,6 +203,11 @@ namespace SoftwareGuard
             if (StartNoticeText == null) StartNoticeText = d2.StartNoticeText;
             StartNoticeTitle = StartNoticeTitle.Length > 40 ? StartNoticeTitle.Substring(0, 40) : StartNoticeTitle;
             StartNoticeText = StartNoticeText.Length > 200 ? StartNoticeText.Substring(0, 200) : StartNoticeText;
+            if (QuotaMode != "daily" && QuotaMode != "weekly") QuotaMode = "daily";
+            WeeklyMinutes = Math.Max(0, Math.Min(10080, WeeklyMinutes));
+            BridgePort = Math.Max(1024, Math.Min(65000, BridgePort == 0 ? 17866 : BridgePort));
+            if (string.IsNullOrWhiteSpace(BridgeToken)) BridgeToken = MakeToken();
+            if (BridgeToken.Length > 16) BridgeToken = BridgeToken.Substring(0, 16);
             if (AlertHeading == null) AlertHeading = d2.AlertHeading;
             if (AlertBody == null) AlertBody = d2.AlertBody;
             if (AlertCountdown == null) AlertCountdown = d2.AlertCountdown;
@@ -194,11 +225,13 @@ namespace SoftwareGuard
         public string Date { get; set; }
         public double UsedMs { get; set; }
         public Dictionary<string, double> ByTarget { get; set; }
+        public Dictionary<string, double> History { get; set; }   // 日期 → 当天已用毫秒（用于周额度）
 
         public Usage()
         {
             Date = "";
             ByTarget = new Dictionary<string, double>();
+            History = new Dictionary<string, double>();
         }
     }
 
@@ -327,6 +360,204 @@ namespace SoftwareGuard
     }
 
     // ---------------- 主程序 ----------------
+    // ---------------- 额度计算（纯函数，便于自检） ----------------
+    internal static class Quota
+    {
+        /// 本周一 0 点（周一=0 … 周日=6）
+        public static DateTime WeekStart(DateTime now)
+        {
+            var delta = ((int)now.DayOfWeek + 6) % 7;
+            return now.Date.AddDays(-delta);
+        }
+
+        /// 本周累计已用毫秒：历史按天累加，今天用实时值覆盖
+        public static double WeekUsed(Usage usage, DateTime now)
+        {
+            if (usage == null) return 0;
+            var start = WeekStart(now);
+            var sum = 0.0;
+            for (var d = 0; d < 7; d++)
+            {
+                var key = start.AddDays(d).ToString("yyyy-MM-dd");
+                if (key == usage.Date) { sum += usage.UsedMs; continue; }
+                double v;
+                if (usage.History != null && usage.History.TryGetValue(key, out v)) sum += v;
+            }
+            return sum;
+        }
+    }
+
+    // ---------------- 本机接口：给浏览器插件当"账本" ----------------
+    internal sealed class BridgeServer
+    {
+        private readonly TcpListener _listener;
+        private readonly string _token;
+        private readonly Func<Dictionary<string, object>> _status;
+        private readonly Func<double, string, Dictionary<string, object>> _add;
+        private volatile bool _running = true;
+
+        public BridgeServer(int port, string token,
+                            Func<Dictionary<string, object>> status,
+                            Func<double, string, Dictionary<string, object>> add)
+        {
+            _token = token ?? "";
+            _status = status;
+            _add = add;
+            _listener = new TcpListener(IPAddress.Loopback, port);
+        }
+
+        public void Start()
+        {
+            _listener.Start();
+            var th = new Thread(Loop) { IsBackground = true, Name = "sg-bridge" };
+            th.Start();
+        }
+
+        public void Stop()
+        {
+            _running = false;
+            try { _listener.Stop(); } catch { }
+        }
+
+        private void Loop()
+        {
+            while (_running)
+            {
+                TcpClient client = null;
+                try { client = _listener.AcceptTcpClient(); }
+                catch { if (!_running) return; continue; }
+                try { Handle(client); }
+                catch { }
+                finally { try { client.Close(); } catch { } }
+            }
+        }
+
+        private void Handle(TcpClient client)
+        {
+            client.ReceiveTimeout = 4000;
+            var stream = client.GetStream();
+            var buf = new MemoryStream();
+            var chunk = new byte[4096];
+            var headerEnd = -1;
+
+            // 读到请求头结束
+            while (headerEnd < 0)
+            {
+                var n = stream.Read(chunk, 0, chunk.Length);
+                if (n <= 0) return;
+                buf.Write(chunk, 0, n);
+                var arr = buf.ToArray();
+                headerEnd = IndexOf(arr, "\r\n\r\n");
+                if (buf.Length > 65536) return;
+            }
+
+            var head = Encoding.UTF8.GetString(buf.ToArray(), 0, headerEnd);
+            var lines = head.Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var parts = lines[0].Split(' ');
+            var method = parts.Length > 0 ? parts[0].ToUpperInvariant() : "";
+            var path = parts.Length > 1 ? parts[1].Split('?')[0] : "/";
+
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 1; i < lines.Length; i++)
+            {
+                var idx = lines[i].IndexOf(':');
+                if (idx > 0) headers[lines[i].Substring(0, idx).Trim()] = lines[i].Substring(idx + 1).Trim();
+            }
+
+            if (method == "OPTIONS") { Respond(stream, 204, "{}", ""); return; }
+
+            // 令牌校验（配对码）
+            var tok = "";
+            foreach (var kv in headers) if (kv.Key.Equals("x-sg-token", StringComparison.OrdinalIgnoreCase)) tok = kv.Value;
+            if (!string.IsNullOrEmpty(_token) && !string.Equals(tok, _token, StringComparison.Ordinal))
+            {
+                Respond(stream, 401, "{\"ok\":false,\"error\":\"bad token\"}", "");
+                return;
+            }
+
+            if (method == "GET" && (path == "/sg/status" || path == "/sg/ping"))
+            {
+                var json = new JavaScriptSerializer().Serialize(_status());
+                Respond(stream, 200, json, "");
+                return;
+            }
+
+            if (method == "POST" && path == "/sg/add")
+            {
+                var len = 0;
+                if (headers.ContainsKey("Content-Length")) int.TryParse(headers["Content-Length"], out len);
+                var body = new byte[0];
+                if (len > 0)
+                {
+                    body = new byte[len];
+                    var read = 0;
+                    var all = buf.ToArray();
+                    var already = all.Length - headerEnd - 4;
+                    if (already > 0)
+                    {
+                        var take = Math.Min(already, len);
+                        Array.Copy(all, headerEnd + 4, body, 0, take);
+                        read = take;
+                    }
+                    while (read < len)
+                    {
+                        var n = stream.Read(body, read, len - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                }
+                var text = Encoding.UTF8.GetString(body);
+                var ms = 0.0;
+                var source = "web";
+                try
+                {
+                    var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+                    if (dict != null)
+                    {
+                        if (dict.ContainsKey("ms")) ms = Convert.ToDouble(dict["ms"]);
+                        if (dict.ContainsKey("source")) source = Convert.ToString(dict["source"]);
+                    }
+                }
+                catch { }
+                var json = new JavaScriptSerializer().Serialize(_add(ms, source));
+                Respond(stream, 200, json, "");
+                return;
+            }
+
+            Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", "");
+        }
+
+        private static int IndexOf(byte[] data, string token)
+        {
+            var pat = Encoding.ASCII.GetBytes(token);
+            for (var i = 0; i <= data.Length - pat.Length; i++)
+            {
+                var ok = true;
+                for (var j = 0; j < pat.Length; j++) if (data[i + j] != pat[j]) { ok = false; break; }
+                if (ok) return i;
+            }
+            return -1;
+        }
+
+        private static void Respond(Stream stream, int code, string json, string extra)
+        {
+            var body = Encoding.UTF8.GetBytes(json ?? "{}");
+            var head = "HTTP/1.1 " + code + " " + (code == 200 ? "OK" : code == 204 ? "No Content" : code == 401 ? "Unauthorized" : "Not Found") + "\r\n"
+                     + "Content-Type: application/json; charset=utf-8\r\n"
+                     + "Content-Length: " + body.Length + "\r\n"
+                     + "Access-Control-Allow-Origin: *\r\n"
+                     + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                     + "Access-Control-Allow-Headers: content-type, x-sg-token\r\n"
+                     + "Cache-Control: no-store\r\n"
+                     + extra
+                     + "\r\n";
+            var headBytes = Encoding.ASCII.GetBytes(head);
+            stream.Write(headBytes, 0, headBytes.Length);
+            if (code != 204) stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+    }
+
     // ---------------- 视觉规范（与浏览器扩展同一套配色） ----------------
     internal static class Theme
     {
@@ -440,6 +671,8 @@ namespace SoftwareGuard
         private AlertForm _alert;
         private HudForm _hud;
         private NoticeForm _notice;
+        private BridgeServer _bridge;
+        private readonly System.Threading.SynchronizationContext _sync;
         private bool _playing;
         private DateTime _lastPlayAt = DateTime.MinValue;
         private DateTime _violationSince = DateTime.MinValue;
@@ -487,6 +720,9 @@ namespace SoftwareGuard
             _timer = new Timer { Interval = Math.Max(1, _cfg.PollSeconds) * 1000 };
             _timer.Tick += (s, e) => Tick();
             _timer.Start();
+
+            _sync = System.Threading.SynchronizationContext.Current;
+            StartBridge();
 
             SyncAutoStart();
             if (!IsElevated())
@@ -734,10 +970,26 @@ namespace SoftwareGuard
             return minutes >= r.Start && minutes < r.End;
         }
 
+        private double WeekUsedMs()
+        {
+            return Quota.WeekUsed(_usage, DateTime.Now);
+        }
+
+        private double QuotaMs()
+        {
+            return _cfg.QuotaMode == "weekly"
+                ? Math.Max(0, _cfg.WeeklyMinutes) * 60000.0
+                : Math.Max(0, _cfg.DailyMinutes) * 60000.0;
+        }
+
+        private double UsedForQuotaMs()
+        {
+            return _cfg.QuotaMode == "weekly" ? WeekUsedMs() : _usage.UsedMs;
+        }
+
         private double RemainingMs()
         {
-            var quota = Math.Max(0, _cfg.DailyMinutes) * 60000.0;
-            return Math.Max(0, quota - _usage.UsedMs);
+            return Math.Max(0, QuotaMs() - UsedForQuotaMs());
         }
 
         private bool Allowed(DateTime now, out string reason)
@@ -745,7 +997,11 @@ namespace SoftwareGuard
             reason = "";
             if (now < _pausedUntil) return true;               // 家长手动暂停
             if (!InWindow(now)) { reason = "不在允许时段"; return false; }
-            if (RemainingMs() <= 0) { reason = "今日时长已用完"; return false; }
+            if (RemainingMs() <= 0)
+            {
+                reason = _cfg.QuotaMode == "weekly" ? "本周时长已用完" : "今日时长已用完";
+                return false;
+            }
             return true;
         }
 
@@ -846,6 +1102,7 @@ namespace SoftwareGuard
 
             if (now.Date.ToString("yyyy-MM-dd") != _usage.Date)
             {
+                RememberDay();
                 AppendLog("日切，昨日用量 " + Math.Round(_usage.UsedMs / 60000.0, 1) + " 分钟");
                 _usage = new Usage { Date = now.Date.ToString("yyyy-MM-dd") };
                 SaveUsage();
@@ -888,6 +1145,7 @@ namespace SoftwareGuard
                     _usage.UsedMs += delta;
                     if (!_usage.ByTarget.ContainsKey(fg)) _usage.ByTarget[fg] = 0;
                     _usage.ByTarget[fg] += delta;
+                    RememberDay();
                     SaveUsage();
                     UpdateTooltip();
                 }
@@ -906,6 +1164,77 @@ namespace SoftwareGuard
             {
                 _violationSince = DateTime.MinValue;
             }
+        }
+
+        // ---------- 本机接口 ----------
+        private void StartBridge()
+        {
+            StopBridge();
+            if (!_cfg.BridgeEnabled) return;
+            try
+            {
+                _bridge = new BridgeServer(_cfg.BridgePort, _cfg.BridgeToken,
+                    () => BridgeStatus(),
+                    (ms, source) => BridgeAdd(ms, source));
+                _bridge.Start();
+                AppendLog("本机接口已启动：127.0.0.1:" + _cfg.BridgePort);
+            }
+            catch (Exception ex)
+            {
+                _bridge = null;
+                AppendLog("本机接口启动失败：" + ex.Message);
+            }
+        }
+
+        private void StopBridge()
+        {
+            if (_bridge != null)
+            {
+                try { _bridge.Stop(); } catch { }
+                _bridge = null;
+            }
+        }
+
+        /// 给插件看的账本状态
+        private Dictionary<string, object> BridgeStatus()
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "date", _usage.Date },
+                { "mode", _cfg.QuotaMode },
+                { "dailyMinutes", _cfg.DailyMinutes },
+                { "weeklyMinutes", _cfg.WeeklyMinutes },
+                { "usedMs", Math.Round(_usage.UsedMs) },
+                { "weekUsedMs", Math.Round(WeekUsedMs()) },
+                { "remainingMs", Math.Round(RemainingMs()) },
+                { "extensionEnabled", _cfg.ExtensionEnabled },
+                { "paused", DateTime.Now < _pausedUntil },
+                { "version", "1.7.5" },
+            };
+        }
+
+        /// 插件上报网页游戏时长 → 记进同一个账本
+        private Dictionary<string, object> BridgeAdd(double ms, string source)
+        {
+            if (ms > 0 && ms < 30 * 60000)
+            {
+                var action = new System.Threading.SendOrPostCallback(o =>
+                {
+                    var add = Convert.ToDouble(o);
+                    _usage.UsedMs += add;
+                    var key = string.IsNullOrEmpty(source) ? "浏览器插件" : source;
+                    if (!_usage.ByTarget.ContainsKey(key)) _usage.ByTarget[key] = 0;
+                    _usage.ByTarget[key] += add;
+                    RememberDay();
+                    SaveUsage();
+                    UpdateTooltip();
+                });
+                if (_sync != null) _sync.Send(action, ms);
+            }
+            var st = BridgeStatus();
+            st["added"] = Math.Round(ms);
+            return st;
         }
 
         /// 目标程序一到前台就提示一次（同一次连续玩只提示一次）
@@ -952,6 +1281,16 @@ namespace SoftwareGuard
             {
                 _hud.Hide();
             }
+        }
+
+        /// 把今天的用量写进历史，并只保留最近 30 天
+        private void RememberDay()
+        {
+            if (_usage.History == null) _usage.History = new Dictionary<string, double>();
+            _usage.History[_usage.Date] = _usage.UsedMs;
+            var cutoff = DateTime.Now.Date.AddDays(-30).ToString("yyyy-MM-dd");
+            foreach (var k in new List<string>(_usage.History.Keys))
+                if (string.CompareOrdinal(k, cutoff) < 0) _usage.History.Remove(k);
         }
 
         private void UpdateTooltip()
@@ -1049,6 +1388,7 @@ namespace SoftwareGuard
                     SaveConfig(_cfg);
                     _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
                     SyncAutoStart();
+                    StartBridge();
                     if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
                     UpdateTooltip();
                     AppendLog("设置已保存");
@@ -1111,6 +1451,7 @@ namespace SoftwareGuard
         {
             if (!AskPassword("退出守护")) return;
             SaveUsage();
+            StopBridge();
             _timer.Stop();
             if (_hud != null) { try { _hud.Hide(); _hud.Dispose(); } catch { } _hud = null; }
             _tray.Visible = false;
@@ -1402,6 +1743,14 @@ namespace SoftwareGuard
         private TextBox _startTitle;
         private TextBox _startText;
         private Button _startResetBtn;
+        private RadioButton _rbDaily;
+        private RadioButton _rbWeekly;
+        private NumericUpDown _weekly;
+        private CheckBox _bridgeOn;
+        private NumericUpDown _bridgePort;
+        private TextBox _tokenBox;
+        private CheckBox _extOn;
+        private Label _bridgeState;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
@@ -1507,9 +1856,13 @@ namespace SoftwareGuard
 
             // 2) 时间
             var page2 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
-            var quotaLabel = new Label { Text = "每日额度（分钟）", Left = 16, Top = 18, Width = 110 };
-            _daily = new NumericUpDown { Left = 130, Top = 15, Width = 80, Minimum = 0, Maximum = 720 };
-            var dayPanel = new Panel { Left = 10, Top = 50, Width = 520, Height = 300, AutoScroll = true };
+            _rbDaily = new RadioButton { Text = "每日额度", Left = 16, Top = 14, Width = 110, Checked = true };
+            _rbWeekly = new RadioButton { Text = "每周固定额度", Left = 140, Top = 14, Width = 140 };
+            var quotaLabel = new Label { Text = "每日（分钟）", Left = 16, Top = 46, Width = 110, Height = 20, AutoSize = false };
+            _daily = new NumericUpDown { Left = 130, Top = 44, Width = 80, Minimum = 0, Maximum = 1440 };
+            var weekLabel = new Label { Text = "每周（分钟）", Left = 16, Top = 76, Width = 110, Height = 20, AutoSize = false, ForeColor = Theme.Muted };
+            _weekly = new NumericUpDown { Left = 130, Top = 74, Width = 80, Minimum = 0, Maximum = 10080 };
+            var dayPanel = new Panel { Left = 10, Top = 106, Width = 520, Height = 250, AutoScroll = true };
             for (int i = 0; i < DayKeys.Length; i++)
             {
                 var y = 6 + i * 40;
@@ -1543,7 +1896,7 @@ namespace SoftwareGuard
             _presetBtn = new Button
             {
                 Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
-                Left = 16, Top = 400, Width = 420, Height = 30,
+                Left = 16, Top = 406, Width = 420, Height = 32,
             };
             _presetBtn.Click += (s2, e2) =>
             {
@@ -1709,6 +2062,46 @@ namespace SoftwareGuard
 
             AddPage("提示文案", page5);
 
+            // ---- 第 7 页：共享与插件 ----
+            var page7 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
+            var tip7 = new Label
+            {
+                Text = "桌面端和浏览器插件共用同一份时间账本：插件把网页游戏时长报到本机接口，"
+                     + "两边看到的是同一个「剩余额度」，关掉「允许插件生效」会立刻停止拦截网页游戏。",
+                Left = 14, Top = 10, Width = 540, Height = 40, AutoSize = false,
+                ForeColor = Theme.Muted, Font = Theme.Ui(8.5f),
+            };
+            _bridgeOn = new CheckBox { Text = "启用本机接口（端口给插件用）", Left = 14, Top = 58, Width = 300, Height = 24, Checked = true };
+            var portLb = new Label { Text = "端口", Left = 14, Top = 92, Width = 40, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
+            _bridgePort = new NumericUpDown { Left = 60, Top = 90, Width = 90, Minimum = 1024, Maximum = 65000, Value = 17866 };
+            var tokenLb = new Label { Text = "配对码", Left = 14, Top = 128, Width = 50, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
+            _tokenBox = new TextBox { Left = 68, Top = 126, Width = 120, MaxLength = 16 };
+            var regen = new Button { Text = "重新生成", Left = 198, Top = 124, Width = 96, Height = 30 };
+            var copyToken = new Button { Text = "复制", Left = 302, Top = 124, Width = 70, Height = 30 };
+            _extOn = new CheckBox { Text = "允许浏览器插件生效（网页游戏也计入上面的额度）", Left = 14, Top = 168, Width = 420, Height = 24, Checked = true };
+            _bridgeState = new Label
+            {
+                Text = "", Left = 14, Top = 204, Width = 540, Height = 40, AutoSize = false,
+                ForeColor = Theme.Muted, Font = Theme.Ui(8.5f),
+            };
+
+            page7.Controls.AddRange(new Control[]
+            {
+                tip7, _bridgeOn, portLb, _bridgePort, tokenLb, _tokenBox, regen, copyToken, _extOn, _bridgeState,
+            });
+
+            regen.Click += (s2, e2) => _tokenBox.Text = Config.MakeToken();
+            copyToken.Click += (s2, e2) =>
+            {
+                try { Clipboard.SetText(_tokenBox.Text); MessageBox.Show("配对码已复制。", "共享与插件"); } catch { }
+            };
+            _bridgeOn.CheckedChanged += (s2, e2) =>
+            {
+                _bridgePort.Enabled = _bridgeOn.Checked;
+                _tokenBox.Enabled = _bridgeOn.Checked;
+            };
+            AddPage("共享与插件", page7);
+
             // ---- 第 6 页：开始提示 ----
             var page6 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             var tip6 = new Label
@@ -1835,6 +2228,13 @@ namespace SoftwareGuard
             SelectPage(0);
         }
 
+        private void SyncQuotaMode()
+        {
+            var weekly = _rbWeekly.Checked;
+            _daily.Enabled = !weekly;
+            _weekly.Enabled = weekly;
+        }
+
         private string PosValue()
         {
             var idx = _alertPos.SelectedIndex;
@@ -1848,6 +2248,19 @@ namespace SoftwareGuard
                 _grid.Rows.Add(t.Exe, t.IncludeChildren, t.Enabled);
 
             _daily.Value = _cfg.DailyMinutes;
+            _weekly.Value = _cfg.WeeklyMinutes;
+            _rbDaily.Checked = _cfg.QuotaMode != "weekly";
+            _rbWeekly.Checked = _cfg.QuotaMode == "weekly";
+            _bridgeOn.Checked = _cfg.BridgeEnabled;
+            _bridgePort.Value = _cfg.BridgePort;
+            _tokenBox.Text = _cfg.BridgeToken;
+            _extOn.Checked = _cfg.ExtensionEnabled;
+            SyncQuotaMode();
+            _bridgePort.Enabled = _bridgeOn.Checked;
+            _tokenBox.Enabled = _bridgeOn.Checked;
+            _bridgeState.Text = _bridgeOn.Checked
+                ? "插件那边填：http://127.0.0.1:" + _cfg.BridgePort + "   配对码：" + _cfg.BridgeToken
+                : "接口未启用：插件会退回自己单独计时，两边不互通。";
             _warn.Value = _cfg.WarnSeconds;
             _grace.Value = _cfg.GraceSeconds;
             _kill.Checked = _cfg.KillProcess;
@@ -1907,6 +2320,12 @@ namespace SoftwareGuard
         {
             var cfg = Config.CreateDefault();
             cfg.DailyMinutes = (int)_daily.Value;
+            cfg.WeeklyMinutes = (int)_weekly.Value;
+            cfg.QuotaMode = _rbWeekly.Checked ? "weekly" : "daily";
+            cfg.BridgeEnabled = _bridgeOn.Checked;
+            cfg.BridgePort = (int)_bridgePort.Value;
+            cfg.BridgeToken = _tokenBox.Text.Trim();
+            cfg.ExtensionEnabled = _extOn.Checked;
             cfg.WarnSeconds = (int)_warn.Value;
             cfg.GraceSeconds = (int)_grace.Value;
             cfg.KillProcess = _kill.Checked;
@@ -2284,7 +2703,7 @@ namespace SoftwareGuard
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
-                    check("设置窗口构造成功且有 6 个页面", f.Pages != null && f.Pages.Count == 6);
+                    check("设置窗口构造成功且有 7 个页面", f.Pages != null && f.Pages.Count == 7);
                 }
             }
             catch (Exception ex)
@@ -2403,6 +2822,26 @@ namespace SoftwareGuard
             catch (Exception ex)
             {
                 sb.AppendLine("FAIL  改口令流程: " + ex.Message);
+                fail++;
+            }
+
+            try
+            {
+                var sat = new DateTime(2026, 12, 5);            // 周六
+                check("周起点算到周一", Quota.WeekStart(sat) == new DateTime(2026, 11, 30));
+                var mon = new DateTime(2026, 11, 30);
+                check("周一当天周起点是自己", Quota.WeekStart(mon) == mon);
+
+                var u = new Usage { Date = "2026-12-05" };
+                u.UsedMs = 10 * 60000;                          // 今天 10 分钟
+                u.History["2026-11-30"] = 5 * 60000;            // 周一 5 分钟
+                u.History["2026-12-04"] = 7 * 60000;            // 周五 7 分钟
+                u.History["2026-11-29"] = 99 * 60000;           // 上周日，不该算进来
+                check("本周累计只算周一起", Math.Abs(Quota.WeekUsed(u, sat) - 22 * 60000) < 1);
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  周额度计算: " + ex.Message);
                 fail++;
             }
 

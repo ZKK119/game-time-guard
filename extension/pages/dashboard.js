@@ -101,6 +101,7 @@
       state = SG.SCHEMA.createState(Date.now());
       await SG.STORE.saveState(state);
     }
+    await loadShared();
     renderRules();
     renderToday();
     renderLists();
@@ -295,6 +296,44 @@
     renderTexts();
     setMsg($("texts-msg"), "已恢复默认文案。", "ok");
   });
+
+  // ---------- 共享 ----------
+  async function loadShared() {
+    const data = await chrome.storage.local.get(["sg.bridge"]);
+    const b = data["sg.bridge"] || {};
+    $("sh-on").checked = b.enabled !== false && Boolean(b.url);
+    $("sh-url").value = b.url || "http://127.0.0.1:17866";
+    $("sh-token").value = b.token || "";
+    $("sh-state").textContent = b.url ? "已配置：" + b.url : "未配置";
+  }
+
+  async function testShared() {
+    const url = $("sh-url").value.trim().replace(/\/+$/, "");
+    const token = $("sh-token").value.trim();
+    if (!url) return setMsg($("sh-msg"), "先填账本地址。", "err");
+    try {
+      const res = await fetch(url + "/sg/status", { headers: token ? { "X-SG-Token": token } : {} });
+      if (!res.ok) return setMsg($("sh-msg"), "连接失败：HTTP " + res.status, "err");
+      const data = await res.json();
+      const left = Math.max(0, Math.round((Number(data.remainingMs) || 0) / 60000));
+      $("sh-state").textContent = "已连接 · 模式 " + (data.mode === "weekly" ? "每周" : "每日")
+        + " · 剩余 " + left + " 分钟 · 插件" + (data.extensionEnabled === false ? "已被桌面端关闭" : "已启用");
+      return setMsg($("sh-msg"), "连接成功。", "ok");
+    } catch (e) {
+      return setMsg($("sh-msg"), "连接失败：桌面端没开，或地址/配对码不对。", "err");
+    }
+  }
+
+  $("sh-save").addEventListener("click", async () => {
+    const url = $("sh-url").value.trim();
+    const token = $("sh-token").value.trim();
+    const enabled = $("sh-on").checked && Boolean(url);
+    await chrome.storage.local.set({ "sg.bridge": { enabled, url, token } });
+    await loadShared();
+    setMsg($("sh-msg"), enabled ? "已保存，插件会开始和桌面端共用额度。" : "已关闭共享，插件恢复单独计时。", "ok");
+  });
+
+  $("sh-test").addEventListener("click", testShared);
 
   // ---------- 口令 ----------
   $("pw-save").addEventListener("click", async () => {

@@ -408,6 +408,52 @@ async function tick() {
 
 let lastBeatAt = 0;
 
+// ---------- 与桌面端共享账本（本机接口） ----------
+const BRIDGE_TIMEOUT_MS = 1500;
+
+async function bridgeConfig() {
+  try {
+    const data = await chrome.storage.local.get(["sg.bridge"]);
+    const b = data["sg.bridge"];
+    if (!b || b.enabled === false || !b.url) return null;
+    return { url: String(b.url).replace(/\/+$/, ""), token: String(b.token || "") };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function bridgeFetch(cfg, path, init) {
+  if (!cfg || typeof fetch !== "function") return null;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), BRIDGE_TIMEOUT_MS) : null;
+  try {
+    const headers = Object.assign({}, (init && init.headers) || {});
+    if (cfg.token) headers["X-SG-Token"] = cfg.token;
+    const res = await fetch(cfg.url + path, Object.assign({}, init, { headers, signal: ctrl ? ctrl.signal : undefined }));
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function bridgeStatus(cfg) {
+  const data = await bridgeFetch(cfg, "/sg/status");
+  return data && data.ok ? data : null;
+}
+
+async function bridgeAdd(cfg, ms, source) {
+  if (!cfg || !(ms > 0)) return null;
+  const data = await bridgeFetch(cfg, "/sg/add", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ms: Math.round(ms), source: source || "浏览器插件" }),
+  });
+  return data && data.ok ? data : null;
+}
+
 let lastJudgeKey = "";
 
 /** 记录每次「结论变化」的判定，供诊断页查看（同一个站同一结论不重复记） */
@@ -458,6 +504,18 @@ async function tickOnce() {
   st = recovered.state;
   const rolled = Boolean(recovered.anomaly);
 
+  const bridgeCfg = await bridgeConfig();
+  const shared = bridgeCfg ? await bridgeStatus(bridgeCfg) : null;
+  // 家长在桌面端关掉插件 → 不拦、不计时（把当前会话收掉）
+  if (shared && shared.extensionEnabled === false) {
+    SG.TIMER.closeSession(st, now, "leave");
+    st.lastTickAt = now;
+    await flushSessions(st, now);
+    await SG.STORE.saveState(st);
+    setBadge(0);
+    return;
+  }
+
   const tab = await activeTab();
   if (!tab) {
     const closed = SG.TIMER.closeSession(st, now, "leave");
@@ -492,6 +550,17 @@ async function tickOnce() {
   }
 
   const decision = SG.POLICY.evaluate({ now, rules, state: st, domain: verdict.host });
+  // 共享账本有额度时以它为准（桌面端和插件共用一个时间池）
+  if (shared && decision.decision === "ALLOW" && Number(shared.remainingMs) <= 0) {
+    decision.decision = "BLOCK";
+    decision.reason = "quota-exhausted";
+  }
+  // 反过来：本地额度算完了，但共享账本还有时间 → 以账本为准放行
+  if (shared && decision.decision === "BLOCK" && decision.reason === "quota-exhausted"
+      && Number(shared.remainingMs) > 0) {
+    decision.decision = "ALLOW";
+    decision.reason = "shared-quota";
+  }
   await logJudgement(verdict, decision, features);
 
   if (decision.decision === "ALLOW") {
@@ -510,7 +579,12 @@ async function tickOnce() {
     await flushSessions(st, now);
     await SG.STORE.saveState(st);
 
-    const leftMs = SG.TIMER.remainingMs(st, rules);
+    let leftMs = SG.TIMER.remainingMs(st, rules);
+    if (shared) {
+      const added = await bridgeAdd(bridgeCfg, res.delta, "浏览器插件");
+      const src = added || shared;
+      leftMs = Math.max(0, Number(src.remainingMs) || 0);
+    }
     if (leftMs <= 0) {
       // 刚好吃满额度 → 立刻拦截
       await redirect(tab, verdict, { ...decision, decision: "BLOCK", reason: "quota-exhausted" },

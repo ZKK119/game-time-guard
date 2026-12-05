@@ -47,6 +47,7 @@
       <button class="tab" data-tab="records">记录</button>
       <button class="tab" data-tab="texts">文案</button>
       <button class="tab" data-tab="security">口令</button>
+      <button class="tab" data-tab="shared">共享</button>
       <button class="tab" data-tab="logout">退出</button>
     </nav>
 
@@ -149,6 +150,26 @@
         <p class="mono" id="pw-code" style="font-size:15px;letter-spacing:1px"></p>
         <label><input type="checkbox" id="pw-copied"> 我已经抄下来了</label>
       </div>
+    </section>
+
+    <section class="card view" id="view-shared" hidden>
+      <h2>与桌面端共享时间</h2>
+      <p class="sub">桌面端「软件时长守护」会开一个本机接口当账本。填上它的地址和配对码后，
+        网页游戏和桌面软件就共用同一份剩余额度（谁先到点谁先拦）。</p>
+
+      <div class="inline">
+        <label><input type="checkbox" id="sh-on"> 启用共享</label>
+      </div>
+      <label class="sub" for="sh-url">账本地址</label>
+      <input id="sh-url" type="text" placeholder="http://127.0.0.1:17866">
+      <label class="sub" for="sh-token">配对码（桌面端「共享与插件」页显示的 8 位码）</label>
+      <input id="sh-token" type="text" maxlength="16" placeholder="ABCD2345">
+      <div class="inline">
+        <button id="sh-save" type="button">保存</button>
+        <button id="sh-test" class="ghost" type="button">测试连接</button>
+      </div>
+      <p class="msg" id="sh-msg" role="status"></p>
+      <p class="sub" id="sh-state">未连接</p>
     </section>
 
     <section class="card view" id="view-records" hidden>

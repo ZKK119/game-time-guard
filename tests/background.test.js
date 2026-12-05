@@ -7,8 +7,10 @@ const assert = require("assert");
 const ROOT = path.join(__dirname, "..", "extension");
 
 function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
-                   tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {
+                   tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" },
+                   bridge = null, fetchImpl = null } = {}) {
   const store = {};
+  if (bridge) store["sg.bridge"] = bridge;
   const calls = { update: [], badge: [], remove: [], inject: [] };
   const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [], message: [] };
   let activeTab = tab;
@@ -72,6 +74,9 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
   }
   const ctx = {
     console, chrome, URL, URLSearchParams, JSON, Math, Date: FakeDate,
+    fetch: fetchImpl || undefined,
+    AbortController: function () { this.signal = null; this.abort = function () {}; },
+    setTimeout, clearTimeout,
     Number, Object, Array, String, Boolean, Promise,
     setTimeout, clearTimeout, setInterval,
   };
@@ -418,6 +423,51 @@ async function it(name, fn) {
     env.listeners.message[0]({ type: "sg-input" });
     await flush();
     assert.strictEqual(env.calls.update.length, 1, "点击后没有立刻判定");
+  });
+
+  await it("共享账本没额度 → 即使本地还有也拦", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ ok: true, remainingMs: 0, extensionEnabled: true, mode: "daily" }),
+      }),
+    });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "共享额度为 0 时应该拦");
+    assert.ok(env.calls.update[0].url.includes("quota-exhausted"), env.calls.update[0].url);
+  });
+
+  await it("桌面端关掉插件 → 不拦也不计时", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({ ok: true, remainingMs: 999999, extensionEnabled: false, mode: "daily" }),
+      }),
+    });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 0, "插件被关掉后不该拦");
+    assert.strictEqual(env.store["sg.state"].current, null, "不该开始计时");
+  });
+
+  await it("桌面端没开（fetch 失败）→ 退回本地计时", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    await flush();
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain === "www.4399.com", "应该仍然正常计时");
   });
 
   let failed = 0;
