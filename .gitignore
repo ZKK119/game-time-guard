@@ -9,3 +9,7 @@ dist/
 .w
 .w2
 .shot.png
+desktop/SoftwareGuard.exe
+desktop/config.json
+desktop/usage.json
+desktop/usage.log

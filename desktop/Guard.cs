@@ -1,0 +1,913 @@
+// 软件时长守护（SoftwareGuard）
+// 桌面客户端版的"家庭游戏时间"：用户自己添加要管控的程序，按时段+每日额度限制。
+// 单文件 WinForms，依赖系统自带 .NET Framework 4.8，无需管理员（提权程序需要管理员才能结束）。
+//
+// 编译：build.cmd  （csc /target:winexe ...）
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace SoftwareGuard
+{
+    // ---------------- 配置模型 ----------------
+    public class Target
+    {
+        public string Exe { get; set; }
+        public string Note { get; set; }
+        public bool IncludeChildren { get; set; }
+        public bool Enabled { get; set; }
+
+        public Target()
+        {
+            Exe = "";
+            Note = "";
+            IncludeChildren = false;
+            Enabled = true;
+        }
+    }
+
+    public class DayRule
+    {
+        public bool On { get; set; }
+        public int Start { get; set; }
+        public int End { get; set; }
+
+        public DayRule()
+        {
+            On = false;
+            Start = 18 * 60;
+            End = 21 * 60;
+        }
+    }
+
+    public class Config
+    {
+        public int DailyMinutes { get; set; }
+        public int WarnSeconds { get; set; }
+        public int GraceSeconds { get; set; }
+        public bool KillProcess { get; set; }
+        public bool MinimizeWindow { get; set; }
+        public int IdleSeconds { get; set; }
+        public int PollSeconds { get; set; }
+        public bool AutoStart { get; set; }
+        public Dictionary<string, DayRule> Days { get; set; }
+        public Dictionary<string, DayRule> Exceptions { get; set; }
+        public List<Target> Targets { get; set; }
+
+        public Config()
+        {
+            DailyMinutes = 60;
+            WarnSeconds = 30;
+            GraceSeconds = 15;
+            KillProcess = true;
+            MinimizeWindow = true;
+            IdleSeconds = 120;
+            PollSeconds = 3;
+            AutoStart = false;
+            Days = new Dictionary<string, DayRule>();
+            Exceptions = new Dictionary<string, DayRule>();
+            Targets = new List<Target>();
+        }
+
+        public static Config CreateDefault()
+        {
+            var c = new Config();
+            c.Days = new Dictionary<string, DayRule>();
+            foreach (var d in new[] { "mon", "tue", "wed", "thu", "fri", "sat", "sun" })
+            {
+                c.Days[d] = new DayRule
+                {
+                    On = d == "fri" || d == "sat" || d == "sun",
+                    Start = d == "fri" ? 18 * 60 : 9 * 60,
+                    End = d == "sun" ? 20 * 60 : 21 * 60,
+                };
+            }
+            c.Exceptions = new Dictionary<string, DayRule>();
+            c.Targets = new List<Target>();
+            return c;
+        }
+
+        public Config Normalize()
+        {
+            var d = CreateDefault();
+            if (Days == null) Days = d.Days;
+            foreach (var k in d.Days.Keys)
+            {
+                if (!Days.ContainsKey(k) || Days[k] == null) Days[k] = d.Days[k];
+                Days[k].Start = Math.Max(0, Math.Min(1439, Days[k].Start));
+                Days[k].End = Math.Max(1, Math.Min(1440, Days[k].End));
+            }
+            if (Exceptions == null) Exceptions = new Dictionary<string, DayRule>();
+            if (Targets == null) Targets = new List<Target>();
+            DailyMinutes = Math.Max(0, Math.Min(720, DailyMinutes));
+            WarnSeconds = Math.Max(5, Math.Min(300, WarnSeconds));
+            GraceSeconds = Math.Max(0, Math.Min(300, GraceSeconds));
+            IdleSeconds = Math.Max(30, Math.Min(600, IdleSeconds));
+            PollSeconds = Math.Max(1, Math.Min(30, PollSeconds));
+            return this;
+        }
+    }
+
+    public class Usage
+    {
+        public string Date { get; set; }
+        public double UsedMs { get; set; }
+        public Dictionary<string, double> ByTarget { get; set; }
+
+        public Usage()
+        {
+            Date = "";
+            ByTarget = new Dictionary<string, double>();
+        }
+    }
+
+    // ---------------- Win32 ----------------
+    internal static class Native
+    {
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        public const int SW_MINIMIZE = 6;
+
+        public static double IdleSeconds()
+        {
+            var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)) };
+            if (!GetLastInputInfo(ref info)) return 0;
+            var idleMs = Environment.TickCount - (int)info.dwTime;
+            if (idleMs < 0) idleMs = 0;
+            return idleMs / 1000.0;
+        }
+    }
+
+    // ---------------- 主程序 ----------------
+    public class GuardApp : ApplicationContext
+    {
+        private readonly string _dir;
+        private readonly string _cfgPath;
+        private readonly string _usagePath;
+        private readonly string _logPath;
+
+        private Config _cfg;
+        private Usage _usage;
+        private NotifyIcon _tray;
+        private Timer _timer;
+        private AlertForm _alert;
+        private DateTime _violationSince = DateTime.MinValue;
+        private DateTime _lastTick = DateTime.MinValue;
+        private DateTime _pausedUntil = DateTime.MinValue;
+        private List<string> _childCache = new List<string>();
+        private DateTime _childCacheAt = DateTime.MinValue;
+
+        private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
+
+        public GuardApp()
+        {
+            _dir = AppDomain.CurrentDomain.BaseDirectory;
+            _cfgPath = Path.Combine(_dir, "config.json");
+            _usagePath = Path.Combine(_dir, "usage.json");
+            _logPath = Path.Combine(_dir, "usage.log");
+
+            _cfg = LoadConfig();
+            _usage = LoadUsage();
+
+            _tray = new NotifyIcon
+            {
+                Text = "软件时长守护",
+                Icon = LoadTrayIcon(),
+                Visible = true,
+            };
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("设置…", null, (s, e) => OpenSettings());
+            menu.Items.Add("今日用量", null, (s, e) => ShowUsage());
+            menu.Items.Add("暂停 1 小时", null, (s, e) => PauseOneHour());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, (s, e) => Quit());
+            _tray.ContextMenuStrip = menu;
+            _tray.DoubleClick += (s, e) => OpenSettings();
+
+            _timer = new Timer { Interval = Math.Max(1, _cfg.PollSeconds) * 1000 };
+            _timer.Tick += (s, e) => Tick();
+            _timer.Start();
+
+            SyncAutoStart();
+            if (_cfg.Targets.Count == 0)
+            {
+                _tray.ShowBalloonTip(8000, "软件时长守护", "还没有添加要管控的程序。右键托盘图标 → 设置 → 添加程序。",
+                    ToolTipIcon.Info);
+            }
+        }
+
+        // ---------- 持久化 ----------
+        private Config LoadConfig()
+        {
+            try
+            {
+                if (File.Exists(_cfgPath))
+                {
+                    var cfg = _json.Deserialize<Config>(File.ReadAllText(_cfgPath, Encoding.UTF8));
+                    if (cfg != null) return cfg.Normalize();
+                }
+            }
+            catch { }
+            var fresh = Config.CreateDefault();
+            SaveConfig(fresh);
+            return fresh;
+        }
+
+        private void SaveConfig(Config cfg)
+        {
+            File.WriteAllText(_cfgPath, _json.Serialize(cfg), new UTF8Encoding(false));
+        }
+
+        private Usage LoadUsage()
+        {
+            var today = DateTime.Now.ToString("yyyy-MM-dd");
+            try
+            {
+                if (File.Exists(_usagePath))
+                {
+                    var u = _json.Deserialize<Usage>(File.ReadAllText(_usagePath, Encoding.UTF8));
+                    if (u != null && u.Date == today)
+                    {
+                        if (u.ByTarget == null) u.ByTarget = new Dictionary<string, double>();
+                        return u;
+                    }
+                }
+            }
+            catch { }
+            return new Usage { Date = today };
+        }
+
+        private void SaveUsage()
+        {
+            try { File.WriteAllText(_usagePath, _json.Serialize(_usage), new UTF8Encoding(false)); } catch { }
+        }
+
+        private void AppendLog(string line)
+        {
+            try
+            {
+                File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\t" + line + "\r\n",
+                    new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ---------- 图标 ----------
+        private Icon LoadTrayIcon()
+        {
+            try
+            {
+                var ico = Path.Combine(_dir, "guard.ico");
+                if (File.Exists(ico)) return new Icon(ico);
+            }
+            catch { }
+            return SystemIcons.Shield;
+        }
+
+        // ---------- 规则 ----------
+        private DayRule RuleFor(DateTime now)
+        {
+            var key = now.ToString("yyyy-MM-dd");
+            if (_cfg.Exceptions.ContainsKey(key)) return _cfg.Exceptions[key];
+            string[] names = { "sun", "mon", "tue", "wed", "thu", "fri", "sat" };
+            var day = names[(int)now.DayOfWeek];
+            return _cfg.Days.ContainsKey(day) ? _cfg.Days[day] : null;
+        }
+
+        private bool InWindow(DateTime now)
+        {
+            var r = RuleFor(now);
+            if (r == null || !r.On) return false;
+            var minutes = now.Hour * 60 + now.Minute;
+            return minutes >= r.Start && minutes < r.End;
+        }
+
+        private double RemainingMs()
+        {
+            var quota = Math.Max(0, _cfg.DailyMinutes) * 60000.0;
+            return Math.Max(0, quota - _usage.UsedMs);
+        }
+
+        private bool Allowed(DateTime now, out string reason)
+        {
+            reason = "";
+            if (now < _pausedUntil) return true;               // 家长手动暂停
+            if (!InWindow(now)) { reason = "不在允许时段"; return false; }
+            if (RemainingMs() <= 0) { reason = "今日时长已用完"; return false; }
+            return true;
+        }
+
+        // ---------- 目标集合 ----------
+        private List<string> TargetExeNames()
+        {
+            return _cfg.Targets.Where(t => t.Enabled && !string.IsNullOrWhiteSpace(t.Exe))
+                               .Select(t => ExeName(t.Exe).ToLowerInvariant())
+                               .Distinct().ToList();
+        }
+
+        private static string ExeName(string pathOrName)
+        {
+            var name = Path.GetFileName(pathOrName.Trim());
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
+        }
+
+        private HashSet<string> ActiveNames()
+        {
+            var set = new HashSet<string>(TargetExeNames(), StringComparer.OrdinalIgnoreCase);
+            if (_cfg.Targets.Any(t => t.Enabled && t.IncludeChildren))
+            {
+                if ((DateTime.Now - _childCacheAt).TotalSeconds > 5)
+                {
+                    _childCache = CollectChildren(set);
+                    _childCacheAt = DateTime.Now;
+                }
+                foreach (var c in _childCache) set.Add(c);
+            }
+            return set;
+        }
+
+        /// 用 WMI 找到目标进程的所有子孙进程（客户端常会拉起子进程/游戏本体）
+        private List<string> CollectChildren(HashSet<string> roots)
+        {
+            var result = new List<string>();
+            try
+            {
+                var parents = new Dictionary<int, int>();
+                var names = new Dictionary<int, string>();
+                using (var searcher = new System.Management.ManagementObjectSearcher(
+                    "SELECT ProcessId, ParentProcessId, Name FROM Win32_Process"))
+                {
+                    foreach (var o in searcher.Get())
+                    {
+                        int pid = Convert.ToInt32(o["ProcessId"]);
+                        int ppid = Convert.ToInt32(o["ParentProcessId"]);
+                        string name = Convert.ToString(o["Name"]);
+                        parents[pid] = ppid;
+                        names[pid] = name;
+                    }
+                }
+                foreach (var kv in names)
+                {
+                    if (!roots.Contains(kv.Value)) continue;
+                    int root = kv.Key;
+                    foreach (var child in names.Keys)
+                    {
+                        int p = child;
+                        int guard = 0;
+                        while (parents.ContainsKey(p) && guard++ < 20)
+                        {
+                            p = parents[p];
+                            if (p == root && child != root)
+                            {
+                                if (!result.Contains(names[child])) result.Add(names[child]);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        private static string ForegroundExe()
+        {
+            try
+            {
+                var h = Native.GetForegroundWindow();
+                if (h == IntPtr.Zero) return "";
+                uint pid;
+                Native.GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return "";
+                using (var p = Process.GetProcessById((int)pid))
+                    return p.ProcessName.ToLowerInvariant() + ".exe";
+            }
+            catch { return ""; }
+        }
+
+        // ---------- 主循环 ----------
+        private void Tick()
+        {
+            var now = DateTime.Now;
+            var last = _lastTick == DateTime.MinValue ? now : _lastTick;
+            _lastTick = now;
+
+            if (now.Date.ToString("yyyy-MM-dd") != _usage.Date)
+            {
+                AppendLog("日切，昨日用量 " + Math.Round(_usage.UsedMs / 60000.0, 1) + " 分钟");
+                _usage = new Usage { Date = now.Date.ToString("yyyy-MM-dd") };
+                SaveUsage();
+            }
+
+            var targets = ActiveNames();
+            if (targets.Count == 0) return;
+
+            var fg = ForegroundExe();
+            var isPlaying = targets.Contains(fg);
+            var idle = Native.IdleSeconds();
+
+            string reason;
+            var allowed = Allowed(now, out reason);
+
+            if (isPlaying && allowed && idle <= _cfg.IdleSeconds)
+            {
+                var delta = (now - last).TotalMilliseconds;
+                if (delta < 0) delta = 0;
+                if (delta > _cfg.IdleSeconds * 1000.0) delta = 0;       // 断档不补记
+                if (delta > 0)
+                {
+                    _usage.UsedMs += delta;
+                    if (!_usage.ByTarget.ContainsKey(fg)) _usage.ByTarget[fg] = 0;
+                    _usage.ByTarget[fg] += delta;
+                    SaveUsage();
+                    UpdateTooltip();
+                }
+                _violationSince = DateTime.MinValue;
+                HideAlert();
+            }
+
+            if (isPlaying && !allowed)
+            {
+                if (_violationSince == DateTime.MinValue) _violationSince = now;
+                var late = (now - _violationSince).TotalSeconds;
+                ShowAlert(reason, late);
+                if (late >= _cfg.WarnSeconds + _cfg.GraceSeconds) Enforce();
+            }
+            else if (!isPlaying)
+            {
+                _violationSince = DateTime.MinValue;
+            }
+        }
+
+        private void UpdateTooltip()
+        {
+            var left = Math.Round(RemainingMs() / 60000.0);
+            var used = Math.Round(_usage.UsedMs / 60000.0, 1);
+            var text = "今日已用 " + used + " 分钟 · 剩 " + left + " 分钟";
+            if (text.Length > 60) text = text.Substring(0, 60);
+            try { _tray.Text = text; } catch { }
+        }
+
+        private void ShowAlert(string reason, double late)
+        {
+            var auto = Math.Max(0, _cfg.WarnSeconds - late);
+            if (_alert == null || _alert.IsDisposed)
+            {
+                _alert = new AlertForm(reason, auto, _cfg.KillProcess ? _cfg.GraceSeconds : -1);
+                _alert.FormClosed += (s, e) => { _alert = null; };
+                _alert.Show();
+            }
+            else
+            {
+                _alert.UpdateCountdown(auto, late);
+            }
+            _alert.BringToFront();
+        }
+
+        private void HideAlert()
+        {
+            if (_alert != null) { try { _alert.Close(); } catch { } _alert = null; }
+        }
+
+        private void Enforce()
+        {
+            var targets = ActiveNames();
+            var killed = 0;
+            foreach (var name in targets)
+            {
+                foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name)))
+                {
+                    try
+                    {
+                        if (_cfg.MinimizeWindow && p.MainWindowHandle != IntPtr.Zero)
+                            Native.ShowWindow(p.MainWindowHandle, Native.SW_MINIMIZE);
+                        if (_cfg.KillProcess)
+                        {
+                            p.Kill();
+                            killed++;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            AppendLog("执行限制：" + (_cfg.KillProcess ? "结束进程 " + killed + " 个" : "最小化") );
+            _violationSince = DateTime.MinValue;
+            HideAlert();
+        }
+
+        // ---------- 菜单 ----------
+        private void PauseOneHour()
+        {
+            _pausedUntil = DateTime.Now.AddHours(1);
+            _tray.ShowBalloonTip(4000, "软件时长守护", "已暂停管控 1 小时。", ToolTipIcon.Info);
+            AppendLog("家长暂停 1 小时");
+        }
+
+        private void ShowUsage()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("日期：" + _usage.Date);
+            sb.AppendLine("已用：" + Math.Round(_usage.UsedMs / 60000.0, 1) + " 分钟 / 额度 "
+                          + _cfg.DailyMinutes + " 分钟");
+            sb.AppendLine();
+            foreach (var kv in _usage.ByTarget.OrderByDescending(k => k.Value))
+                sb.AppendLine("  " + kv.Key + "  " + Math.Round(kv.Value / 60000.0, 1) + " 分钟");
+            MessageBox.Show(sb.ToString(), "今日用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void OpenSettings()
+        {
+            using (var f = new SettingsForm(_cfg, _dir))
+            {
+                if (f.ShowDialog() == DialogResult.OK && f.Result != null)
+                {
+                    _cfg = f.Result.Normalize();
+                    SaveConfig(_cfg);
+                    _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
+                    SyncAutoStart();
+                    UpdateTooltip();
+                    AppendLog("设置已保存");
+                }
+            }
+        }
+
+        private void SyncAutoStart()
+        {
+            try
+            {
+                var key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run", true);
+                if (key == null) return;
+                var exe = Application.ExecutablePath;
+                if (_cfg.AutoStart)
+                {
+                    var current = key.GetValue("SoftwareGuard") as string;
+                    var want = "\"" + exe + "\"";
+                    if (current != want) key.SetValue("SoftwareGuard", want);
+                }
+                else if (key.GetValue("SoftwareGuard") != null)
+                {
+                    key.DeleteValue("SoftwareGuard", false);
+                }
+            }
+            catch { }
+        }
+
+        private void Quit()
+        {
+            SaveUsage();
+            _timer.Stop();
+            _tray.Visible = false;
+            _tray.Dispose();
+            ExitThread();
+        }
+    }
+
+    // ---------------- 到时提示窗 ----------------
+    public class AlertForm : Form
+    {
+        private readonly Label _title;
+        private readonly Label _detail;
+        private readonly Label _count;
+        private readonly Button _ok;
+
+        public AlertForm(string reason, double autoSeconds, int grace)
+        {
+            Text = "时间到了";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            TopMost = true;
+            ControlBox = false;
+            ClientSize = new Size(420, 200);
+            Font = new Font("Microsoft YaHei UI", 9.5f);
+            BackColor = Color.FromArgb(18, 24, 32);
+            ForeColor = Color.White;
+
+            _title = new Label
+            {
+                Text = reason,
+                Font = new Font("Microsoft YaHei UI", 18f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(255, 196, 120),
+                AutoSize = false,
+                TextAlign = ContentAlignment.MiddleCenter,
+                Bounds = new Rectangle(20, 26, 380, 46),
+            };
+            _detail = new Label
+            {
+                Text = "本机已启用家长设置的软件时间保护。\r\n请保存进度后退出。",
+                TextAlign = ContentAlignment.MiddleCenter,
+                ForeColor = Color.FromArgb(200, 210, 225),
+                AutoSize = false,
+                Bounds = new Rectangle(20, 78, 380, 46),
+            };
+            _count = new Label
+            {
+                TextAlign = ContentAlignment.MiddleCenter,
+                ForeColor = Color.FromArgb(120, 220, 150),
+                AutoSize = false,
+                Bounds = new Rectangle(20, 126, 380, 26),
+            };
+            _ok = new Button
+            {
+                Text = "知道了",
+                Bounds = new Rectangle(160, 158, 100, 30),
+                FlatStyle = FlatStyle.Flat,
+            };
+            _ok.Click += (s, e) => Close();
+
+            Controls.AddRange(new Control[] { _title, _detail, _count, _ok });
+            UpdateCountdown(autoSeconds, 0);
+        }
+
+        public void UpdateCountdown(double autoSeconds, double late)
+        {
+            var text = autoSeconds > 0
+                ? "还有 " + Math.Ceiling(autoSeconds) + " 秒自动关闭程序"
+                : "正在关闭…";
+            if (late >= 0 && autoSeconds <= 0) text = "已超过宽限时间";
+            _count.Text = text;
+        }
+    }
+
+    // ---------------- 设置窗口 ----------------
+    public class SettingsForm : Form
+    {
+        public Config Result { get; private set; }
+
+        private readonly Config _cfg;
+        private readonly string _dir;
+        private DataGridView _grid;
+        private NumericUpDown _daily;
+        private NumericUpDown _warn;
+        private NumericUpDown _grace;
+        private CheckBox _kill;
+        private CheckBox _minimize;
+        private CheckBox _autoStart;
+        private readonly Dictionary<string, CheckBox> _dayOn = new Dictionary<string, CheckBox>();
+        private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
+        private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
+
+        private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
+        private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
+
+        public SettingsForm(Config cfg, string dir)
+        {
+            _cfg = cfg;
+            _dir = dir;
+            Text = "软件时长守护 · 设置";
+            ClientSize = new Size(560, 560);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            BuildLayout();
+            LoadValues();
+        }
+
+        private void BuildLayout()
+        {
+            var tabs = new TabControl { Dock = DockStyle.Fill };
+            Controls.Add(tabs);
+
+            // 1) 程序
+            var page1 = new TabPage("管控的程序");
+            var label = new Label
+            {
+                Text = "只管控这里列出的程序；其他程序不受影响。",
+                Dock = DockStyle.Top,
+                Height = 26,
+                ForeColor = Color.DimGray,
+            };
+            _grid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                RowHeadersVisible = false,
+                BackgroundColor = Color.White,
+            };
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "exe", HeaderText = "程序（exe 路径或文件名）", FillWeight = 70 });
+            _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "children", HeaderText = "含子进程", FillWeight = 15 });
+            _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 15 });
+
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
+            var add = new Button { Text = "添加程序…", Left = 6, Top = 7, Width = 110, Height = 28 };
+            var addName = new Button { Text = "按名称添加", Left = 122, Top = 7, Width = 100, Height = 28 };
+            var del = new Button { Text = "移除选中", Left = 228, Top = 7, Width = 90, Height = 28 };
+            add.Click += (s, e) =>
+            {
+                using (var d = new OpenFileDialog { Filter = "程序 (*.exe)|*.exe", Multiselect = true })
+                {
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    foreach (var f in d.FileNames) _grid.Rows.Add(f, false, true);
+                }
+            };
+            addName.Click += (s, e) =>
+            {
+                using (var f = new InputBox("输入进程名（例如 Game.exe）")) 
+                {
+                    if (f.ShowDialog() == DialogResult.OK && !string.IsNullOrWhiteSpace(f.Value))
+                        _grid.Rows.Add(f.Value.Trim(), false, true);
+                }
+            };
+            del.Click += (s, e) =>
+            {
+                foreach (DataGridViewRow row in _grid.SelectedRows) _grid.Rows.Remove(row);
+            };
+            bar.Controls.AddRange(new Control[] { add, addName, del });
+            page1.Controls.Add(_grid);
+            page1.Controls.Add(bar);
+            page1.Controls.Add(label);
+            tabs.TabPages.Add(page1);
+
+            // 2) 时间
+            var page2 = new TabPage("时间规则");
+            var quotaLabel = new Label { Text = "每日额度（分钟）", Left = 16, Top = 18, Width = 110 };
+            _daily = new NumericUpDown { Left = 130, Top = 15, Width = 80, Minimum = 0, Maximum = 720 };
+            var dayPanel = new Panel { Left = 10, Top = 50, Width = 520, Height = 300, AutoScroll = true };
+            for (int i = 0; i < DayKeys.Length; i++)
+            {
+                var y = 6 + i * 40;
+                var k = DayKeys[i];
+                var on = new CheckBox { Text = DayNames[i], Left = 6, Top = y + 3, Width = 70 };
+                var st = new DateTimePicker
+                {
+                    Format = DateTimePickerFormat.Custom,
+                    CustomFormat = "HH:mm",
+                    ShowUpDown = true,
+                    Left = 86, Top = y, Width = 90,
+                };
+                var en = new DateTimePicker
+                {
+                    Format = DateTimePickerFormat.Custom,
+                    CustomFormat = "HH:mm",
+                    ShowUpDown = true,
+                    Left = 196, Top = y, Width = 90,
+                };
+                var dash = new Label { Text = "至", Left = 182, Top = y + 4, Width = 16 };
+                _dayOn[k] = on;
+                _dayStart[k] = st;
+                _dayEnd[k] = en;
+                dayPanel.Controls.AddRange(new Control[] { on, st, dash, en });
+            }
+            var hint = new Label
+            {
+                Text = "时段外、或额度用完 → 先提示再关。额度按“前台窗口 + 有键鼠操作”累计。",
+                Left = 16, Top = 356, Width = 520, Height = 40, ForeColor = Color.DimGray,
+            };
+            page2.Controls.AddRange(new Control[] { quotaLabel, _daily, dayPanel, hint });
+            tabs.TabPages.Add(page2);
+
+            // 3) 行为
+            var page3 = new TabPage("到时行为");
+            _warn = new NumericUpDown { Left = 190, Top = 20, Width = 70, Minimum = 5, Maximum = 300, Value = 30 };
+            _grace = new NumericUpDown { Left = 190, Top = 56, Width = 70, Minimum = 0, Maximum = 300, Value = 15 };
+            _kill = new CheckBox { Text = "宽限期结束后结束进程", Left = 20, Top = 96, Width = 260, Checked = true };
+            _minimize = new CheckBox { Text = "先最小化窗口", Left = 20, Top = 124, Width = 260, Checked = true };
+            _autoStart = new CheckBox { Text = "开机自动启动（当前用户）", Left = 20, Top = 160, Width = 260 };
+            page3.Controls.AddRange(new Control[]
+            {
+                new Label { Text = "提示多少秒后自动处理", Left = 20, Top = 23, Width = 160 }, _warn,
+                new Label { Text = "再等多少秒后结束进程", Left = 20, Top = 59, Width = 160 }, _grace,
+                _kill, _minimize, _autoStart,
+            });
+            tabs.TabPages.Add(page3);
+
+            // 底部按钮
+            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48 };
+            var ok = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "取消", Left = 450, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
+            ok.Click += (s, e) => Collect();
+            bottom.Controls.AddRange(new Control[] { ok, cancel });
+            Controls.Add(bottom);
+        }
+
+        private void LoadValues()
+        {
+            _grid.Rows.Clear();
+            foreach (var t in _cfg.Targets)
+                _grid.Rows.Add(t.Exe, t.IncludeChildren, t.Enabled);
+
+            _daily.Value = _cfg.DailyMinutes;
+            _warn.Value = _cfg.WarnSeconds;
+            _grace.Value = _cfg.GraceSeconds;
+            _kill.Checked = _cfg.KillProcess;
+            _minimize.Checked = _cfg.MinimizeWindow;
+            _autoStart.Checked = _cfg.AutoStart;
+
+            foreach (var k in DayKeys)
+            {
+                var r = _cfg.Days.ContainsKey(k) ? _cfg.Days[k] : new DayRule();
+                _dayOn[k].Checked = r.On;
+                _dayStart[k].Value = DateTime.Today.AddMinutes(r.Start);
+                _dayEnd[k].Value = DateTime.Today.AddMinutes(Math.Min(r.End, 1439));
+            }
+        }
+
+        private void Collect()
+        {
+            var cfg = Config.CreateDefault();
+            cfg.DailyMinutes = (int)_daily.Value;
+            cfg.WarnSeconds = (int)_warn.Value;
+            cfg.GraceSeconds = (int)_grace.Value;
+            cfg.KillProcess = _kill.Checked;
+            cfg.MinimizeWindow = _minimize.Checked;
+            cfg.AutoStart = _autoStart.Checked;
+            cfg.Exceptions = _cfg.Exceptions ?? new Dictionary<string, DayRule>();
+            cfg.IdleSeconds = _cfg.IdleSeconds;
+            cfg.PollSeconds = _cfg.PollSeconds;
+
+            cfg.Targets = new List<Target>();
+            foreach (DataGridViewRow row in _grid.Rows)
+            {
+                if (row.IsNewRow) continue;
+                var exe = Convert.ToString(row.Cells["exe"].Value);
+                if (string.IsNullOrWhiteSpace(exe)) continue;
+                cfg.Targets.Add(new Target
+                {
+                    Exe = exe.Trim(),
+                    IncludeChildren = Convert.ToBoolean(row.Cells["children"].Value ?? false),
+                    Enabled = Convert.ToBoolean(row.Cells["on"].Value ?? true),
+                });
+            }
+
+            foreach (var k in DayKeys)
+            {
+                cfg.Days[k] = new DayRule
+                {
+                    On = _dayOn[k].Checked,
+                    Start = _dayStart[k].Value.Hour * 60 + _dayStart[k].Value.Minute,
+                    End = _dayEnd[k].Value.Hour * 60 + _dayEnd[k].Value.Minute,
+                };
+                if (cfg.Days[k].End <= cfg.Days[k].Start) cfg.Days[k].End = cfg.Days[k].Start + 60;
+            }
+
+            Result = cfg.Normalize();
+        }
+    }
+
+    // ---------------- 简易输入框 ----------------
+    public class InputBox : Form
+    {
+        private readonly TextBox _box;
+        public string Value { get { return _box.Text; } }
+
+        public InputBox(string prompt)
+        {
+            Text = prompt;
+            ClientSize = new Size(360, 110);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            _box = new TextBox { Left = 16, Top = 20, Width = 328 };
+            var ok = new Button { Text = "确定", Left = 160, Top = 60, Width = 80, DialogResult = DialogResult.OK };
+            var cancel = new Button { Text = "取消", Left = 250, Top = 60, Width = 80, DialogResult = DialogResult.Cancel };
+            Controls.AddRange(new Control[] { _box, ok, cancel });
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+    }
+
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            bool created;
+            using (var mutex = new System.Threading.Mutex(true, "SoftwareGuard_SingleInstance", out created))
+            {
+                if (!created) return;      // 已经在跑
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new GuardApp());
+            }
+        }
+    }
+}
