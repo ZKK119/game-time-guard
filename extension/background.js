@@ -192,8 +192,8 @@ function renderHud(payload) {
     const left = el.querySelector('[data-k="left"]');
     const bar = el.querySelector('[data-k="bar"]');
     const hint = el.querySelector('[data-k="hint"]');
-    if (used) used.textContent = "已玩 " + clockText(payload.usedMs);
-    if (left) { left.textContent = "剩 " + clockText(payload.leftMs); left.style.color = color; }
+    if (used) used.textContent = String(payload.usedText || "");
+    if (left) { left.textContent = String(payload.leftText || ""); left.style.color = color; }
     if (bar) {
       const quota = Number(payload.quotaMs) || 0;
       const pct = quota > 0 ? Math.max(0, Math.min(100, (Number(payload.leftMs) / quota) * 100)) : 0;
@@ -399,6 +399,8 @@ async function tickOnce() {
       usedMs: Number(st.usedMs || 0),
       leftMs,
       quotaMs,
+      usedText: "已玩 " + clockText(st.usedMs),
+      leftText: "剩 " + clockText(leftMs),
       position: rules.hudPosition === "left" ? "left" : "right",
     };
     if (rules.hudEnabled !== false) {

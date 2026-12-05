@@ -202,6 +202,8 @@ async function it(name, fn) {
     assert.ok(payload.leftMs > 47 * 60000 && payload.leftMs <= 48 * 60000,
               "剩余时长不对：" + payload.leftMs);
     assert.strictEqual(payload.quotaMs, 60 * 60000);
+    assert.ok(/^已玩 \d\d:\d\d$/.test(payload.usedText), "已玩文本不对：" + payload.usedText);
+    assert.ok(/^剩 \d\d:\d\d$/.test(payload.leftText), "剩余文本不对：" + payload.leftText);
     assert.strictEqual(env.calls.inject.filter((c) => c.func.name === "toastInPage").length, 0,
                        "不该再有定时弹窗");
   });
