@@ -1421,47 +1421,44 @@ namespace SoftwareGuard
             var tip5 = new Label
             {
                 Text = "时间到时弹出的那块提示，文字都在这里改。"
-                     + "可用占位符：{reason} = 原因（不在允许时段 / 今日时长已用完）、{seconds} = 剩余秒数。"
-                     + Environment.NewLine + "留空 = 这一行不显示。",
-                Left = 14, Top = 10, Width = 512, Height = 44, ForeColor = Color.DimGray,
+                     + "可用占位符：{reason} = 原因、{seconds} = 剩余秒数；留空 = 这一行不显示。",
+                Left = 14, Top = 10, Width = 512, Height = 34, AutoSize = false, ForeColor = Color.DimGray,
             };
-            _alertHeading = new TextBox { Left = 14, Top = 76, Width = 512, MaxLength = 40 };
-            _alertBody = new TextBox { Left = 14, Top = 120, Width = 512, Height = 44, Multiline = true, MaxLength = 200 };
-            _alertCount = new TextBox { Left = 14, Top = 188, Width = 512, MaxLength = 60 };
-            _alertButton = new TextBox { Left = 14, Top = 234, Width = 220, MaxLength = 12 };
-            _alertPos = new ComboBox
+
+            Func<int, int, int, string, Label> mkLabel = (top, w, h, text) => new Label
             {
-                Left = 60, Top = 270, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList,
+                Left = 14, Top = top, Width = w, Height = h, AutoSize = false, Text = text,
             };
+
+            _alertHeading = new TextBox { Left = 14, Top = 84, Width = 512, MaxLength = 40 };
+            _alertBody = new TextBox { Left = 14, Top = 132, Width = 512, Height = 44, Multiline = true, MaxLength = 200 };
+            _alertCount = new TextBox { Left = 14, Top = 204, Width = 512, MaxLength = 60 };
+            _alertButton = new TextBox { Left = 14, Top = 254, Width = 220, MaxLength = 12 };
+            _alertPos = new ComboBox { Left = 62, Top = 288, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
             _alertPos.Items.AddRange(new object[] { "顶部", "中间", "底部" });
             _alertScale = new NumericUpDown
             {
-                Left = 236, Top = 270, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
+                Left = 238, Top = 288, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
             };
-            var previewAlert = new Button { Text = "预览提示", Left = 330, Top = 268, Width = 100, Height = 28 };
-            var resetAlert = new Button { Text = "恢复默认文案", Left = 14, Top = 306, Width = 120, Height = 28 };
+            var previewAlert = new Button { Text = "预览提示", Left = 330, Top = 286, Width = 100, Height = 28 };
+            var resetAlert = new Button { Text = "恢复默认文案", Left = 14, Top = 330, Width = 120, Height = 28 };
 
             page5.Controls.AddRange(new Control[]
             {
                 tip5,
-                new Label { Text = "大标题（{reason}）", Left = 14, Top = 58, Width = 300 },
-                _alertHeading,
-                new Label { Text = "正文（可换行）", Left = 14, Top = 102, Width = 300 },
-                _alertBody,
-                new Label { Text = "倒计时那一行（{seconds}）", Left = 14, Top = 170, Width = 300 },
-                _alertCount,
-                new Label { Text = "按钮文字", Left = 14, Top = 216, Width = 200 },
-                _alertButton,
-                new Label { Text = "位置", Left = 14, Top = 273, Width = 40 },
-                _alertPos,
-                new Label { Text = "大小 %", Left = 168, Top = 273, Width = 60 },
+                mkLabel(58, 300, 20, "大标题（{reason}）"), _alertHeading,
+                mkLabel(108, 300, 20, "正文（可换行）"), _alertBody,
+                mkLabel(182, 300, 20, "倒计时那一行（{seconds}）"), _alertCount,
+                mkLabel(232, 300, 20, "按钮文字"), _alertButton,
+                mkLabel(288, 44, 20, "位置"), _alertPos,
+                new Label { Left = 172, Top = 288, Width = 62, Height = 20, AutoSize = false, Text = "大小 %" },
                 _alertScale,
                 previewAlert,
                 resetAlert,
                 new Label
                 {
                     Text = "提示窗会置顶显示；倒计时结束后最小化，宽限期后再结束进程。",
-                    Left = 14, Top = 344, Width = 512, Height = 22, ForeColor = Color.DimGray,
+                    Left = 14, Top = 372, Width = 512, Height = 22, AutoSize = false, ForeColor = Color.DimGray,
                 },
             });
 
@@ -1487,15 +1484,16 @@ namespace SoftwareGuard
                 tmp.AlertScale = (double)_alertScale.Value / 100.0;
                 var demo = new AlertForm("今日时长已用完", 8, -1, tmp);
                 demo.Show();
-                var timer = new Timer { Interval = 4000 };
-                timer.Tick += (s3, e3) =>
+                var closer = new Timer { Interval = 4000 };
+                closer.Tick += (s3, e3) =>
                 {
-                    timer.Stop();
+                    closer.Stop();
                     try { demo.Close(); } catch { }
-                    timer.Dispose();
+                    closer.Dispose();
                 };
-                timer.Start();
+                closer.Start();
             };
+
             tabs.TabPages.Add(page5);
 
             // 底部按钮
@@ -1869,8 +1867,75 @@ namespace SoftwareGuard
                 fail++;
             }
 
+            try
+            {
+                using (var f = new SettingsForm(Config.CreateDefault(), "."))
+                {
+                    var bad = new List<string>();
+                    foreach (Control c1 in f.Controls)
+                    {
+                        var tabs2 = c1 as TabControl;
+                        if (tabs2 == null) continue;
+                        foreach (TabPage tp in tabs2.TabPages)
+                        {
+                            foreach (Control a in tp.Controls)
+                            {
+                                var la = a as Label;
+                                if (la == null) continue;
+                                foreach (Control b in tp.Controls)
+                                {
+                                    if (ReferenceEquals(a, b)) continue;
+                                    if (b is Label) continue;
+                                    bool xOverlap = a.Left < b.Right && b.Left < a.Right;
+                                    bool yOverlap = a.Top < b.Bottom && b.Top < a.Bottom;
+                                    if (xOverlap && yOverlap)
+                                        bad.Add(tp.Text + " / " + la.Text + " 压住 " + b.GetType().Name);
+                                }
+                            }
+                        }
+                    }
+                    sb.AppendLine((bad.Count == 0 ? "PASS  " : "FAIL  ") + "所有页签无控件重叠"
+                                  + (bad.Count == 0 ? "" : "：" + string.Join("；", bad.ToArray())));
+                    if (bad.Count == 0) pass++; else fail++;
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  重叠检查: " + ex.Message);
+                fail++;
+            }
+
             sb.AppendLine();
             sb.AppendLine(pass + " passed, " + fail + " failed");
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+        }
+    }
+
+    internal static class LayoutDump
+    {
+        public static void Run(string path)
+        {
+            var sb = new StringBuilder();
+            using (var f = new SettingsForm(Config.CreateDefault(), "."))
+            {
+                sb.AppendLine("FormAutoScaleMode=" + f.AutoScaleMode + " client=" + f.ClientSize);
+                foreach (Control page in f.Controls)
+                {
+                    if (!(page is TabControl)) continue;
+                    foreach (TabPage tab in ((TabControl)page).TabPages)
+                    {
+                        sb.AppendLine("== " + tab.Text + " ==");
+                        foreach (Control c in tab.Controls)
+                        {
+                            var label = c as Label;
+                            var text = label != null ? label.Text : (c as TextBox != null ? "<输入框>" : (c as Button != null ? c.Text : ""));
+                            sb.AppendLine(string.Format("{0}|{1}|{2},{3} {4}x{5}|bottom={6}|{7}",
+                                c.GetType().Name, c.Name, c.Left, c.Top, c.Width, c.Height,
+                                c.Top + c.Height, text == null ? "" : text.Replace(Environment.NewLine, " / ")));
+                        }
+                    }
+                }
+            }
             File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
         }
     }
@@ -1880,6 +1945,11 @@ namespace SoftwareGuard
         [STAThread]
         private static void Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0] == "--dump-layout")
+            {
+                LayoutDump.Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layout.log"));
+                return;
+            }
             if (args != null && args.Length > 0 && args[0] == "--selftest")
             {
                 SelfTest.Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"));
