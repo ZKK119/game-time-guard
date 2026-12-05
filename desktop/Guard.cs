@@ -8,11 +8,13 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -47,6 +49,17 @@ namespace SoftwareGuard
             On = false;
             Start = 18 * 60;
             End = 21 * 60;
+        }
+    }
+
+    public static class DateUtil
+    {
+        /// 只接受真实存在的 yyyy-MM-dd
+        public static bool IsValid(string text)
+        {
+            DateTime dt;
+            return DateTime.TryParseExact((text ?? "").Trim(), "yyyy-MM-dd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out dt);
         }
     }
 
@@ -108,6 +121,16 @@ namespace SoftwareGuard
                 Days[k].End = Math.Max(1, Math.Min(1440, Days[k].End));
             }
             if (Exceptions == null) Exceptions = new Dictionary<string, DayRule>();
+            var cleanEx = new Dictionary<string, DayRule>();
+            foreach (var kv in Exceptions)
+            {
+                if (kv.Value == null) continue;
+                if (!DateUtil.IsValid(kv.Key)) continue;
+                kv.Value.Start = Math.Max(0, Math.Min(1439, kv.Value.Start));
+                kv.Value.End = Math.Max(1, Math.Min(1440, kv.Value.End));
+                cleanEx[kv.Key] = kv.Value;
+            }
+            Exceptions = cleanEx;
             if (Targets == null) Targets = new List<Target>();
             DailyMinutes = Math.Max(0, Math.Min(720, DailyMinutes));
             WarnSeconds = Math.Max(5, Math.Min(300, WarnSeconds));
@@ -953,6 +976,7 @@ namespace SoftwareGuard
         private readonly Dictionary<string, CheckBox> _dayOn = new Dictionary<string, CheckBox>();
         private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
         private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
+        private DataGridView _exGrid;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
@@ -1064,6 +1088,28 @@ namespace SoftwareGuard
                 Text = "时段外、或额度用完 → 先提示再关。额度按“前台窗口 + 有键鼠操作”累计。",
                 Left = 16, Top = 356, Width = 520, Height = 40, ForeColor = Color.DimGray,
             };
+            var preset = new Button
+            {
+                Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
+                Left = 16, Top = 400, Width = 420, Height = 30,
+            };
+            preset.Click += (s2, e2) =>
+            {
+                foreach (var k in DayKeys)
+                {
+                    var on = k == "fri" || k == "sat" || k == "sun";
+                    _dayOn[k].Checked = on;
+                    var st = on ? 20 * 60 : 9 * 60;
+                    _dayStart[k].Value = DateTime.Today.AddMinutes(st);
+                    _dayEnd[k].Value = DateTime.Today.AddMinutes(on ? 21 * 60 : 21 * 60);
+                }
+                _daily.Value = 60;
+                MessageBox.Show(
+                    "已填入：周五/周六/周日 20:00–21:00，每日 60 分钟。\r\n\r\n"
+                    + "法定节假日请到「例外日期」页逐天添加，时段同样填 20:00–21:00。",
+                    "按国标预设", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            };
+            page2.Controls.Add(preset);
             page2.Controls.AddRange(new Control[] { quotaLabel, _daily, dayPanel, hint });
             tabs.TabPages.Add(page2);
 
@@ -1082,11 +1128,54 @@ namespace SoftwareGuard
             });
             tabs.TabPages.Add(page3);
 
+            // 4) 例外日期
+            var page4 = new TabPage("例外日期");
+            var exTip = new Label
+            {
+                Text = "某一天单独设定：取消「启用」= 这一天全天禁止；填了时段 = 这一天只在这个时段开放。"
+                     + "\r\n优先级高于上面的每周规则，用来处理法定节假日、考试周、生日等。",
+                Dock = DockStyle.Top, Height = 48, ForeColor = Color.DimGray,
+            };
+            _exGrid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+                RowHeadersVisible = false,
+                BackgroundColor = Color.White,
+            };
+            _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "date", HeaderText = "日期 (yyyy-MM-dd)", FillWeight = 34 });
+            _exGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 14 });
+            _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "start", HeaderText = "开始 HH:mm", FillWeight = 26 });
+            _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "end", HeaderText = "结束 HH:mm", FillWeight = 26 });
+
+            var exBar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
+            var exAdd = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 90, Height = 28 };
+            var exAddHoliday = new Button { Text = "添加为 20:00–21:00", Left = 102, Top = 7, Width = 150, Height = 28 };
+            var exDel = new Button { Text = "移除选中", Left = 258, Top = 7, Width = 90, Height = 28 };
+            exAdd.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
+            exAddHoliday.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
+            exDel.Click += (s2, e2) =>
+            {
+                foreach (DataGridViewRow row in _exGrid.SelectedRows) _exGrid.Rows.Remove(row);
+            };
+            exBar.Controls.AddRange(new Control[] { exAdd, exAddHoliday, exDel });
+            page4.Controls.Add(_exGrid);
+            page4.Controls.Add(exBar);
+            page4.Controls.Add(exTip);
+            tabs.TabPages.Add(page4);
+
             // 底部按钮
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48 };
-            var ok = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.OK };
+            var ok = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30 };
             var cancel = new Button { Text = "取消", Left = 450, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
-            ok.Click += (s, e) => Collect();
+            ok.Click += (s, e) =>
+            {
+                if (!Collect()) return;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
             bottom.Controls.AddRange(new Control[] { ok, cancel });
             Controls.Add(bottom);
         }
@@ -1111,9 +1200,34 @@ namespace SoftwareGuard
                 _dayStart[k].Value = DateTime.Today.AddMinutes(r.Start);
                 _dayEnd[k].Value = DateTime.Today.AddMinutes(Math.Min(r.End, 1439));
             }
+
+            _exGrid.Rows.Clear();
+            if (_cfg.Exceptions != null)
+            {
+                foreach (var kv in _cfg.Exceptions.OrderBy(x => x.Key))
+                {
+                    var r = kv.Value;
+                    _exGrid.Rows.Add(kv.Key, r.On, Hm(r.Start), Hm(r.End));
+                }
+            }
         }
 
-        private void Collect()
+        private static string Hm(int minutes)
+        {
+            return (minutes / 60).ToString("00") + ":" + (minutes % 60).ToString("00");
+        }
+
+        private static int ParseHm(string text, int fallback)
+        {
+            var m = Regex.Match((text ?? "").Trim(), @"^(\d{1,2}):(\d{2})$");
+            if (!m.Success) return fallback;
+            var h = Convert.ToInt32(m.Groups[1].Value);
+            var mm = Convert.ToInt32(m.Groups[2].Value);
+            if (h < 0 || h > 23 || mm < 0 || mm > 59) return fallback;
+            return h * 60 + mm;
+        }
+
+        private bool Collect()
         {
             var cfg = Config.CreateDefault();
             cfg.DailyMinutes = (int)_daily.Value;
@@ -1151,7 +1265,39 @@ namespace SoftwareGuard
                 if (cfg.Days[k].End <= cfg.Days[k].Start) cfg.Days[k].End = cfg.Days[k].Start + 60;
             }
 
+            // 例外日期
+            var ex = new Dictionary<string, DayRule>();
+            foreach (DataGridViewRow row in _exGrid.Rows)
+            {
+                if (row.IsNewRow) continue;
+                var date = Convert.ToString(row.Cells["date"].Value).Trim();
+                if (string.IsNullOrEmpty(date)) continue;
+                if (!DateUtil.IsValid(date))
+                {
+                    MessageBox.Show("例外日期格式不对：" + date + "\r\n请写成 2026-02-17 这样。",
+                        "格式错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+                var on = Convert.ToBoolean(row.Cells["on"].Value ?? true);
+                var st = ParseHm(Convert.ToString(row.Cells["start"].Value), -1);
+                var en = ParseHm(Convert.ToString(row.Cells["end"].Value), -1);
+                if (on && (st < 0 || en < 0 || en <= st))
+                {
+                    MessageBox.Show("例外日期 " + date + " 的时段不对，应为 开始 < 结束（例如 20:00 到 21:00）。",
+                        "格式错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return false;
+                }
+                ex[date] = new DayRule
+                {
+                    On = on,
+                    Start = st < 0 ? 20 * 60 : st,
+                    End = en < 0 ? 21 * 60 : en,
+                };
+            }
+            cfg.Exceptions = ex;
+
             Result = cfg.Normalize();
+            return true;
         }
     }
 
@@ -1289,6 +1435,30 @@ namespace SoftwareGuard
             var wantMac = Auth.Hmac(macKey, tamperedPayload);
             check("篡改配置会导致 MAC 对不上",
                   !Auth.FixedEquals(wantMac, Auth.FromB64(box.mac)));
+
+            // 例外日期：非法日期被丢弃、合法保留
+            var norm = Config.CreateDefault();
+            norm.Exceptions["2026-02-17"] = new DayRule { On = true, Start = 20 * 60, End = 21 * 60 };
+            norm.Exceptions["bad-key"] = new DayRule { On = true, Start = 20 * 60, End = 21 * 60 };
+            norm.Exceptions["2026-13-40"] = new DayRule { On = true, Start = 20 * 60, End = 21 * 60 };
+            norm.Normalize();
+            check("非法例外日期被丢弃", norm.Exceptions.Count == 1 && norm.Exceptions.ContainsKey("2026-02-17"));
+
+            // 设置窗口能构造出来（布局不炸），并且有 4 个页签
+            try
+            {
+                using (var f = new SettingsForm(Config.CreateDefault(), "."))
+                {
+                    TabControl tabs = null;
+                    foreach (var c in f.Controls) if (c is TabControl) tabs = (TabControl)c;
+                    check("设置窗口构造成功且有 4 个页签", tabs != null && tabs.TabPages.Count == 4);
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  设置窗口构造: " + ex.Message);
+                fail++;
+            }
 
             sb.AppendLine();
             sb.AppendLine(pass + " passed, " + fail + " failed");
