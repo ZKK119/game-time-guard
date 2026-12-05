@@ -8,8 +8,8 @@
 <body>
 <main class="card">
   <div class="guard">
-    <strong>健康游戏保护已启动</strong>
-    <span id="guard-text">检测到未成年在该网络游玩游戏，已启动健康游戏保护功能</span>
+    <strong id="guard-title">健康游戏保护已启动</strong>
+    <span id="guard-text">本机已启用家长设置的游戏时间保护</span>
   </div>
   <div class="icon" aria-hidden="true">!</div>
   <h1 id="title">当前不在游戏开放时间</h1>
@@ -22,7 +22,12 @@
     <div><dt>下次开放</dt><dd id="f-next">—</dd></div>
   </dl>
 
-  <p class="note">本页面由浏览器扩展在本机拦截产生，不是网站或游戏平台的处罚。</p>
+  <details class="legal" id="legal" hidden>
+    <summary>参考依据（展开查看）</summary>
+    <div id="legal-text"></div>
+  </details>
+
+  <p class="note" id="note">本页面由浏览器扩展在本机拦截产生，不是网站或游戏平台的处罚。</p>
   <button id="close" type="button">关闭此页</button>
 </main>
 <script src="block.js"></script>

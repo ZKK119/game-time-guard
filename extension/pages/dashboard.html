@@ -45,6 +45,7 @@
       <button class="tab" data-tab="today">今日与紧急</button>
       <button class="tab" data-tab="lists">名单</button>
       <button class="tab" data-tab="records">记录</button>
+      <button class="tab" data-tab="texts">文案</button>
       <button class="tab" data-tab="logout">退出</button>
     </nav>
 
@@ -87,6 +88,45 @@
       <p class="msg" id="today-msg" role="status"></p>
     </section>
 
+    <section class="card view" id="view-texts" hidden>
+      <h2>开场提示</h2>
+      <p class="sub">孩子看到的所有文字都在这里改，保存后立即生效。占位符：<code>{used}</code> <code>{left}</code> <code>{quota}</code> <code>{host}</code> <code>{next}</code> <code>{percent}</code></p>
+      <label class="sub" for="t-notice-title">标题</label>
+      <input id="t-notice-title" type="text" maxlength="40">
+      <label class="sub" for="t-notice-text">正文（可以换行）</label>
+      <textarea id="t-notice-text" rows="3" maxlength="200"></textarea>
+      <label class="sub" for="t-notice-sub">第三行（时间信息）</label>
+      <input id="t-notice-sub" type="text" maxlength="120">
+
+      <h2>角标</h2>
+      <label class="sub" for="t-hud-hint">小字</label>
+      <input id="t-hud-hint" type="text" maxlength="40">
+      <label class="sub" for="t-hud-danger">剩余不足 5 分钟时的小字</label>
+      <input id="t-hud-danger" type="text" maxlength="40">
+
+      <h2>拦截页</h2>
+      <label class="sub" for="t-guard-title">顶部黄条 · 标题</label>
+      <input id="t-guard-title" type="text" maxlength="40">
+      <label class="sub" for="t-guard-text">顶部黄条 · 说明</label>
+      <input id="t-guard-text" type="text" maxlength="120">
+      <label class="sub" for="t-lead">大标题下的说明</label>
+      <input id="t-lead" type="text" maxlength="120">
+      <label class="sub" for="t-note">底部免责说明</label>
+      <textarea id="t-note" rows="2" maxlength="200"></textarea>
+
+      <h2>参考依据</h2>
+      <div class="inline">
+        <label><input type="checkbox" id="t-legal-on"> 在拦截页显示（默认收起，点开才看到）</label>
+      </div>
+      <textarea id="t-legal-text" rows="7" maxlength="2000"></textarea>
+
+      <div class="inline">
+        <button id="save-texts" type="button">保存文案</button>
+        <button id="reset-texts" class="ghost" type="button">恢复默认文案</button>
+      </div>
+      <p class="msg" id="texts-msg" role="status"></p>
+    </section>
+
     <section class="card view" id="view-records" hidden>
       <h2>今天玩了什么</h2>
       <p class="sub" id="rec-total">—</p>
@@ -99,12 +139,12 @@
         <div class="pv-hud" id="pv-hud">
           <div class="pv-row"><span>已玩 00:12:34</span><b>剩 00:47:26</b></div>
           <div class="pv-bar"><i></i></div>
-          <div class="pv-hint">健康游戏保护 · 家长设置</div>
+          <div class="pv-hint" id="pv-hud-hint">健康游戏保护 · 家长设置</div>
         </div>
         <div class="pv-notice" id="pv-notice" hidden>
-          <strong>健康游戏保护已启动</strong>
-          <p>检测到未成年在该网络游玩游戏，已启动健康游戏保护功能</p>
-          <small>本次已玩 00:00:00 · 今日剩余 00:59:58</small>
+          <strong id="pv-notice-title">健康游戏保护已启动</strong>
+          <p id="pv-notice-text">检测到未成年在该网络游玩游戏，已启动健康游戏保护功能</p>
+          <small id="pv-notice-sub">本次已玩 00:00:00 · 今日剩余 00:59:58</small>
         </div>
       </div>
 

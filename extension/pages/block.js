@@ -2,6 +2,8 @@
   const p = new URLSearchParams(location.search);
   const $ = (id) => document.getElementById(id);
 
+  let lastBlock = {};
+
   const REASON = {
     "outside-window": "当前不在允许的游戏时段",
     "quota-exhausted": "今日游戏时长已用完",
@@ -25,36 +27,77 @@
     return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  async function applyNoticeText() {
+  /** 文案里的占位符：{host} {used} {quota} {next} */
+  function fill(tpl, vars) {
+    return String(tpl === undefined || tpl === null ? "" : tpl)
+      .replace(/\{(\w+)\}/g, (whole, key) =>
+        Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : whole);
+  }
+
+  async function applyTexts() {
+    let rules = {};
     try {
-      const data = await chrome.storage.local.get(["sg.rules"]);
-      const text = data["sg.rules"] && data["sg.rules"].noticeText;
-      const el = $("guard-text");
-      if (el && text) el.textContent = text;
+      const data = await chrome.storage.local.get(["sg.rules", "lastBlock"]);
+      rules = data["sg.rules"] || {};
+      if (data.lastBlock) lastBlock = { ...lastBlock, ...data.lastBlock };
     } catch (_) {}
+
+    const usedSec = Number(lastBlock.usedSeconds || 0);
+    const quotaSec = Number(lastBlock.quotaSeconds || 0);
+    const vars = {
+      host: lastBlock.host || "",
+      used: minutes(usedSec),
+      left: minutes(Math.max(0, quotaSec - usedSec)),
+      quota: minutes(quotaSec),
+      next: fmtNext(lastBlock.nextOpenAt),
+    };
+
+    const set = (id, text) => {
+      const el = $(id);
+      if (el && text) el.textContent = fill(text, vars);
+    };
+    set("guard-title", rules.blockGuardTitle);
+    set("guard-text", rules.blockGuardText);
+    set("note", rules.blockNote);
+
+    const legal = $("legal");
+    const legalText = $("legal-text");
+    if (legal && legalText) {
+      const on = rules.legalEnabled === true && String(rules.legalText || "").trim();
+      legal.hidden = !on;
+      if (on) legalText.textContent = fill(rules.legalText, vars);
+    }
   }
 
   async function init() {
-    await applyNoticeText();
     const reason = p.get("reason") || "";
     const decision = p.get("decision") || "";
+
+    await applyTexts();
+
     $("title").textContent = decision === "PAUSE"
       ? "游戏已暂停"
       : (REASON[reason] || "当前访问被限制");
-    $("lead").textContent = decision === "PAUSE"
-      ? "家长已暂停游戏。恢复后可以继续使用剩余时长。"
-      : "本设备已开启家庭游戏时间管理，当前访问被限制。";
 
-    let info = {
-      host: p.get("host") || "",
-      usedSeconds: Number(p.get("used") || 0),
-      quotaSeconds: Number(p.get("quota") || 0),
-      nextOpenAt: Number(p.get("next") || 0)
-    };
+    // 标题下的说明：家长可改，没配就用默认口径
+    let leadText = "";
     try {
-      const { lastBlock } = await chrome.storage.local.get(["lastBlock"]);
-      if (lastBlock) info = { ...info, ...lastBlock };
+      const data = await chrome.storage.local.get(["sg.rules"]);
+      leadText = (data["sg.rules"] || {}).blockLead || "";
     } catch (_) {}
+    const leadEl = $("lead");
+    if (decision === "PAUSE") {
+      leadEl.textContent = "家长已暂停游戏。恢复后可以继续使用剩余时长。";
+    } else {
+      leadEl.textContent = leadText || "本设备由家长设置，规则可在扩展后台调整。";
+    }
+
+    const info = {
+      host: lastBlock.host || p.get("host") || "",
+      usedSeconds: Number(lastBlock.usedSeconds !== undefined ? lastBlock.usedSeconds : p.get("used") || 0),
+      quotaSeconds: Number(lastBlock.quotaSeconds !== undefined ? lastBlock.quotaSeconds : p.get("quota") || 0),
+      nextOpenAt: Number(lastBlock.nextOpenAt !== undefined ? lastBlock.nextOpenAt : p.get("next") || 0),
+    };
 
     $("f-host").textContent = info.host || "（未记录）";
     $("f-used").textContent = minutes(info.usedSeconds);

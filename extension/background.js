@@ -157,6 +157,13 @@ function setBadge(remainingMs) {
   } catch (_) {}
 }
 
+/** 把 {used} / {left} / {quota} / {host} / {next} / {percent} 换成实际值 */
+function fillTemplate(tpl, vars) {
+  return String(tpl === undefined || tpl === null ? "" : tpl)
+    .replace(/\{(\w+)\}/g, (whole, key) =>
+      Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : whole);
+}
+
 /** 秒数格式化：47:26 / 1:05:09 */
 function clockText(ms) {
   const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
@@ -253,8 +260,9 @@ function renderHud(payload) {
         barEl.style.background = color;
       }
       if (hintEl) {
-        hintEl.textContent = leftMin <= 5 ? "即将用完，请保存进度" : "健康游戏保护 · 家长设置";
-        hintEl.style.color = leftMin <= 5 ? "#fca5a5" : "#9fb0cc";
+        const danger = leftMin <= 5;
+        hintEl.textContent = String(danger ? (payload.hintDanger || "") : (payload.hint || ""));
+        hintEl.style.color = danger ? "#fca5a5" : "#9fb0cc";
       }
       el.style.borderColor = leftMin <= 5 ? "rgba(248,113,113,.85)" : "rgba(255,255,255,.16)";
       // 后台 2 分钟没来校准 → 变淡（说明已离开或后台停了）
@@ -308,12 +316,22 @@ function showGuardNotice(payload) {
       + "background:rgba(10,14,24,.94);color:#fff;border:1px solid rgba(255,255,255,.18);"
       + "box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;"
       + "font:500 15px/1.6 system-ui,'Microsoft YaHei',sans-serif;transition:opacity .8s";
-    box.innerHTML =
-      '<div style="font-size:26px;font-weight:800;letter-spacing:1px;margin-bottom:10px">'
-      + String(payload.title || "健康游戏保护") + '</div>'
-      + '<div style="font-size:17px;font-weight:600;line-height:1.7">'
-      + String(payload.text || "") + '</div>'
-      + '<div style="margin-top:12px;font-size:13px;color:#9fb0cc">' + String(payload.sub || "") + '</div>';
+    // 用 textContent 而不是 innerHTML：家长可改文案，不能让其中的 < > 破坏排版
+    const titleEl = document.createElement("div");
+    titleEl.style.cssText = "font-size:26px;font-weight:800;letter-spacing:1px;margin-bottom:10px;white-space:pre-line";
+    titleEl.textContent = String(payload.title || "健康游戏保护");
+
+    const textEl = document.createElement("div");
+    textEl.style.cssText = "font-size:17px;font-weight:600;line-height:1.7;white-space:pre-line";
+    textEl.textContent = String(payload.text || "");
+
+    const subEl = document.createElement("div");
+    subEl.style.cssText = "margin-top:12px;font-size:13px;color:#9fb0cc;white-space:pre-line";
+    subEl.textContent = String(payload.sub || "");
+
+    box.appendChild(titleEl);
+    box.appendChild(textEl);
+    box.appendChild(subEl);
     host.appendChild(box);
     const hold = Math.max(3000, Number(payload.holdMs) || 8000);
     setTimeout(() => { box.style.opacity = "0"; }, hold);
@@ -451,12 +469,24 @@ async function tickOnce() {
     }
 
     const quotaMs = SG.POLICY.totalQuotaMs(rules, st);
+    const vars = {
+      used: clockText(st.usedMs),
+      left: clockText(leftMs),
+      quota: clockText(quotaMs),
+      host: verdict.host || "",
+      percent: quotaMs > 0 ? String(Math.max(0, Math.round((leftMs / quotaMs) * 100))) : "0",
+      next: decision.nextOpenAt
+        ? new Date(decision.nextOpenAt).toLocaleString("zh-CN", { hour12: false })
+        : "",
+    };
     const hudArgs = {
       usedMs: Number(st.usedMs || 0),
       leftMs,
       quotaMs,
       corner: rules.hudCorner || "tr",
       scale: Number(rules.hudScale) || 1,
+      hint: fillTemplate(rules.hudHint, vars),
+      hintDanger: fillTemplate(rules.hudHintDanger, vars),
     };
     if (rules.hudEnabled !== false) {
       try {
@@ -475,10 +505,9 @@ async function tickOnce() {
           target: { tabId: tab.id, allFrames: true },
           func: showGuardNotice,
           args: [{
-            title: "健康游戏保护已启动",
-            text: rules.noticeText
-              || "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能",
-            sub: `本次已玩 ${clockText(st.usedMs)} · 今日剩余 ${clockText(leftMs)}`,
+            title: fillTemplate(rules.noticeTitle, vars),
+            text: fillTemplate(rules.noticeText, vars),
+            sub: fillTemplate(rules.noticeSub, vars),
             holdMs: Math.max(3000, Number(rules.noticeSeconds || 8) * 1000),
             pos: rules.noticePos || "center",
             scale: Number(rules.noticeScale) || 1,

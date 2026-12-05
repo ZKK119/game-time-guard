@@ -363,6 +363,36 @@ async function it(name, fn) {
     assert.strictEqual(env.calls.update.length, 1, "重复事件重复跳转了");
   });
 
+  await it("文案占位符会替换成实际值", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].noticeTitle = "自定义标题";
+    env.store["sg.rules"].noticeText = "本站 {host} 已被限制";
+    env.store["sg.rules"].noticeSub = "{used} / {left}";
+    env.store["sg.state"].current = null;
+    env.calls.inject.length = 0;
+    env.setNow(env.nowMs + 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const notice = env.calls.inject.filter((c) => c.func && c.func.name === "showGuardNotice")[0];
+    assert.ok(notice, "没有弹提示");
+    const payload = notice.args[0];
+    assert.strictEqual(payload.title, "自定义标题");
+    assert.strictEqual(payload.text, "本站 www.4399.com 已被限制");
+    assert.ok(/^00:00 \/ (1:00:00|59:5\d)$/.test(payload.sub), payload.sub);
+  });
+
+  await it("角标小字也来自配置", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].hudHint = "家长看着你哦";
+    env.store["sg.rules"].hudHintDanger = "快没了";
+    env.calls.inject.length = 0;
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const hud = env.calls.inject.filter((c) => c.func && c.func.name === "renderHud")[0];
+    assert.strictEqual(hud.args[0].hint, "家长看着你哦");
+    assert.strictEqual(hud.args[0].hintDanger, "快没了");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

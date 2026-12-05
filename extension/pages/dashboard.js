@@ -9,6 +9,18 @@
   let state = null;
   let records = {};
 
+  const TEXT_FIELDS = [
+    ["t-notice-title", "noticeTitle"],
+    ["t-notice-text", "noticeText"],
+    ["t-notice-sub", "noticeSub"],
+    ["t-hud-hint", "hudHint"],
+    ["t-hud-danger", "hudHintDanger"],
+    ["t-guard-title", "blockGuardTitle"],
+    ["t-guard-text", "blockGuardText"],
+    ["t-lead", "blockLead"],
+    ["t-note", "blockNote"],
+  ];
+
   const pad = (n) => String(n).padStart(2, "0");
   const todayKey = () => {
     const d = new Date();
@@ -91,6 +103,7 @@
     renderRules();
     renderToday();
     renderLists();
+    renderTexts();
     await renderRecords();
   }
 
@@ -215,6 +228,63 @@
     } else {
       setMsg($("lists-msg"), "名单已保存并立即生效。", "ok");
     }
+  });
+
+  // ---------- 文案 ----------
+  function renderTexts() {
+    for (const [id, key] of TEXT_FIELDS) {
+      const el = $(id);
+      if (el) el.value = rules[key] === undefined ? "" : rules[key];
+    }
+    $("t-legal-on").checked = rules.legalEnabled === true;
+    $("t-legal-text").value = rules.legalText || "";
+    syncPreviewTexts();
+  }
+
+  /** 把文案页的内容实时反映到「记录」页的预览框里 */
+  function syncPreviewTexts() {
+    const val = (id) => {
+      const el = $(id);
+      return el ? el.value : "";
+    };
+    const set = (id, text) => {
+      const el = $(id);
+      if (el) el.textContent = text;
+    };
+    set("pv-hud-hint", val("t-hud-hint") || rules.hudHint || "");
+    set("pv-notice-title", val("t-notice-title") || rules.noticeTitle || "");
+    set("pv-notice-text", val("t-notice-text") || rules.noticeText || "");
+    set("pv-notice-sub", val("t-notice-sub") || rules.noticeSub || "");
+  }
+
+  for (const [id] of TEXT_FIELDS) {
+    const el = $(id);
+    if (el) el.addEventListener("input", syncPreviewTexts);
+  }
+
+  $("save-texts").addEventListener("click", async () => {
+    setMsg($("texts-msg"), "保存中…");
+    const patch = {};
+    for (const [id, key] of TEXT_FIELDS) patch[key] = $(id).value;
+    patch.legalEnabled = $("t-legal-on").checked;
+    patch.legalText = $("t-legal-text").value;
+    const result = await SG.STORE.saveRules({ ...rules, ...patch });
+    rules = result.rules;
+    renderTexts();
+    setMsg($("texts-msg"), "已保存，立即生效（拦截页刷新后生效）。", "ok");
+  });
+
+  $("reset-texts").addEventListener("click", async () => {
+    if (!confirm("把所有提示文案恢复成出厂默认？其他设置不变。")) return;
+    const d = SG.SCHEMA.defaultRules();
+    const patch = {};
+    for (const [, key] of TEXT_FIELDS) patch[key] = d[key];
+    patch.legalEnabled = d.legalEnabled;
+    patch.legalText = d.legalText;
+    const result = await SG.STORE.saveRules({ ...rules, ...patch });
+    rules = result.rules;
+    renderTexts();
+    setMsg($("texts-msg"), "已恢复默认文案。", "ok");
   });
 
   // ---------- 记录 ----------

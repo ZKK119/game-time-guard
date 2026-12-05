@@ -187,6 +187,24 @@ it("真全屏的 iframe 里要画（否则全屏时看不见）", () => {
   assert.strictEqual(appended, 1, "全屏 iframe 里应该画角标");
 });
 
+it("提示卡用 textContent 渲染：文案里的标签不生效、换行保留", () => {
+  const env = makeEnv();
+  load(noticeSrc, "showGuardNotice", env)({
+    title: "标题",
+    text: "<b>不是标签</b>" + String.fromCharCode(10) + "第二行",
+    sub: "副行",
+    holdMs: 5000,
+    pos: "center",
+    scale: 1,
+  });
+  const box = env.documentElement.children[0];
+  const body = (box.children || [])[1];
+  assert.ok(body, "没有正文节点");
+  assert.strictEqual(body.textContent, "<b>不是标签</b>" + String.fromCharCode(10) + "第二行",
+                       "换行或文案被改了");
+  assert.strictEqual(body.innerHTML, "", "文案不该塞进 innerHTML");
+});
+
 it("开始提示能跑、带出文案、位置与缩放生效", () => {
   const env = makeEnv();
   load(noticeSrc, "showGuardNotice", env)({
@@ -199,7 +217,8 @@ it("开始提示能跑、带出文案、位置与缩放生效", () => {
   });
   const box = env.documentElement.children[0];
   assert.ok(box, "没有生成提示节点");
-  assert.ok(box.innerHTML.includes("未成年"), box.innerHTML);
+  const texts = (box.children || []).map((c) => c.textContent).join("|");
+  assert.ok(texts.includes("未成年"), texts);
   assert.ok(box.style.cssText.includes("top:9%"), box.style.cssText);
   assert.ok(box.style.cssText.includes("scale(1.25)"), box.style.cssText);
 });

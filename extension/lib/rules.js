@@ -125,8 +125,22 @@
     if (src.noticeSeconds !== undefined && noticeSeconds !== Number(src.noticeSeconds)) {
       errors.push("noticeSeconds 超出 3–30，已修正");
     }
-    const noticeText = String(src.noticeText === undefined ? base.noticeText : src.noticeText)
-      .trim().slice(0, 120) || base.noticeText;
+    const text = (value, fallback, max) => {
+      const v = String(value === undefined ? fallback : value).replace(/\r\n/g, "\n").trim();
+      return v ? v.slice(0, max) : fallback;
+    };
+    const noticeTitle = text(src.noticeTitle, base.noticeTitle, 40);
+    const noticeText = text(src.noticeText, base.noticeText, 200);
+    const noticeSub = text(src.noticeSub, base.noticeSub, 120);
+    const hudHint = text(src.hudHint, base.hudHint, 40);
+    const hudHintDanger = text(src.hudHintDanger, base.hudHintDanger, 40);
+    const blockGuardTitle = text(src.blockGuardTitle, base.blockGuardTitle, 40);
+    const blockGuardText = text(src.blockGuardText, base.blockGuardText, 120);
+    const blockLead = text(src.blockLead, base.blockLead, 120);
+    const blockNote = text(src.blockNote, base.blockNote, 200);
+    const legalText = String(src.legalText === undefined ? base.legalText : src.legalText)
+      .replace(/\r\n/g, "\n").trim().slice(0, 2000) || base.legalText;
+    const legalEnabled = src.legalEnabled === undefined ? base.legalEnabled : src.legalEnabled === true;
 
     const CORNERS = ["tl", "tr", "bl", "br"];
     let hudCornerRaw = src.hudCorner;
@@ -172,7 +186,17 @@
         noticeScale,
         noticeEnabled: src.noticeEnabled === undefined ? base.noticeEnabled : src.noticeEnabled !== false,
         noticeSeconds,
+        noticeTitle,
         noticeText,
+        noticeSub,
+        hudHint,
+        hudHintDanger,
+        blockGuardTitle,
+        blockGuardText,
+        blockLead,
+        blockNote,
+        legalEnabled,
+        legalText,
         version: SCHEMA.version,
       },
     };

@@ -108,3 +108,8 @@ button.ghost { background: transparent; color: var(--muted); }
 .pv-notice small { display: block; margin-top: 8px; font-size: 11px; color: #9fb0cc; }
 .pv-notice[hidden] { display: none; }
 .v { font-family: Consolas, monospace; color: #555; font-size: 12.5px; }
+
+/* 文案页 */
+#view-texts label.sub { display: block; margin: 10px 0 3px; }
+#view-texts input[type=text], #view-texts textarea { width: 100%; }
+#view-texts code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; }

@@ -190,6 +190,21 @@ function evalAt(now, rules, state, domain = "") {
   });
 
   // ---------- 输出 ----------
+  await it("文案字段：超长截断、空值回落默认、换行保留", () => {
+    const d = SCHEMA.defaultRules();
+    const r = RULES.validateRules({
+      ...d,
+      noticeTitle: "标".repeat(100),
+      noticeText: "   ",
+      legalText: "第一行" + String.fromCharCode(10) + "第二行",
+      legalEnabled: true,
+    }).rules;
+    assert.strictEqual(r.noticeTitle.length, 40, "标题没截断");
+    assert.strictEqual(r.noticeText, d.noticeText, "空文案应回落默认");
+    assert.strictEqual(r.legalText, "第一行" + String.fromCharCode(10) + "第二行", "换行丢了");
+    assert.strictEqual(r.legalEnabled, true, "开关没生效");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

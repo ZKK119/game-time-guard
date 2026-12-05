@@ -59,3 +59,20 @@ button:hover { background: #222c37; }
 }
 .guard strong { font-size: 17px; color: #8a5a00; text-align: center; }
 .guard span { font-size: 14.5px; line-height: 1.65; color: #6b4a12; text-align: center; }
+
+/* 参考依据（默认收起） */
+.legal {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0e141c;
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: #93a1b3;
+  text-align: left;
+}
+.legal summary { cursor: pointer; color: #b7c3d1; font-size: 12.5px; }
+.legal[open] summary { margin-bottom: 8px; }
+.legal #legal-text { white-space: pre-line; }
+.guard span, .lead, #note { white-space: pre-line; }
