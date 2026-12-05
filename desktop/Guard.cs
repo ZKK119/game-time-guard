@@ -19,6 +19,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyVersion("1.7.2")]
+
 namespace SoftwareGuard
 {
     // ---------------- 配置模型 ----------------
@@ -1344,7 +1346,7 @@ namespace SoftwareGuard
             _cfg = cfg;
             _dir = dir;
             Text = "软件时长守护 · 设置";
-            ClientSize = new Size(560, 560);
+            ClientSize = new Size(780, 620);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
