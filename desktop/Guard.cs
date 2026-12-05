@@ -343,7 +343,12 @@ namespace SoftwareGuard
 
             _authPath = Path.Combine(_dir, "guard.auth");
             _auth = LoadAuth();
-            if (_auth == null && !SetInitialPassword()) { ExitThread(); return; }
+            if (_auth == null && !SetInitialPassword())
+            {
+                // 首次设置口令时取消/关闭 → 直接退出，不能留下一个没有窗口也没有托盘的僵尸进程
+                Environment.Exit(0);
+                return;
+            }
 
             _cfg = LoadConfig();
             _usage = LoadUsage();
