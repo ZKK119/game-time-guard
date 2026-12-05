@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "家庭游戏时间管理",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "识别网页游戏，按家庭时间规则与每日额度管理；纯本地存储，无需后台程序",
   "permissions": [
     "storage",
@@ -42,11 +42,22 @@
   ],
   "action": {
     "default_popup": "pages/popup.html",
-    "default_title": "家庭游戏时间"
+    "default_title": "家庭游戏时间",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
   },
   "options_ui": {
     "page": "pages/dashboard.html",
     "open_in_tab": true
   },
-  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv1/PuweIV1Jf3nd09EvHFRWrvLPjEiRVQNd6Dzt5w6GsG1SO4/jvgTQpt11+PSD1diem4TzOadhQiaRZ/lB/08IsLESLGyrmXmQISoaSuxx6u/Re8reYNeAL8XIyCblUXEYw+Jhv7eqepvR0THyAh7/x0q2Dxb51e8TfKmYwRBpd+Zx6ODDMDyLyCPOJ2J3uK4ItWYkd5q04FXP4onMOpNjBAcW1CbNsSeE/aUzA2tZMhCvMRk2QWEI6GFAJmkpCOvtIMi9EUsLWMSxg3bbbwSo3TkY+cUzZudDva7jLp0838fKXnpGAnR4fNzsNlRmFSIWwtw8h1cTTFHibJf6ckQIDAQAB"
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv1/PuweIV1Jf3nd09EvHFRWrvLPjEiRVQNd6Dzt5w6GsG1SO4/jvgTQpt11+PSD1diem4TzOadhQiaRZ/lB/08IsLESLGyrmXmQISoaSuxx6u/Re8reYNeAL8XIyCblUXEYw+Jhv7eqepvR0THyAh7/x0q2Dxb51e8TfKmYwRBpd+Zx6ODDMDyLyCPOJ2J3uK4ItWYkd5q04FXP4onMOpNjBAcW1CbNsSeE/aUzA2tZMhCvMRk2QWEI6GFAJmkpCOvtIMi9EUsLWMSxg3bbbwSo3TkY+cUzZudDva7jLp0838fKXnpGAnR4fNzsNlRmFSIWwtw8h1cTTFHibJf6ckQIDAQAB",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
 }

@@ -5,7 +5,9 @@
 <title>家庭游戏时间</title>
 <style>
   body { font: 13px/1.7 "Microsoft YaHei", sans-serif; width: 260px; padding: 14px; margin: 0; }
-  h1 { font-size: 14px; margin: 0 0 10px; }
+  h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 6px; }
+  h1 img { border-radius: 4px; }
+  h1 small { margin-left: auto; color: #9aa6b6; font-size: 11px; font-weight: 400; }
   .row { display: flex; justify-content: space-between; padding: 3px 0; }
   .k { color: #666; }
   .v { font-family: Consolas, monospace; }
@@ -16,7 +18,7 @@
 </style>
 </head>
 <body>
-<h1>家庭游戏时间</h1>
+<h1><img src="../icons/icon32.png" alt="" width="18" height="18"> 家庭游戏时间 <small id="ver"></small></h1>
 <div class="row"><span class="k">今日已用</span><span class="v" id="used">—</span></div>
 <div class="row"><span class="k">每日额度</span><span class="v" id="quota">—</span></div>
 <div class="row"><span class="k">剩余</span><span class="v" id="left">—</span></div>

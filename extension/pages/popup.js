@@ -6,7 +6,16 @@
     return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
   }
 
+  function showVersion() {
+    const el = document.getElementById("ver");
+    if (!el) return;
+    try {
+      el.textContent = "v" + chrome.runtime.getManifest().version;
+    } catch (_) {}
+  }
+
   async function init() {
+    showVersion();
     const store = chrome.storage.local;
     const keys = ["sg.rules", "sg.state", "sg.records"];
     const data = await store.get([...keys, "swStartedAt", "swTickAt"]);
