@@ -46,6 +46,7 @@
       <button class="tab" data-tab="lists">名单</button>
       <button class="tab" data-tab="records">记录</button>
       <button class="tab" data-tab="texts">文案</button>
+      <button class="tab" data-tab="security">口令</button>
       <button class="tab" data-tab="logout">退出</button>
     </nav>
 
@@ -127,6 +128,27 @@
         <button id="reset-texts" class="ghost" type="button">恢复默认文案</button>
       </div>
       <p class="msg" id="texts-msg" role="status"></p>
+    </section>
+
+    <section class="card view" id="view-security" hidden>
+      <h2>修改家长口令</h2>
+      <p class="sub">需要先输入当前口令。改完立即生效；孩子没有口令就进不了这里。</p>
+      <label class="sub" for="pw-old">当前口令</label>
+      <input id="pw-old" type="password" autocomplete="off">
+      <label class="sub" for="pw-new">新口令（至少 8 位）</label>
+      <input id="pw-new" type="password" autocomplete="off">
+      <label class="sub" for="pw-new2">再输一次新口令</label>
+      <input id="pw-new2" type="password" autocomplete="off">
+      <div class="inline">
+        <button id="pw-save" type="button">修改口令</button>
+        <button id="pw-recovery" class="ghost" type="button">生成新的恢复码</button>
+      </div>
+      <p class="msg" id="pw-msg" role="status"></p>
+      <div id="pw-code-box" hidden>
+        <p class="sub">新的恢复码（请抄下来，口令忘了只能靠它）：</p>
+        <p class="mono" id="pw-code" style="font-size:15px;letter-spacing:1px"></p>
+        <label><input type="checkbox" id="pw-copied"> 我已经抄下来了</label>
+      </div>
     </section>
 
     <section class="card view" id="view-records" hidden>

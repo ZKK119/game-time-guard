@@ -115,3 +115,8 @@ button.ghost { background: transparent; color: var(--muted); }
 #view-texts code { background: #eef1f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 
 #view-texts .sub b { color: #c0392b; font-weight: 600; }
+
+/* 口令页 */
+#view-security input[type=password] { width: 100%; }
+#view-security label.sub { display: block; margin: 10px 0 3px; }
+#view-security .mono { font-family: Consolas, monospace; }

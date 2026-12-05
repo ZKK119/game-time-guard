@@ -296,6 +296,46 @@
     setMsg($("texts-msg"), "已恢复默认文案。", "ok");
   });
 
+  // ---------- 口令 ----------
+  $("pw-save").addEventListener("click", async () => {
+    const auth = await SG.STORE.getAuth();
+    if (!auth) return;
+    const oldPw = $("pw-old").value;
+    const next = $("pw-new").value;
+    const next2 = $("pw-new2").value;
+    setMsg($("pw-msg"), "校验中…");
+
+    const ok = await SG.AUTH.verify(oldPw, auth.password);
+    if (!ok) return setMsg($("pw-msg"), "当前口令不正确。", "err");
+    if (next.length < 8) return setMsg($("pw-msg"), "新口令至少 8 位。", "err");
+    if (next !== next2) return setMsg($("pw-msg"), "两次输入的新口令不一致。", "err");
+
+    await SG.STORE.saveAuth({ ...auth, password: await SG.AUTH.createRecord(next) });
+    $("pw-old").value = "";
+    $("pw-new").value = "";
+    $("pw-new2").value = "";
+    $("g-pass").value = "";
+    setMsg($("pw-msg"), "口令已修改，下次进设置用新口令。", "ok");
+  });
+
+  $("pw-recovery").addEventListener("click", async () => {
+    const auth = await SG.STORE.getAuth();
+    if (!auth) return;
+    const oldPw = $("pw-old").value;
+    const ok = await SG.AUTH.verify(oldPw, auth.password);
+    if (!ok) return setMsg($("pw-msg"), "先在上面填当前口令，再生成恢复码。", "err");
+
+    const code = SG.AUTH.generateRecoveryCode();
+    await SG.STORE.saveAuth({
+      ...auth,
+      recovery: await SG.AUTH.createRecord(SG.AUTH.normalizeRecovery(code)),
+    });
+    $("pw-code").textContent = code;
+    $("pw-code-box").hidden = false;
+    $("pw-copied").checked = false;
+    setMsg($("pw-msg"), "旧的恢复码已作废，请抄下新的。", "ok");
+  });
+
   // ---------- 记录 ----------
   async function renderRecords() {
     records = await SG.STORE.getRecords();
@@ -556,6 +596,10 @@
       document.querySelectorAll(".view").forEach((v) => (v.hidden = true));
       $("view-" + tab.dataset.tab).hidden = false;
       if (tab.dataset.tab === "today" || tab.dataset.tab === "records") await reload();
+      if (tab.dataset.tab === "security") {
+        $("pw-code-box").hidden = true;
+        setMsg($("pw-msg"), "");
+      }
     });
   });
 

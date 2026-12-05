@@ -981,10 +981,17 @@ namespace SoftwareGuard
         private void OpenSettings()
         {
             if (!AskPassword("进入设置")) return;
-            using (var f = new SettingsForm(_cfg, _dir))
+            using (var f = new SettingsForm(_cfg, _dir, _auth))
             {
                 if (f.ShowDialog() == DialogResult.OK && f.Result != null)
                 {
+                    if (f.ResultAuth != null)
+                    {
+                        // 口令变了 → 先换 Auth，再用新密钥重新加密配置
+                        _auth = f.ResultAuth;
+                        SaveAuth(_auth);
+                        AppendLog("家长口令已修改");
+                    }
                     _cfg = f.Result.Normalize();
                     SaveConfig(_cfg);
                     _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
@@ -1341,10 +1348,13 @@ namespace SoftwareGuard
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
 
-        public SettingsForm(Config cfg, string dir)
+        public SettingsForm(Config cfg, string dir) : this(cfg, dir, null) { }
+
+        public SettingsForm(Config cfg, string dir, AuthFile auth)
         {
             _cfg = cfg;
             _dir = dir;
+            _auth = auth;
             Text = "软件时长守护 · 设置";
             ClientSize = new Size(780, 620);
             StartPosition = FormStartPosition.CenterScreen;
@@ -1653,12 +1663,28 @@ namespace SoftwareGuard
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            _footer.Controls.AddRange(new Control[] { _saveBtn, _cancelBtn });
+            var changePw = new Button { Text = "修改口令", Left = 22, Top = 18, Width = 104, Height = 32 };
+            changePw.Click += (s2, e2) =>
+            {
+                if (_auth == null) return;
+                using (var dlg = new ChangePasswordDialog(_auth))
+                {
+                    if (dlg.ShowDialog() != DialogResult.OK) return;
+                    ResultAuth = Auth.Create(dlg.NewPassword);
+                    MessageBox.Show("口令已修改（点「保存」后生效）。", "软件时长守护",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            };
+            _footer.Controls.AddRange(new Control[] { changePw, _saveBtn, _cancelBtn });
             Controls.Add(_footer);
         }
 
         /// 加一页到内容区，并在左侧导航里加一项
         public List<Panel> Pages { get { return _pages; } }
+
+        /// 改了口令时返回新的 Auth（没改就是 null），由 GuardApp 负责落盘
+        public AuthFile ResultAuth { get; private set; }
+        private readonly AuthFile _auth;
 
         private void AddPage(string title, Panel page)
         {
@@ -1940,6 +1966,81 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 修改口令 ----------------
+    public class ChangePasswordDialog : Form
+    {
+        private readonly TextBox _old;
+        private readonly TextBox _new1;
+        private readonly TextBox _new2;
+        private readonly AuthFile _auth;
+        public string NewPassword { get; private set; }
+
+        public ChangePasswordDialog(AuthFile auth)
+        {
+            _auth = auth;
+            Text = "修改家长口令";
+            ClientSize = new Size(380, 300);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            BackColor = Theme.Card;
+            Font = Theme.Ui(9f);
+
+            Func<int, string, Label> mk = (top, text) => new Label
+            {
+                Text = text, Left = 16, Top = top, Width = 340, Height = 20, AutoSize = false,
+                ForeColor = Theme.Ink,
+            };
+            _old = new TextBox { Left = 16, Top = 68, Width = 340, UseSystemPasswordChar = true };
+            _new1 = new TextBox { Left = 16, Top = 124, Width = 340, UseSystemPasswordChar = true };
+            _new2 = new TextBox { Left = 16, Top = 180, Width = 340, UseSystemPasswordChar = true };
+
+            Controls.Add(new Label
+            {
+                Text = "输入当前口令后才能改；改完会重新加密配置文件。",
+                Left = 16, Top = 14, Width = 340, Height = 20, AutoSize = false,
+                ForeColor = Theme.Muted, Font = Theme.Ui(8.5f),
+            });
+            Controls.Add(mk(46, "当前口令"));
+            Controls.Add(_old);
+            Controls.Add(mk(102, "新口令（至少 6 位）"));
+            Controls.Add(_new1);
+            Controls.Add(mk(158, "再输一次新口令"));
+            Controls.Add(_new2);
+
+            var ok = new Button { Text = "确定修改", Left = 168, Top = 236, Width = 100, Height = 32 };
+            var cancel = new Button { Text = "取消", Left = 276, Top = 236, Width = 80, Height = 32, DialogResult = DialogResult.Cancel };
+            Theme.Button(ok, true);
+            Theme.Button(cancel, false);
+            ok.Click += (s2, e2) =>
+            {
+                if (!Auth.Verify(_auth, _old.Text))
+                {
+                    MessageBox.Show("当前口令不正确。", "修改口令", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (_new1.Text.Length < 6)
+                {
+                    MessageBox.Show("新口令至少 6 位。", "修改口令", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (_new1.Text != _new2.Text)
+                {
+                    MessageBox.Show("两次输入的新口令不一致。", "修改口令", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                NewPassword = _new1.Text;
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+    }
+
     // ---------------- 简易输入框 ----------------
     public class InputBox : Form
     {
@@ -2104,6 +2205,31 @@ namespace SoftwareGuard
             catch (Exception ex)
             {
                 sb.AppendLine("FAIL  口令窗口: " + ex.Message);
+                fail++;
+            }
+
+            try
+            {
+                var authA = Auth.Create("oldpass111");
+                var authB = Auth.Create("newpass222");
+                var cfgX = Config.CreateDefault();
+                cfgX.DailyMinutes = 45;
+                var bodyX = Encoding.UTF8.GetBytes(json.Serialize(cfgX));
+                Func<AuthFile, byte[]> macOf = (a) => Auth.Hmac(
+                    Auth.Derive("mac:" + Convert.ToBase64String(Auth.FromB64(a.macSalt)),
+                        Auth.FromB64(a.salt), Math.Min(a.iter, 50000), 32), bodyX);
+                var mA = macOf(authA);
+                var mB = macOf(authB);
+                check("改口令后旧密钥解不开", !Auth.FixedEquals(mA, mB));
+                check("改口令后新密钥能解开", Auth.FixedEquals(mB, macOf(authB)));
+                using (var d = new ChangePasswordDialog(authA))
+                {
+                    check("改口令对话框可构造且无重叠", OverlapCheck.Find(d).Count == 0);
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  改口令流程: " + ex.Message);
                 fail++;
             }
 

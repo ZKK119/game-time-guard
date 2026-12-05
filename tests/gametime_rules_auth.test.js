@@ -207,6 +207,19 @@ function evalAt(now, rules, state, domain = "") {
     assert.strictEqual(untouched.noticeTitle, d.noticeTitle, "没传字段应回落到默认");
   });
 
+  await it("改口令：旧口令失效、新口令可用", async () => {
+    const auth = AUTH;
+    const rec = { password: await auth.createRecord("oldpass123"),
+                  recovery: await auth.createRecord(auth.normalizeRecovery("AAAA-BBBB-CCCC-DDDD")) };
+    assert.strictEqual(await auth.verify("oldpass123", rec.password), true);
+
+    const changed = { ...rec, password: await auth.createRecord("newpass456") };
+    assert.strictEqual(await auth.verify("oldpass123", changed.password), false, "旧口令应失效");
+    assert.strictEqual(await auth.verify("newpass456", changed.password), true, "新口令应可用");
+    assert.strictEqual(await auth.verify(auth.normalizeRecovery("AAAA-BBBB-CCCC-DDDD"), changed.recovery),
+                       true, "未改恢复码时应保持可用");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);
