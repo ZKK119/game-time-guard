@@ -146,6 +146,14 @@
     }
   });
 
+  $("reset-rules").addEventListener("click", async () => {
+    if (!confirm("恢复成出厂默认（时段/额度/名单/显示全部重置）？口令不变。")) return;
+    const result = await SG.STORE.saveRules(SG.SCHEMA.defaultRules());
+    rules = result.rules;
+    await reload();
+    setMsg($("rules-msg"), "已恢复默认规则。", "ok");
+  });
+
   // ---------- 今日 ----------
   function renderToday() {
     const quotaMs = Math.max(0, Number(rules.dailyMinutes || 0) * 60000

@@ -341,6 +341,28 @@ async function it(name, fn) {
     assert.strictEqual(notices.length, 0, "中途不该重复弹提示");
   });
 
+  await it("额度用完：打开游戏页立刻拦（loading 事件就判，不等 30 秒）", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.state"].usedMs = 60 * 60 * 1000;      // 额度用光
+    env.calls.update.length = 0;
+    env.listeners.updated[0](5, { status: "loading", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "打开页面时没有立即拦截");
+    assert.ok(env.calls.update[0].url.includes("reason=quota-exhausted"), env.calls.update[0].url);
+  });
+
+  await it("同一次导航的重复事件不重复跳转", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.state"].usedMs = 60 * 60 * 1000;
+    env.calls.update.length = 0;
+    const info = { status: "complete", url: "https://www.4399.com/" };
+    env.listeners.updated[0](5, info); await flush();
+    env.listeners.updated[0](5, info); await flush();
+    assert.strictEqual(env.calls.update.length, 1, "重复事件重复跳转了");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

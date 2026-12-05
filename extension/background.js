@@ -394,8 +394,9 @@ async function tickOnce() {
 
   const tab = await activeTab();
   if (!tab) {
+    const closed = SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
-    if (rolled) {
+    if (closed || rolled) {
       await flushSessions(st, now);
       await SG.STORE.saveState(st);
     }
@@ -508,19 +509,27 @@ chrome.runtime.onStartup.addListener(boot);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === TICK_ALARM) tick();
 });
-// 事件触发的 tick 做节流：连续切标签/连续导航不重复跑（probe 本身还有 5 分钟缓存）
-const EVENT_MIN_GAP_MS = 2000;
+// 事件触发的 tick 只对「同一次导航的重复事件」节流：
+// 之前按时间一刀切，会把「新标签刚建好（还是 about:blank）」和「页面加载完成」
+// 算成一次，导致打开游戏页时漏判、要等 30 秒定时跳才拦。
+const EVENT_MIN_GAP_MS = 300;
 let lastEventTickAt = 0;
-function eventTick() {
+let lastEventKey = "";
+
+function eventTick(tabId, info) {
   const now = Date.now();
-  if (now - lastEventTickAt < EVENT_MIN_GAP_MS) return;
+  const key = String(tabId) + "|" + ((info && info.status) || "") + "|" + ((info && info.url) || "");
+  if (key === lastEventKey && now - lastEventTickAt < EVENT_MIN_GAP_MS) return;
+  lastEventKey = key;
   lastEventTickAt = now;
   tick();
 }
 
-chrome.tabs.onActivated.addListener(() => eventTick());
-chrome.tabs.onUpdated.addListener((_id, info) => {
-  if (info.status === "complete") eventTick();
+chrome.tabs.onActivated.addListener((info) => eventTick(info && info.tabId, { status: "activated" }));
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (!info) return;
+  // loading 就开始判：已知游戏域名可以在页面还没渲染完时就拦下来
+  if (info.status === "loading" || info.status === "complete") eventTick(tabId, info);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   for (const key of Array.from(probeCache.keys())) {
