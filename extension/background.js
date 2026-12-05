@@ -144,7 +144,7 @@ function clockText(ms) {
   return h ? `${h}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
 }
 
-/** 游戏页角落常驻显示：已玩 / 剩余，精确到秒，每跳刷新 */
+/** 游戏页角落常驻显示：已玩 / 剩余，页面内每秒自走，后台每跳校准一次 */
 function renderHud(payload) {
   try {
     const isTop = window.top === window;
@@ -153,10 +153,9 @@ function renderHud(payload) {
       const sh = (window.screen && window.screen.height) || 0;
       const looksFullscreen = Boolean(document.fullscreenElement) ||
         (sw > 0 && sh > 0 && window.innerWidth >= sw - 2 && window.innerHeight >= sh - 2);
-      // 子 frame 平时不显示，避免同一页面出现两个角标；
-      // 但游戏用 iframe 真全屏时，只有这个 frame 是可见的，必须由它来显示
       if (!looksFullscreen) return;
     }
+
     const ID = "sg-hud";
     const host = document.fullscreenElement || document.documentElement;
     let el = document.getElementById(ID);
@@ -176,55 +175,81 @@ function renderHud(payload) {
         + '<div style="height:7px;background:rgba(255,255,255,.18);border-radius:4px;overflow:hidden">'
         + '<i data-k="bar" style="display:block;height:100%;width:0;background:#4ade80"></i></div>'
         + '<div data-k="hint" style="font-size:11.5px;font-weight:500;color:#9fb0cc"></div>';
+      el.__sg = { timer: null, base: null, refreshedAt: 0 };
     }
-    // 全屏时 fixed 元素必须挂到全屏元素里才看得见
     if (el.parentNode !== host) host.appendChild(el);
 
-    const leftSec = Math.max(0, Math.floor(Number(payload.leftMs || 0) / 1000));
-    const leftMin = leftSec / 60;
-    const color = leftMin <= 5 ? "#f87171" : leftMin <= 15 ? "#fbbf24" : "#4ade80";
-    el.style.top = "14px";
-    el.style.left = payload.position === "left" ? "14px" : "auto";
-    el.style.right = payload.position === "left" ? "auto" : "14px";
-    el.style.borderColor = leftMin <= 5 ? "rgba(248,113,113,.85)" : "rgba(255,255,255,.16)";
+    // 位置：四角吸附（tl / tr / bl / br），大小用整体缩放
+    const corner = String(payload.corner || "tr");
+    const vertical = corner.charAt(0) === "b" ? "bottom" : "top";
+    const horizontal = corner.charAt(1) === "l" ? "left" : "right";
+    const scale = Math.min(2, Math.max(0.7, Number(payload.scale) || 1));
+    el.style.top = vertical === "top" ? "14px" : "auto";
+    el.style.bottom = vertical === "bottom" ? "14px" : "auto";
+    el.style.left = horizontal === "left" ? "14px" : "auto";
+    el.style.right = horizontal === "right" ? "14px" : "auto";
+    el.style.transformOrigin = vertical + " " + horizontal;
+    el.style.transform = "scale(" + scale + ")";
 
-    const used = el.querySelector('[data-k="used"]');
-    const left = el.querySelector('[data-k="left"]');
-    const bar = el.querySelector('[data-k="bar"]');
-    const hint = el.querySelector('[data-k="hint"]');
-    if (used) used.textContent = String(payload.usedText || "");
-    if (left) { left.textContent = String(payload.leftText || ""); left.style.color = color; }
-    if (bar) {
-      const quota = Number(payload.quotaMs) || 0;
-      const pct = quota > 0 ? Math.max(0, Math.min(100, (Number(payload.leftMs) / quota) * 100)) : 0;
-      bar.style.width = pct + "%";
-      bar.style.background = color;
+    // 校准基准：后台每 30 秒给一次真值，页面内自己每秒走
+    el.__sg.base = {
+      usedMs: Number(payload.usedMs) || 0,
+      leftMs: Number(payload.leftMs) || 0,
+      quotaMs: Number(payload.quotaMs) || 0,
+      at: Date.now(),
+    };
+    el.__sg.refreshedAt = Date.now();
+
+    function clock(ms) {
+      const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+      const h = Math.floor(total / 3600);
+      const m = Math.floor((total % 3600) / 60);
+      const sec = total % 60;
+      const pad = (n) => (n < 10 ? "0" + n : String(n));
+      return h ? h + ":" + pad(m) + ":" + pad(sec) : pad(m) + ":" + pad(sec);
     }
-    if (hint) {
-      hint.textContent = leftMin <= 5 ? "即将用完，请保存进度" : "健康游戏保护 · 家长设置";
-      hint.style.color = leftMin <= 5 ? "#fca5a5" : "#9fb0cc";
+
+    function paint() {
+      const base = el.__sg.base;
+      if (!base) return;
+      const drift = Math.max(0, Date.now() - base.at);
+      const used = base.usedMs + drift;
+      const left = Math.max(0, base.leftMs - drift);
+      const quota = base.quotaMs || 1;
+      const leftMin = left / 60000;
+      const color = leftMin <= 5 ? "#f87171" : leftMin <= 15 ? "#fbbf24" : "#4ade80";
+
+      const usedEl = el.querySelector('[data-k="used"]');
+      const leftEl = el.querySelector('[data-k="left"]');
+      const barEl = el.querySelector('[data-k="bar"]');
+      const hintEl = el.querySelector('[data-k="hint"]');
+      if (usedEl) usedEl.textContent = "已玩 " + clock(used);
+      if (leftEl) { leftEl.textContent = "剩 " + clock(left); leftEl.style.color = color; }
+      if (barEl) {
+        barEl.style.width = Math.max(0, Math.min(100, (left / quota) * 100)) + "%";
+        barEl.style.background = color;
+      }
+      if (hintEl) {
+        hintEl.textContent = leftMin <= 5 ? "即将用完，请保存进度" : "健康游戏保护 · 家长设置";
+        hintEl.style.color = leftMin <= 5 ? "#fca5a5" : "#9fb0cc";
+      }
+      el.style.borderColor = leftMin <= 5 ? "rgba(248,113,113,.85)" : "rgba(255,255,255,.16)";
+      // 后台 2 分钟没来校准 → 变淡（说明已离开或后台停了）
+      el.style.opacity = Date.now() - el.__sg.refreshedAt > 120000 ? "0.45" : "1";
     }
-    el.dataset.at = String(Date.now());
-    el.style.opacity = "1";
+
+    paint();
+    if (!el.__sg.timer) el.__sg.timer = setInterval(paint, 1000);
 
     // 进出全屏时立刻跟随
     if (!window.__sgHudFs) {
       window.__sgHudFs = true;
-      document.addEventListener("fullscreenchange", () => {
+      document.addEventListener("fullscreenchange", function () {
         const node = document.getElementById("sg-hud");
         if (!node) return;
         const h = document.fullscreenElement || document.documentElement;
         if (node.parentNode !== h) h.appendChild(node);
       });
-    }
-    // 2 分钟没刷新 → 变淡（说明已离开或后台停了），不误导
-    if (!window.__sgHudTimer) {
-      window.__sgHudTimer = setInterval(() => {
-        const node = document.getElementById("sg-hud");
-        if (!node) return;
-        const stale = Date.now() - Number(node.dataset.at || 0) > 120000;
-        node.style.opacity = stale ? "0.45" : "1";
-      }, 15000);
     }
   } catch (_) {}
 }
@@ -246,9 +271,16 @@ function showGuardNotice(payload) {
     const old = document.getElementById(ID);
     if (old) old.remove();
     const host = document.fullscreenElement || document.documentElement;
+    const pos = String(payload.pos || "center");
+    const scale = Math.min(2, Math.max(0.7, Number(payload.scale) || 1));
     const box = document.createElement("div");
     box.id = ID;
-    box.style.cssText = "position:fixed;z-index:2147483647;left:50%;top:22%;transform:translateX(-50%);"
+    const place = pos === "top"
+      ? "top:9%;transform:translateX(-50%) scale(" + scale + ");transform-origin:top center;"
+      : pos === "bottom"
+        ? "bottom:9%;transform:translateX(-50%) scale(" + scale + ");transform-origin:bottom center;"
+        : "top:50%;transform:translate(-50%,-50%) scale(" + scale + ");transform-origin:center center;";
+    box.style.cssText = "position:fixed;z-index:2147483647;left:50%;" + place
       + "max-width:min(560px,86vw);padding:22px 28px;border-radius:16px;text-align:center;"
       + "background:rgba(10,14,24,.94);color:#fff;border:1px solid rgba(255,255,255,.18);"
       + "box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;"
@@ -399,9 +431,8 @@ async function tickOnce() {
       usedMs: Number(st.usedMs || 0),
       leftMs,
       quotaMs,
-      usedText: "已玩 " + clockText(st.usedMs),
-      leftText: "剩 " + clockText(leftMs),
-      position: rules.hudPosition === "left" ? "left" : "right",
+      corner: rules.hudCorner || "tr",
+      scale: Number(rules.hudScale) || 1,
     };
     if (rules.hudEnabled !== false) {
       try {
@@ -425,6 +456,8 @@ async function tickOnce() {
               || "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能",
             sub: `本次已玩 ${clockText(st.usedMs)} · 今日剩余 ${clockText(leftMs)}`,
             holdMs: Math.max(3000, Number(rules.noticeSeconds || 8) * 1000),
+            pos: rules.noticePos || "center",
+            scale: Number(rules.noticeScale) || 1,
           }],
         });
       } catch (_) {}

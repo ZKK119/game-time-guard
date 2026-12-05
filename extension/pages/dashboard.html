@@ -92,22 +92,49 @@
       <div id="rec-hosts" class="bars"></div>
 
       <h2>页面显示</h2>
-      <p class="sub">玩游戏时在页面角落常驻显示「已玩 / 剩余」，不弹窗、不挡操作；全屏游戏也看得见。</p>
+      <p class="sub">在下面的预览里把角标拖到想要的角落，用滑块调大小；改完点保存。</p>
+      <div class="preview" id="preview">
+        <span class="preview-tip">游戏画面（预览）</span>
+        <div class="pv-hud" id="pv-hud">
+          <div class="pv-row"><span>已玩 00:12:34</span><b>剩 00:47:26</b></div>
+          <div class="pv-bar"><i></i></div>
+          <div class="pv-hint">健康游戏保护 · 家长设置</div>
+        </div>
+        <div class="pv-notice" id="pv-notice" hidden>
+          <strong>健康游戏保护已启动</strong>
+          <p>检测到未成年在该网络游玩游戏，已启动健康游戏保护功能</p>
+          <small>本次已玩 00:00:00 · 今日剩余 00:59:58</small>
+        </div>
+      </div>
+
       <div class="inline">
-        <label><input type="checkbox" id="f-hud"> 显示</label>
+        <label><input type="checkbox" id="f-hud"> 显示角标</label>
+        <label>大小
+          <input type="range" id="f-hud-scale" min="70" max="160" step="5" value="100">
+          <span id="v-hud-scale" class="v">100%</span>
+        </label>
+        <span class="sub">位置：<b id="v-hud-corner">右上角</b></span>
+      </div>
+
+      <div class="inline">
+        <label><input type="checkbox" id="f-notice"> 开始提示</label>
         <label>位置
-          <select id="f-hud-pos">
-            <option value="right">右上角</option>
-            <option value="left">左上角</option>
+          <select id="f-notice-pos">
+            <option value="top">顶部</option>
+            <option value="center">中间</option>
+            <option value="bottom">底部</option>
           </select>
         </label>
+        <label>大小
+          <input type="range" id="f-notice-scale" min="70" max="160" step="5" value="100">
+          <span id="v-notice-scale" class="v">100%</span>
+        </label>
+        <label>显示 <input id="f-notice-sec" type="number" min="3" max="30" step="1" value="8"></label> 秒
+        <button id="preview-notice" class="ghost" type="button">预览提示</button>
       </div>
-      <div class="inline" style="margin-top:10px">
-        <label><input type="checkbox" id="f-notice"> 开始玩 / 时间用完时显示提示</label>
-        <label>显示 <input id="f-notice-sec" type="number" min="3" max="30" step="1" value="8" style="width:4.5em"> 秒</label>
-      </div>
-      <label class="sub" for="f-notice-text" style="display:block;margin:8px 0 4px">提示文字</label>
-      <textarea id="f-notice-text" rows="2" spellcheck="false" style="width:100%"></textarea>
+
+      <label class="sub" for="f-notice-text" style="display:block;margin:6px 0 4px">提示文字</label>
+      <textarea id="f-notice-text" rows="2" spellcheck="false"></textarea>
       <button id="save-hud" type="button">保存显示设置</button>
       <p class="msg" id="hud-msg" role="status"></p>
 

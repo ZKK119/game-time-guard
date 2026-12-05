@@ -6,6 +6,12 @@
   const MIN_DAILY = 0;
   const MAX_DAILY = 720;            // 12 小时，防手滑写成 6000
 
+  function clampFloat(value, lo, hi, fallback) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(hi, Math.max(lo, Math.round(n * 100) / 100));
+  }
+
   function clampInt(value, lo, hi, fallback) {
     const n = Math.round(Number(value));
     if (!Number.isFinite(n)) return fallback;
@@ -122,10 +128,22 @@
     const noticeText = String(src.noticeText === undefined ? base.noticeText : src.noticeText)
       .trim().slice(0, 120) || base.noticeText;
 
-    const hudPositionRaw = src.hudPosition === undefined ? base.hudPosition : src.hudPosition;
-    const hudPosition = hudPositionRaw === "left" ? "left" : "right";
-    if (src.hudPosition !== undefined && hudPosition !== src.hudPosition) {
-      errors.push("hudPosition 只能是 left / right，已改为 right");
+    const CORNERS = ["tl", "tr", "bl", "br"];
+    let hudCornerRaw = src.hudCorner;
+    if (hudCornerRaw === undefined && src.hudPosition !== undefined) {
+      hudCornerRaw = src.hudPosition === "left" ? "tl" : "tr";   // 兼容旧字段
+    }
+    if (hudCornerRaw === undefined) hudCornerRaw = base.hudCorner;
+    const hudCorner = CORNERS.includes(hudCornerRaw) ? hudCornerRaw : base.hudCorner;
+    if (src.hudCorner !== undefined && hudCorner !== src.hudCorner) {
+      errors.push("hudCorner 只能是 tl/tr/bl/br，已改为 " + base.hudCorner);
+    }
+    const hudScale = clampFloat(src.hudScale, 0.7, 2, base.hudScale);
+    const noticeScale = clampFloat(src.noticeScale, 0.7, 2, base.noticeScale);
+    const NOTICE_POS = ["top", "center", "bottom"];
+    const noticePos = NOTICE_POS.includes(src.noticePos) ? src.noticePos : base.noticePos;
+    if (src.noticePos !== undefined && noticePos !== src.noticePos) {
+      errors.push("noticePos 只能是 top/center/bottom，已改为 " + base.noticePos);
     }
     const keywords = (src.titleKeywords === undefined
       ? base.titleKeywords
@@ -148,7 +166,10 @@
         reviewDomains: normalizeDomains(src.reviewDomains),
         grants: Array.isArray(src.grants) ? src.grants : [],
         hudEnabled: src.hudEnabled === undefined ? base.hudEnabled : src.hudEnabled !== false,
-        hudPosition,
+        hudCorner,
+        hudScale,
+        noticePos,
+        noticeScale,
         noticeEnabled: src.noticeEnabled === undefined ? base.noticeEnabled : src.noticeEnabled !== false,
         noticeSeconds,
         noticeText,

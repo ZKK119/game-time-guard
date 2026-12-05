@@ -1,4 +1,4 @@
-// 注入函数必须在页面环境里真的能跑（不能引用后台作用域的变量）
+// 注入函数必须在页面环境里真的能跑，而且角标要每秒自己跳
 // node tests/hud.test.js
 const fs = require("fs");
 const path = require("path");
@@ -23,11 +23,13 @@ function extract(name) {
   throw new Error(`${name} 大括号不配对`);
 }
 
-/** 极简 DOM 桩：够 renderHud / showGuardNotice 用 */
+/** 极简 DOM 桩 + 可控时钟 + 可手动触发的 setInterval */
 function makeEnv({ innerWidth = 1600, innerHeight = 900, screenW = 1920, screenH = 1080,
                    isTop = true, fullscreen = null } = {}) {
   const created = [];
   const nodes = {};
+  const timers = [];
+  const clock = { now: 1796000000000 };
 
   function makeNode(tag) {
     const node = {
@@ -42,7 +44,7 @@ function makeEnv({ innerWidth = 1600, innerHeight = 900, screenW = 1920, screenH
       set innerHTML(v) { this._html = v; },
       querySelector(sel) {
         const m = /\[data-k="([\w-]+)"\]/.exec(sel);
-        const key = (m ? m[1] : sel);
+        const key = m ? m[1] : sel;
         if (!nodes[key]) nodes[key] = { textContent: "", style: {} };
         return nodes[key];
       },
@@ -63,26 +65,31 @@ function makeEnv({ innerWidth = 1600, innerHeight = 900, screenW = 1920, screenH
     fullscreenElement: fullscreen,
     documentElement,
     body: makeNode("body"),
-    getElementById(id) {
-      return documentElement.children.find((c) => c.id === id) || null;
-    },
+    getElementById(id) { return documentElement.children.find((c) => c.id === id) || null; },
     createElement: makeNode,
     addEventListener() {},
   };
   const window = {
     innerWidth, innerHeight, screen: { width: screenW, height: screenH },
     document,
-    __sgHudFs: false, __sgHudTimer: true,     // 不真的起 interval
+    __sgHudFs: false,
   };
   window.top = isTop ? window : { closed: false };
 
+  class FakeDate extends Date {
+    constructor(...args) { if (args.length === 0) super(clock.now); else super(...args); }
+    static now() { return clock.now; }
+  }
+
   const ctx = {
     window, document, screen: window.screen,
-    Math, Number, String, Boolean, Date, JSON,
-    setInterval: () => 1, setTimeout: () => 1, clearTimeout: () => {},
+    Math, Number, String, Boolean, JSON, Date: FakeDate,
+    setInterval: (fn) => { timers.push(fn); return timers.length; },
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
   };
   ctx.globalThis = ctx;
-  return { ctx, nodes, created, documentElement, document };
+  return { ctx, nodes, created, documentElement, document, clock, timers };
 }
 
 const results = [];
@@ -94,79 +101,107 @@ function it(name, fn) {
 const hudSrc = extract("renderHud");
 const noticeSrc = extract("showGuardNotice");
 
-it("renderHud 在页面环境里能跑，并写入秒级文本", () => {
+function load(src, name, env) {
+  const script = new vm.Script(`(function(){ ${src}; return ${name}; })()`);
+  return script.runInContext(vm.createContext(env.ctx));
+}
+
+const basePayload = {
+  usedMs: 754000, leftMs: 2846000, quotaMs: 3600000, corner: "tr", scale: 1,
+};
+
+it("渲染角标并显示秒级文本", () => {
   const env = makeEnv();
-  const run = new vm.Script(`(function(){ ${hudSrc}; return renderHud; })()`);
-  const renderHud = run.runInContext(vm.createContext(env.ctx));
-  renderHud({ usedMs: 754000, leftMs: 2847000, quotaMs: 3600000,
-              usedText: "已玩 12:34", leftText: "剩 47:27", position: "right" });
-  assert.strictEqual(env.nodes["a"] ? env.nodes["a"].textContent : undefined, undefined);
-  const used = env.nodes["used"];
-  const left = env.nodes["left"];
-  assert.ok(used, "没渲染出 used 节点（多半是注入函数抛错被吞了）");
-  assert.strictEqual(used.textContent, "已玩 12:34");
-  assert.strictEqual(left.textContent, "剩 47:27");
+  load(hudSrc, "renderHud", env)({ ...basePayload });
+  assert.ok(env.nodes.used, "没渲染出节点（注入函数抛错被吞了）");
+  assert.strictEqual(env.nodes.used.textContent, "已玩 12:34");
+  assert.strictEqual(env.nodes.left.textContent, "剩 47:26");
 });
 
-it("renderHud 能更新已存在的角标（第二次调用不新建）", () => {
+it("页面内每秒自走：后台不来校准，时间也在跳", () => {
   const env = makeEnv();
-  const run = new vm.Script(`(function(){ ${hudSrc}; return renderHud; })()`);
-  const renderHud = run.runInContext(vm.createContext(env.ctx));
-  const base = { usedMs: 0, leftMs: 3600000, quotaMs: 3600000, position: "right" };
-  renderHud({ ...base, usedText: "已玩 00:00", leftText: "剩 60:00" });
-  const count = env.created.length;
-  renderHud({ ...base, usedText: "已玩 00:30", leftText: "剩 59:30" });
-  assert.strictEqual(env.created.length, count, "重复创建了节点");
-  assert.strictEqual(env.nodes["left"].textContent, "剩 59:30");
+  load(hudSrc, "renderHud", env)({ ...basePayload });
+  const paint = env.timers[0];
+  assert.ok(paint, "没有挂上每秒计时器");
+
+  env.clock.now += 1000;
+  paint();
+  assert.strictEqual(env.nodes.used.textContent, "已玩 12:35");
+  assert.strictEqual(env.nodes.left.textContent, "剩 47:25");
+
+  env.clock.now += 5000;
+  paint();
+  assert.strictEqual(env.nodes.used.textContent, "已玩 12:40");
+  assert.strictEqual(env.nodes.left.textContent, "剩 47:20");
 });
 
-it("renderHud 支持左上角", () => {
+it("剩余归零后不会出现负数", () => {
   const env = makeEnv();
-  const run = new vm.Script(`(function(){ ${hudSrc}; return renderHud; })()`);
-  const renderHud = run.runInContext(vm.createContext(env.ctx));
-  renderHud({ usedMs: 0, leftMs: 3600000, quotaMs: 3600000,
-              usedText: "已玩 00:00", leftText: "剩 60:00", position: "left" });
-  const el = env.documentElement.children[0];
+  load(hudSrc, "renderHud", env)({ ...basePayload, usedMs: 3599000, leftMs: 1000 });
+  env.clock.now += 5000;
+  env.timers[0]();
+  assert.strictEqual(env.nodes.left.textContent, "剩 00:00");
+});
+
+it("四角定位与缩放生效", () => {
+  const env = makeEnv();
+  const renderHud = load(hudSrc, "renderHud", env);
+
+  renderHud({ ...basePayload, corner: "tl", scale: 1.4 });
+  let el = env.documentElement.children[0];
   assert.strictEqual(el.style.left, "14px");
+  assert.strictEqual(el.style.top, "14px");
   assert.strictEqual(el.style.right, "auto");
+  assert.strictEqual(el.style.transform, "scale(1.4)");
+
+  renderHud({ ...basePayload, corner: "br", scale: 1 });
+  el = env.documentElement.children[0];
+  assert.strictEqual(el.style.right, "14px");
+  assert.strictEqual(el.style.bottom, "14px");
+  assert.strictEqual(el.style.top, "auto");
+});
+
+it("重复刷新不会新建节点（只更新）", () => {
+  const env = makeEnv();
+  const renderHud = load(hudSrc, "renderHud", env);
+  renderHud({ ...basePayload });
+  const count = env.created.length;
+  renderHud({ ...basePayload, usedMs: basePayload.usedMs + 30000, leftMs: basePayload.leftMs - 30000 });
+  assert.strictEqual(env.created.length, count, "重复创建了节点");
+  assert.strictEqual(env.nodes.used.textContent, "已玩 13:04");
 });
 
 it("子 frame 平时不画角标（避免重复）", () => {
   const env = makeEnv({ isTop: false, innerWidth: 1280, innerHeight: 720 });
   let appended = 0;
   env.documentElement.appendChild = function (c) { appended += 1; this.children.push(c); };
-  const run = new vm.Script(`(function(){ ${hudSrc}; return renderHud; })()`);
-  const renderHud = run.runInContext(vm.createContext(env.ctx));
-  renderHud({ usedMs: 0, leftMs: 3600000, quotaMs: 3600000,
-              usedText: "已玩 00:00", leftText: "剩 60:00", position: "right" });
+  load(hudSrc, "renderHud", env)({ ...basePayload });
   assert.strictEqual(appended, 0, "子 frame 不该画角标");
 });
 
-it("文件达全屏的 iframe 里要画（否则真全屏时看不见）", () => {
+it("真全屏的 iframe 里要画（否则全屏时看不见）", () => {
   const env = makeEnv({ isTop: false, innerWidth: 1920, innerHeight: 1080 });
   let appended = 0;
   env.documentElement.appendChild = function (c) { appended += 1; this.children.push(c); };
-  const run = new vm.Script(`(function(){ ${hudSrc}; return renderHud; })()`);
-  const renderHud = run.runInContext(vm.createContext(env.ctx));
-  renderHud({ usedMs: 0, leftMs: 3600000, quotaMs: 3600000,
-              usedText: "已玩 00:00", leftText: "剩 60:00", position: "right" });
-  assert.strictEqual(appended, 1, "全屏的 iframe 里应该画角标");
+  load(hudSrc, "renderHud", env)({ ...basePayload });
+  assert.strictEqual(appended, 1, "全屏 iframe 里应该画角标");
 });
 
-it("showGuardNotice 能跑并且带出提示文字", () => {
+it("开始提示能跑、带出文案、位置与缩放生效", () => {
   const env = makeEnv();
-  const run = new vm.Script(`(function(){ ${noticeSrc}; return showGuardNotice; })()`);
-  const showGuardNotice = run.runInContext(vm.createContext(env.ctx));
-  showGuardNotice({
+  load(noticeSrc, "showGuardNotice", env)({
     title: "健康游戏保护已启动",
     text: "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能",
     sub: "本次已玩 00:00:00 · 今日剩余 00:59:58",
     holdMs: 8000,
+    pos: "top",
+    scale: 1.25,
   });
   const box = env.documentElement.children[0];
   assert.ok(box, "没有生成提示节点");
   assert.ok(box.innerHTML.includes("未成年"), box.innerHTML);
-  assert.ok(box.innerHTML.includes("健康游戏保护"), box.innerHTML);
+  assert.ok(box.style.cssText.includes("top:9%"), box.style.cssText);
+  assert.ok(box.style.cssText.includes("scale(1.25)"), box.style.cssText);
 });
 
 let failed = 0;

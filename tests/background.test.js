@@ -197,24 +197,44 @@ async function it(name, fn) {
     const list = huds(env);
     assert.strictEqual(list.length, 1, "应注入一次 HUD");
     const payload = list[0].args[0];
-    assert.strictEqual(payload.position, "right");
+    assert.strictEqual(payload.corner, "tr", "默认应该是右上角");
+    assert.strictEqual(payload.scale, 1);
     assert.ok(payload.usedMs >= 12 * 60000, "已玩时长不对：" + payload.usedMs);
     assert.ok(payload.leftMs > 47 * 60000 && payload.leftMs <= 48 * 60000,
               "剩余时长不对：" + payload.leftMs);
     assert.strictEqual(payload.quotaMs, 60 * 60000);
-    assert.ok(/^已玩 \d\d:\d\d$/.test(payload.usedText), "已玩文本不对：" + payload.usedText);
-    assert.ok(/^剩 \d\d:\d\d$/.test(payload.leftText), "剩余文本不对：" + payload.leftText);
     assert.strictEqual(env.calls.inject.filter((c) => c.func.name === "toastInPage").length, 0,
                        "不该再有定时弹窗");
   });
 
-  await it("页面显示位置可切到左上角", async () => {
+  await it("角标位置可切到左上角、大小可缩放", async () => {
     const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
     await flush();
-    env.store["sg.rules"].hudPosition = "left";
+    env.store["sg.rules"].hudCorner = "tl";
+    env.store["sg.rules"].hudScale = 1.4;
     env.calls.inject.length = 0;
     env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
-    assert.strictEqual(huds(env)[0].args[0].position, "left");
+    const payload = huds(env)[0].args[0];
+    assert.strictEqual(payload.corner, "tl");
+    assert.strictEqual(payload.scale, 1.4);
+  });
+
+  await it("开始提示的位置/大小/时长可配置", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].noticePos = "top";
+    env.store["sg.rules"].noticeScale = 1.25;
+    env.store["sg.rules"].noticeSeconds = 15;
+    // 重新开始一个会话才会触发开场提示
+    env.store["sg.state"].current = null;
+    env.calls.inject.length = 0;
+    env.setNow(env.nowMs + 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const notice = env.calls.inject.filter((c) => c.func && c.func.name === "showGuardNotice")[0];
+    assert.ok(notice, "没有弹开场提示");
+    assert.strictEqual(notice.args[0].pos, "top");
+    assert.strictEqual(notice.args[0].scale, 1.25);
+    assert.strictEqual(notice.args[0].holdMs, 15000);
   });
 
   await it("关掉页面显示后不注入", async () => {

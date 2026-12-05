@@ -235,11 +235,18 @@
     }
 
     $("f-hud").checked = rules.hudEnabled !== false;
-    $("f-hud-pos").value = rules.hudPosition === "left" ? "left" : "right";
     $("f-notice").checked = rules.noticeEnabled !== false;
     $("f-notice-sec").value = rules.noticeSeconds || 8;
     $("f-notice-text").value = rules.noticeText
       || "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能";
+    $("f-hud-scale").value = Math.round((Number(rules.hudScale) || 1) * 100);
+    $("f-notice-scale").value = Math.round((Number(rules.noticeScale) || 1) * 100);
+    $("f-notice-pos").value = rules.noticePos || "center";
+    previewCorner = rules.hudCorner || "tr";
+    previewHudScale = Number(rules.hudScale) || 1;
+    previewNoticeScale = Number(rules.noticeScale) || 1;
+    layoutHudMock();
+    layoutNoticeMock();
 
     const log = $("rec-log");
     log.textContent = "";
@@ -262,13 +269,103 @@
     }
   }
 
+  // ---------- 显示设置：预览 / 拖动 / 缩放 ----------
+  const CORNER_LABEL = { tl: "左上角", tr: "右上角", bl: "左下角", br: "右下角" };
+  let previewCorner = "tr";
+  let previewHudScale = 1;
+  let previewNoticeScale = 1;
+
+  function layoutHudMock() {
+    const el = $("pv-hud");
+    if (!el) return;
+    el.style.left = previewCorner.charAt(1) === "l" ? "14px" : "auto";
+    el.style.right = previewCorner.charAt(1) === "r" ? "14px" : "auto";
+    el.style.top = previewCorner.charAt(0) === "t" ? "14px" : "auto";
+    el.style.bottom = previewCorner.charAt(0) === "b" ? "14px" : "auto";
+    el.style.transformOrigin =
+      (previewCorner.charAt(0) === "t" ? "top" : "bottom") + " " +
+      (previewCorner.charAt(1) === "l" ? "left" : "right");
+    el.style.transform = "scale(" + previewHudScale + ")";
+    el.style.display = $("f-hud").checked ? "block" : "none";
+    $("v-hud-corner").textContent = CORNER_LABEL[previewCorner] || "右上角";
+    $("v-hud-scale").textContent = Math.round(previewHudScale * 100) + "%";
+  }
+
+  function layoutNoticeMock() {
+    const el = $("pv-notice");
+    if (!el) return;
+    const pos = $("f-notice-pos").value;
+    el.style.top = pos === "top" ? "9%" : pos === "bottom" ? "auto" : "50%";
+    el.style.bottom = pos === "bottom" ? "9%" : "auto";
+    el.style.transformOrigin = pos === "top" ? "top center" : pos === "bottom" ? "bottom center" : "center center";
+    const dy = pos === "top" ? "0" : pos === "bottom" ? "0" : "-50%";
+    el.style.transform = "translate(-50%, " + dy + ") scale(" + previewNoticeScale + ")";
+    $("v-notice-scale").textContent = Math.round(previewNoticeScale * 100) + "%";
+  }
+
+  // 在预览框里拖动角标，松手吸附到最近的角
+  (function enableDrag() {
+    const box = $("preview");
+    const hud = $("pv-hud");
+    if (!box || !hud) return;
+    let dragging = false;
+
+    hud.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      hud.classList.add("dragging");
+      hud.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+
+    hud.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const r = box.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      hud.style.left = Math.max(0, Math.min(r.width - 60, x - 40)) + "px";
+      hud.style.top = Math.max(0, Math.min(r.height - 30, y - 16)) + "px";
+      hud.style.right = "auto";
+      hud.style.bottom = "auto";
+    });
+
+    hud.addEventListener("pointerup", (e) => {
+      if (!dragging) return;
+      dragging = false;
+      hud.classList.remove("dragging");
+      const r = box.getBoundingClientRect();
+      const cx = e.clientX - r.left;
+      const cy = e.clientY - r.top;
+      previewCorner = (cy < r.height / 2 ? "t" : "b") + (cx < r.width / 2 ? "l" : "r");
+      layoutHudMock();
+    });
+  })();
+
+  $("f-hud").addEventListener("change", layoutHudMock);
+  $("f-hud-scale").addEventListener("input", () => {
+    previewHudScale = Number($("f-hud-scale").value) / 100;
+    layoutHudMock();
+  });
+  $("f-notice-scale").addEventListener("input", () => {
+    previewNoticeScale = Number($("f-notice-scale").value) / 100;
+    layoutNoticeMock();
+  });
+  $("f-notice-pos").addEventListener("change", layoutNoticeMock);
+  $("preview-notice").addEventListener("click", () => {
+    const el = $("pv-notice");
+    el.hidden = false;
+    setTimeout(() => { el.hidden = true; }, 3000);
+  });
+
   $("save-hud").addEventListener("click", async () => {
     setMsg($("hud-msg"), "保存中…");
     const result = await SG.STORE.saveRules({
       ...rules,
       hudEnabled: $("f-hud").checked,
-      hudPosition: $("f-hud-pos").value === "left" ? "left" : "right",
+      hudCorner: previewCorner,
+      hudScale: previewHudScale,
       noticeEnabled: $("f-notice").checked,
+      noticePos: $("f-notice-pos").value,
+      noticeScale: previewNoticeScale,
       noticeSeconds: Number($("f-notice-sec").value) || 8,
       noticeText: $("f-notice-text").value.trim(),
     });
@@ -277,9 +374,9 @@
     setMsg($("hud-msg"),
       result.errors.length
         ? "已保存，但有修正：" + result.errors.join("；")
-        : (rules.hudEnabled
-            ? "已保存：在游戏页" + (rules.hudPosition === "left" ? "左上角" : "右上角") + "常驻显示。"
-            : "已保存：不显示。"),
+        : "已保存：角标在" + (CORNER_LABEL[rules.hudCorner] || "右上角")
+          + "，大小 " + Math.round((rules.hudScale || 1) * 100) + "%"
+          + (rules.hudEnabled ? "" : "（已关闭）") + "。",
       result.errors.length ? "err" : "ok");
   });
 
