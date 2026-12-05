@@ -31,6 +31,24 @@ reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v SoftwareGuard
 echo Starting guard...
 schtasks /run /tn "SoftwareGuard" >nul
 
+rem ---- 顺带准备浏览器插件 ----
+if exist "extension\manifest.json" (
+  echo.
+  echo Preparing browser extension...
+  set EXTDIR=%DEST%\browser-extension
+  if not exist "%EXTDIR%" mkdir "%EXTDIR%"
+  xcopy "extension\*" "%EXTDIR%\" /E /I /Y /Q >nul
+  echo %EXTDIR%| clip
+  echo   Extension copied to: %EXTDIR%
+  echo   The folder path was copied to your clipboard.
+  echo.
+  echo   To finish, in Edge do this once:
+  echo     1^) open  edge://extensions
+  echo     2^) turn on  Developer mode
+  echo     3^) click  Load unpacked
+  echo     4^) press Ctrl+V in the folder box, then OK
+)
+
 echo.
 echo Done. The guard now runs elevated at every logon.
 echo   - Settings / pause / quit require the parent password.
