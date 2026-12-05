@@ -23,7 +23,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.5")]
+[assembly: System.Reflection.AssemblyVersion("1.7.6")]
 
 namespace SoftwareGuard
 {
@@ -98,6 +98,8 @@ namespace SoftwareGuard
         public int BridgePort { get; set; }
         public string BridgeToken { get; set; }      // 配对码
         public bool ExtensionEnabled { get; set; }   // 是否允许浏览器插件生效
+        public bool SoundEnabled { get; set; }       // 全屏看不到角标时改用声音提醒
+        public int SoundWarnMinutes { get; set; }    // 剩余多少分钟时响一声
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -132,6 +134,8 @@ namespace SoftwareGuard
             BridgePort = 17866;
             BridgeToken = MakeToken();
             ExtensionEnabled = true;
+            SoundEnabled = true;
+            SoundWarnMinutes = 5;
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -206,6 +210,7 @@ namespace SoftwareGuard
             if (QuotaMode != "daily" && QuotaMode != "weekly") QuotaMode = "daily";
             WeeklyMinutes = Math.Max(0, Math.Min(10080, WeeklyMinutes));
             BridgePort = Math.Max(1024, Math.Min(65000, BridgePort == 0 ? 17866 : BridgePort));
+            SoundWarnMinutes = Math.Max(1, Math.Min(60, SoundWarnMinutes));
             if (string.IsNullOrWhiteSpace(BridgeToken)) BridgeToken = MakeToken();
             if (BridgeToken.Length > 16) BridgeToken = BridgeToken.Substring(0, 16);
             if (AlertHeading == null) AlertHeading = d2.AlertHeading;
@@ -339,6 +344,52 @@ namespace SoftwareGuard
 
         [DllImport("user32.dll")]
         public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MONITORINFO
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+        }
+
+        /// 前台窗口是否占满整个显示器（= 全屏，不管独占还是无边框）
+        public static bool ForegroundIsFullscreen()
+        {
+            try
+            {
+                var h = GetForegroundWindow();
+                if (h == IntPtr.Zero) return false;
+                RECT wr;
+                if (!GetWindowRect(h, out wr)) return false;
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(MonitorFromWindow(h, 2 /*MONITOR_DEFAULTTONEAREST*/), ref mi)) return false;
+                var full = wr.Left <= mi.rcMonitor.Left && wr.Top <= mi.rcMonitor.Top
+                        && wr.Right >= mi.rcMonitor.Right && wr.Bottom >= mi.rcMonitor.Bottom;
+                if (!full) return false;
+                const int GWL_STYLE = -16;
+                const int WS_CAPTION = 0x00C00000;
+                var style = GetWindowLong(h, GWL_STYLE);
+                return (style & WS_CAPTION) == 0;      // 没有标题栏才算"真全屏"
+            }
+            catch { return false; }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct LASTINPUTINFO
@@ -675,6 +726,9 @@ namespace SoftwareGuard
         private readonly System.Threading.SynchronizationContext _sync;
         private bool _playing;
         private DateTime _lastPlayAt = DateTime.MinValue;
+        private bool _warnedNear;
+        private bool _warnedLast;
+        private bool _fsLogged;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
         private DateTime _pausedUntil = DateTime.MinValue;
@@ -1114,13 +1168,43 @@ namespace SoftwareGuard
             var fg = ForegroundExe();
             var isPlaying = targets.Contains(fg);
 
-            UpdateHud(isPlaying);
+            var fullscreen = isPlaying && Native.ForegroundIsFullscreen();
+            UpdateHud(isPlaying && !fullscreen);
+
+            if (isPlaying && fullscreen && _cfg.SoundEnabled)
+            {
+                if (!_fsLogged)
+                {
+                    _fsLogged = true;
+                    AppendLog("目标程序全屏中：角标无法覆盖，改用声音提醒");
+                }
+                var leftMin = RemainingMs() / 60000.0;
+                if (!_warnedNear && leftMin <= _cfg.SoundWarnMinutes && leftMin > 1)
+                {
+                    _warnedNear = true;
+                    PlayChime(2);
+                    AppendLog("全屏提醒：剩余约 " + Math.Round(leftMin) + " 分钟");
+                }
+                if (!_warnedLast && leftMin <= 1)
+                {
+                    _warnedLast = true;
+                    PlayChime(3);
+                    AppendLog("全屏提醒：剩余不足 1 分钟");
+                }
+            }
+            else if (!fullscreen)
+            {
+                _fsLogged = false;
+            }
 
             if (isPlaying)
             {
                 if (!_playing)
                 {
                     _playing = true;
+                    _warnedNear = false;
+                    _warnedLast = false;
+                    _fsLogged = false;
                     ShowStartNotice();
                 }
                 _lastPlayAt = now;
@@ -1254,6 +1338,20 @@ namespace SoftwareGuard
                 _notice.FormClosed += (s2, e2) => { _notice = null; };
                 _notice.Show();
                 AppendLog("开始提示已显示（" + _cfg.StartNoticeSeconds + " 秒）");
+            }
+            catch { }
+        }
+
+        /// 全屏下看不见角标，用系统提示音代替（次数越多越紧急）
+        private static void PlayChime(int times)
+        {
+            try
+            {
+                for (var i = 0; i < times; i++)
+                {
+                    System.Media.SystemSounds.Exclamation.Play();
+                    System.Threading.Thread.Sleep(700);
+                }
             }
             catch { }
         }
@@ -1751,6 +1849,8 @@ namespace SoftwareGuard
         private TextBox _tokenBox;
         private CheckBox _extOn;
         private Label _bridgeState;
+        private CheckBox _soundOn;
+        private NumericUpDown _soundMin;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
@@ -1941,6 +2041,13 @@ namespace SoftwareGuard
                     Text = "角标只在被控程序处于前台时出现，鼠标可以穿透，不挡操作。",
                     Left = 20, Top = 258, Width = 480, Height = 22, ForeColor = Color.DimGray,
                 },
+                _soundOn = new CheckBox
+                {
+                    Text = "游戏全屏（看不到角标）时改用声音提醒", Left = 20, Top = 292, Width = 320, Height = 24, Checked = true,
+                },
+                new Label { Text = "剩余", Left = 40, Top = 324, Width = 40, Height = 20, AutoSize = false, ForeColor = Theme.Ink },
+                _soundMin = new NumericUpDown { Left = 82, Top = 322, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
+                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 324, Width = 320, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
             });
             AddPage("到时行为", page3);
 
@@ -2255,6 +2362,8 @@ namespace SoftwareGuard
             _bridgePort.Value = _cfg.BridgePort;
             _tokenBox.Text = _cfg.BridgeToken;
             _extOn.Checked = _cfg.ExtensionEnabled;
+            _soundOn.Checked = _cfg.SoundEnabled;
+            _soundMin.Value = _cfg.SoundWarnMinutes;
             SyncQuotaMode();
             _bridgePort.Enabled = _bridgeOn.Checked;
             _tokenBox.Enabled = _bridgeOn.Checked;
@@ -2326,6 +2435,8 @@ namespace SoftwareGuard
             cfg.BridgePort = (int)_bridgePort.Value;
             cfg.BridgeToken = _tokenBox.Text.Trim();
             cfg.ExtensionEnabled = _extOn.Checked;
+            cfg.SoundEnabled = _soundOn.Checked;
+            cfg.SoundWarnMinutes = (int)_soundMin.Value;
             cfg.WarnSeconds = (int)_warn.Value;
             cfg.GraceSeconds = (int)_grace.Value;
             cfg.KillProcess = _kill.Checked;
