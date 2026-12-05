@@ -62,6 +62,15 @@ function mergeFrames(results) {
     pointer_lock: false,
     no_scroll: Boolean(top && top.result && top.result.no_scroll),
     frames: frames.length,
+    video_ratio: 0,
+    video_playing: false,
+    gamepad: false,
+    input_key_rate: 0,
+    input_touch_rate: 0,
+    keyboard_lock: false,
+    rtc_in_kbps: 0,
+    rtc_out_kbps: 0,
+    rtc_out_video: false,
   };
   let seen = false;
   for (const frame of frames) {
@@ -72,6 +81,16 @@ function mergeFrames(results) {
     merged.fps = Math.max(merged.fps, Number(x.fps) || 0);
     merged.webgl = merged.webgl || Boolean(x.webgl);
     merged.pointer_lock = merged.pointer_lock || Boolean(x.pointer_lock);
+    // 串流 / 输入信号：取各 frame 里最活跃的那个
+    merged.video_ratio = Math.max(merged.video_ratio, Number(x.video_ratio) || 0);
+    merged.video_playing = merged.video_playing || Boolean(x.video_playing);
+    merged.gamepad = merged.gamepad || Boolean(x.gamepad);
+    merged.input_key_rate = Math.max(merged.input_key_rate, Number(x.input_key_rate) || 0);
+    merged.input_touch_rate = Math.max(merged.input_touch_rate, Number(x.input_touch_rate) || 0);
+    merged.keyboard_lock = merged.keyboard_lock || Boolean(x.keyboard_lock);
+    merged.rtc_in_kbps = Math.max(merged.rtc_in_kbps, Number(x.rtc_in_kbps) || 0);
+    merged.rtc_out_kbps = Math.max(merged.rtc_out_kbps, Number(x.rtc_out_kbps) || 0);
+    merged.rtc_out_video = merged.rtc_out_video || Boolean(x.rtc_out_video);
     for (const name of x.engines || []) {
       if (!merged.engines.includes(name)) merged.engines.push(name);
     }

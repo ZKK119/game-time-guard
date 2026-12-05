@@ -107,6 +107,62 @@ it("prejudge：陌生站点返回 null（必须采样）", () => {
   assert.strictEqual(v, null);
 });
 
+// ---------- 云游戏 / 串流 ----------
+const STREAM_BASE = { canvas_ratio: 0, fps: 0, engines: [], webgl: false,
+                      pointer_lock: false, no_scroll: false };
+
+it("云游戏：入站视频流、无上行 → 判为游戏（没有 canvas 也能抓）", () => {
+  const v = JUDGE.judge({ url: "https://cloud.example/play", title: "Cloud Play", rules: rules(),
+    features: { ...STREAM_BASE, rtc_in_kbps: 3000, rtc_out_video: false } });
+  assert.strictEqual(v.game, true, "应判为游戏，实际 score=" + v.score);
+  assert.ok(v.hits.includes("stream:rtc"), JSON.stringify(v.hits));
+});
+
+it("视频会议：有上行视频 → 不判游戏", () => {
+  const v = JUDGE.judge({ url: "https://meet.example/room", title: "Meeting", rules: rules(),
+    features: { ...STREAM_BASE, rtc_in_kbps: 3000, rtc_out_kbps: 1500, rtc_out_video: true } });
+  assert.strictEqual(v.game, false, "视频会议被误判，score=" + v.score);
+});
+
+it("全屏视频 + 高频键盘 → 判为游戏/串流", () => {
+  const v = JUDGE.judge({ url: "https://stream.example/watch", title: "Play", rules: rules(),
+    features: { ...STREAM_BASE, video_ratio: 0.95, video_playing: true, input_key_rate: 3 } });
+  assert.strictEqual(v.game, true, "应判为游戏，score=" + v.score);
+  assert.ok(v.hits.includes("stream:video+input"));
+});
+
+it("B 站全屏看视频（低按键频率、无手柄）→ 不判游戏", () => {
+  const v = JUDGE.judge({ url: "https://www.bilibili.com/video/BV1", title: "视频", rules: rules(),
+    features: { ...STREAM_BASE, video_ratio: 1, video_playing: true, input_key_rate: 0.2 } });
+  assert.strictEqual(v.game, false, "视频站被误判，score=" + v.score);
+});
+
+it("全屏视频 + 手柄 → 判为游戏", () => {
+  const v = JUDGE.judge({ url: "https://stream.example/play", title: "Play", rules: rules(),
+    features: { ...STREAM_BASE, video_ratio: 0.9, video_playing: true, gamepad: true } });
+  assert.strictEqual(v.game, true, "score=" + v.score);
+});
+
+it("只调用 keyboard.lock（悬疑视频站）→ 分数不够，不判游戏", () => {
+  const v = JUDGE.judge({ url: "https://video.example/", title: "Video", rules: rules(),
+    features: { ...STREAM_BASE, keyboard_lock: true } });
+  assert.strictEqual(v.game, false, "单独 keyboard_lock 不该判定，score=" + v.score);
+  assert.ok(v.score > 0, "应该有加分");
+});
+
+it("键盘锁 + 全屏视频 + 输入 → 高分判为游戏", () => {
+  const v = JUDGE.judge({ url: "https://cloud.example/play", title: "Play", rules: rules(),
+    features: { ...STREAM_BASE, video_ratio: 0.92, video_playing: true,
+                input_key_rate: 2, keyboard_lock: true } });
+  assert.strictEqual(v.game, true, "score=" + v.score);
+});
+
+it("低码率（<1Mbps）的入站流不算云游戏", () => {
+  const v = JUDGE.judge({ url: "https://meet.example/", title: "Meeting", rules: rules(),
+    features: { ...STREAM_BASE, rtc_in_kbps: 300, rtc_out_video: false } });
+  assert.strictEqual(v.game, false, "score=" + v.score);
+});
+
 let failed = 0;
 for (const [ok, name, msg] of results) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

@@ -54,6 +54,26 @@
       score += Number(w.no_scroll || 0);
       hits.push("no_scroll");
     }
+
+    // ---- 云游戏 / 串流：没有 canvas、没有 WebGL，靠「视频流 + 输入」判断 ----
+    const inKbps = Number(features.rtc_in_kbps || 0);
+    const outVideo = Boolean(features.rtc_out_video);
+    const videoRatio = Number(features.video_ratio || 0);
+    const inputActive = Number(features.input_key_rate || 0) >= 1.5
+      || Number(features.input_touch_rate || 0) >= 2
+      || Boolean(features.gamepad)
+      || Boolean(features.pointer_lock);
+    if (inKbps >= 1000 && !outVideo) {
+      score += Number(w.stream_rtc || 0);
+      hits.push("stream:rtc");
+    } else if (videoRatio >= 0.7 && features.video_playing && inputActive) {
+      score += Number(w.stream_video || 0);
+      hits.push("stream:video+input");
+    }
+    if (features.keyboard_lock) {
+      score += Number(w.keyboard_lock || 0);
+      hits.push("keyboard_lock");
+    }
     return { score, hits };
   }
 

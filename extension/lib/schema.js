@@ -49,6 +49,9 @@
     webgl: 20,
     pointer_lock: 20,
     no_scroll: 10,
+    stream_rtc: 50,          // 入站视频流 + 无上行视频（云游戏铁证）
+    stream_video: 40,        // 全屏视频 + 键盘/手柄/指针锁
+    keyboard_lock: 25,       // 调用了 keyboard.lock
   };
 
   function defaultRules() {
