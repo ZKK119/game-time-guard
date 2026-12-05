@@ -10,7 +10,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
                    tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {
   const store = {};
   const calls = { update: [], badge: [], remove: [], inject: [] };
-  const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [] };
+  const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [] };
   let activeTab = tab;
 
   const chrome = {
@@ -39,6 +39,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
       remove: (id) => calls.remove.push(id),
       onActivated: { addListener: (f) => listeners.activated.push(f) },
       onUpdated: { addListener: (f) => listeners.updated.push(f) },
+      onRemoved: { addListener: (f) => listeners.removed.push(f) },
     },
     scripting: {
       executeScript: async (opts) => { calls.inject.push(opts); return [{ result: null }]; },
@@ -213,6 +214,57 @@ async function it(name, fn) {
     env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
     assert.strictEqual(env.calls.inject.filter((c) => c.func && c.func.name === "toastInPage").length, 0,
                        "20 分钟档不该在 10 分钟时提醒");
+  });
+
+  await it("名单里的站点不注入采样脚本（省 CPU）", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();                                   // 启动 tick
+    env.calls.inject.length = 0;
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(env.calls.inject.length, 0, "4399 在名单里，不该注入脚本");
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain === "www.4399.com", "没有会话");
+  });
+
+  await it("陌生站点只采样一次，之后复用缓存", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      tab: { id: 3, url: "https://example.org/", title: "示例页" },
+    });
+    await flush();
+    const first = env.calls.inject.length;
+    assert.strictEqual(first, 1, "启动时采一次");
+    env.setNow(env.nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    env.setNow(env.nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(env.calls.inject.length, 1, "30 秒后不该重复采样");
+  });
+
+  await it("浏览非游戏页时不写存储（几乎零 IO）", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      tab: { id: 4, url: "https://docs.python.org/3/", title: "Python 文档" },
+    });
+    await flush();
+    let writes = 0;
+    const rawSet = env.ctx.chrome.storage.local.set;
+    env.ctx.chrome.storage.local.set = async (obj) => { writes += 1; return rawSet(obj); };
+    env.setNow(env.nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    env.setNow(env.nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(writes, 0, "没有会话变化不该写盘，实际写了 " + writes + " 次");
+  });
+
+  await it("事件触发的 tick 有 2 秒节流", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    const before = env.calls.inject.length;
+    env.listeners.updated[0](1, { status: "complete" }); await flush();
+    env.listeners.updated[0](1, { status: "complete" }); await flush();   // 同一时刻，应被节流
+    const after = env.calls.inject.length;
+    assert.ok(after - before <= 1, "节流失效，注入了 " + (after - before) + " 次");
   });
 
   let failed = 0;

@@ -89,6 +89,24 @@ it("域名归一化：大写/端口/路径都能匹配", () => {
   assert.strictEqual(v.host, "www.4399.com");
 });
 
+it("prejudge：名单命中直接定论（不需要采样）", () => {
+  const v = JUDGE.prejudge({ url: "https://www.4399.com/game", title: "", rules: rules() });
+  assert.ok(v, "应该直接返回结论");
+  assert.strictEqual(v.game, true);
+  assert.strictEqual(v.reason, "domain");
+});
+
+it("prejudge：白名单直接定论", () => {
+  const v = JUDGE.prejudge({ url: "https://school.example/", title: "小游戏", rules: rules({ allowDomains: ["example"] }) });
+  assert.ok(v);
+  assert.strictEqual(v.reason, "allow");
+});
+
+it("prejudge：陌生站点返回 null（必须采样）", () => {
+  const v = JUDGE.prejudge({ url: "https://unknown-site.test/", title: "首页", rules: rules() });
+  assert.strictEqual(v, null);
+});
+
 let failed = 0;
 for (const [ok, name, msg] of results) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

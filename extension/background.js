@@ -7,7 +7,7 @@ importScripts(
 );
 
 const TICK_ALARM = "sg-tick";
-const PROBE_TTL_MS = 6000;
+const PROBE_TTL_MS = 300000;   // 同一页面 5 分钟内不重复采样（省 CPU）
 const BLOCK_PAGE = "pages/block.html";
 const probeCache = new Map();      // tabId -> { url, at, features }
 
@@ -44,12 +44,17 @@ async function idleActive() {
   }
 }
 
+function probeKey(tab) {
+  // 标题也是键的一部分：单页应用换路由时标题通常会变，从而重新采样
+  return `${tab.id}|${tab.url}|${String(tab.title || "").slice(0, 80)}`;
+}
+
 async function probe(tab) {
   const now = Date.now();
-  const cached = probeCache.get(tab.id);
-  if (cached && cached.url === tab.url && now - cached.at < PROBE_TTL_MS) {
-    return cached.features;
-  }
+  const key = probeKey(tab);
+  const cached = probeCache.get(key);
+  if (cached && now - cached.at < PROBE_TTL_MS) return cached.features;
+  if (probeCache.size > 40) probeCache.clear();      // 防无限增长
   try {
     const [res] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
@@ -57,7 +62,7 @@ async function probe(tab) {
       func: self.studyGuardProbe,
     });
     const features = res ? res.result : null;
-    probeCache.set(tab.id, { url: tab.url, at: now, features });
+    probeCache.set(key, { at: now, features });
     return features;
   } catch (_) {
     return null;
@@ -167,29 +172,47 @@ async function tick() {
   }
 }
 
+let lastBeatAt = 0;
+
 async function tickOnce() {
   const now = Date.now();
-  try { chrome.storage.local.set({ swTickAt: now }); } catch (_) {}
+  // 心跳只用于诊断，最多 2 分钟写一次（每次写盘都是一次磁盘 IO）
+  if (now - lastBeatAt > 120000) {
+    lastBeatAt = now;
+    try { chrome.storage.local.set({ swTickAt: now }); } catch (_) {}
+  }
   const rules = await SG.STORE.getRules();
   let st = (await SG.STORE.getState()) || SG.SCHEMA.createState(now);
-  st = SG.TIMER.recover(st, now).state;
+  const recovered = SG.TIMER.recover(st, now);
+  st = recovered.state;
+  const rolled = Boolean(recovered.anomaly);
 
   const tab = await activeTab();
   if (!tab) {
     st.lastTickAt = now;
-    await flushSessions(st, now);
-    await SG.STORE.saveState(st);
+    if (rolled) {
+      await flushSessions(st, now);
+      await SG.STORE.saveState(st);
+    }
     return;
   }
 
-  const features = await probe(tab);
-  const verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
+  // 先用 URL/标题判：命中名单或关键词就不用往页面里注入脚本（省 CPU）
+  let verdict = SG.JUDGE.prejudge({ url: tab.url, title: tab.title, rules });
+  if (!verdict) {
+    const features = await probe(tab);
+    verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
+  }
 
   if (!verdict.game) {
-    SG.TIMER.closeSession(st, now, "leave");
+    const closed = SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
-    await flushSessions(st, now);
-    await SG.STORE.saveState(st);
+    // 只在这几种情况下写盘：刚关掉一个会话 / 跨天 / 状态本身过期
+    // 普通浏览（文档、新闻）时既不注入脚本也不写存储
+    if (closed || rolled) {
+      await flushSessions(st, now);
+      await SG.STORE.saveState(st);
+    }
     setBadge(SG.POLICY.totalQuotaMs(rules, st) - (st.usedMs || 0));
     return;
   }
@@ -239,9 +262,24 @@ chrome.runtime.onStartup.addListener(boot);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm && alarm.name === TICK_ALARM) tick();
 });
-chrome.tabs.onActivated.addListener(() => tick());
+// 事件触发的 tick 做节流：连续切标签/连续导航不重复跑（probe 本身还有 5 分钟缓存）
+const EVENT_MIN_GAP_MS = 2000;
+let lastEventTickAt = 0;
+function eventTick() {
+  const now = Date.now();
+  if (now - lastEventTickAt < EVENT_MIN_GAP_MS) return;
+  lastEventTickAt = now;
+  tick();
+}
+
+chrome.tabs.onActivated.addListener(() => eventTick());
 chrome.tabs.onUpdated.addListener((_id, info) => {
-  if (info.status === "complete") tick();
+  if (info.status === "complete") eventTick();
+});
+chrome.tabs.onRemoved.addListener((tabId) => {
+  for (const key of Array.from(probeCache.keys())) {
+    if (key.startsWith(tabId + "|")) probeCache.delete(key);
+  }
 });
 
 boot();

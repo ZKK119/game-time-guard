@@ -58,9 +58,11 @@
   }
 
   /**
-   * @returns {{game:boolean, reason:string, score:number, hits:string[], host:string}}
+   * 只靠 URL/标题就能定论的情况（名单、关键词）。
+   * 返回 verdict 表示「已定，不用采特征」；返回 null 表示必须采特征。
+   * 这是省资源的关键：4399 这类在名单里的站点永远不需要往页面里注入脚本。
    */
-  function judge({ url, title = "", features = null, rules }) {
+  function prejudge({ url, title = "", rules }) {
     const host = hostOf(url);
     const base = { host, score: 0, hits: [] };
 
@@ -84,6 +86,17 @@
       return { ...base, game: true, reason: "title", score: 999,
                hits: ["title:" + keyword] };
     }
+    return null;
+  }
+
+  /**
+   * @returns {{game:boolean, reason:string, score:number, hits:string[], host:string}}
+   */
+  function judge({ url, title = "", features = null, rules }) {
+    const quick = prejudge({ url, title, rules });
+    if (quick) return quick;
+
+    const base = { host: hostOf(url), score: 0, hits: [] };
     if (features) {
       const { score, hits } = scoreFeatures(features, rules.weights);
       const threshold = Number(rules.threshold || 40);
@@ -94,5 +107,5 @@
     return { ...base, game: false, reason: "no-signal" };
   }
 
-  SG.JUDGE = { ENGINES, hostOf, hostMatches, matchAny, scoreFeatures, judge };
+  SG.JUDGE = { ENGINES, hostOf, hostMatches, matchAny, scoreFeatures, prejudge, judge };
 })();

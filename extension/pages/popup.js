@@ -39,7 +39,7 @@
       const boot = Number(data.swStartedAt || 0);
       const lastTick = Number(data.swTickAt || 0);
       swEl.textContent = boot
-        ? `后台启动 ${new Date(boot).toLocaleTimeString()} · 最近 tick ${lastTick ? new Date(lastTick).toLocaleTimeString() : "无"}`
+        ? `后台启动 ${new Date(boot).toLocaleTimeString()} · 最近判定 ${lastTick ? new Date(lastTick).toLocaleTimeString() : "无"}`
         : "后台启动：从未";
     }
 

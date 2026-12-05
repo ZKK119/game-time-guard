@@ -70,6 +70,15 @@
     const last = Number(state.lastTickAt || now);
     let delta = now - last;
     if (delta < 0) delta = 0;
+
+    // 还没有会话 = 刚开始玩：只开会话，不结算之前的时间
+    // （否则在文档页停留 30 秒后打开游戏，会把那 30 秒算成游戏时间）
+    if (!state.current) {
+      if (ctx.domain) startSession(state, now, ctx.domain);
+      state.lastTickAt = now;
+      return { state, delta: 0, anomaly };
+    }
+
     if (delta > MAX_GAP_MS) {
       anomaly = "gap";
       delta = 0;
@@ -84,12 +93,12 @@
     if (typeof limits.remainingMs === "number") {
       delta = Math.min(delta, Math.max(0, limits.remainingMs));
     }
-    if (ctx.domain) startSession(state, now, ctx.domain);
-    else if (state.current) state.current.domain = ctx.domain || state.current.domain;
+    // 这一段先记给「当前（旧的）会话」，再切换站点
     if (delta > 0) {
       state.usedMs = Number(state.usedMs || 0) + delta;
-      if (state.current) state.current.usedMs += delta;
+      state.current.usedMs += delta;
     }
+    if (ctx.domain) startSession(state, now, ctx.domain);
     state.lastTickAt = now;
     return { state, delta, anomaly };
   }
