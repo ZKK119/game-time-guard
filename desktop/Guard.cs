@@ -1318,7 +1318,12 @@ namespace SoftwareGuard
         private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
         private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
         private DataGridView _exGrid;
-        private TabControl _tabs;
+        private Panel _content;
+        private readonly List<Panel> _pages = new List<Panel>();
+        private readonly List<Button> _navs = new List<Button>();
+        private Panel _header;
+        private Panel _sidebar;
+        private Panel _footer;
         private Button _saveBtn;
         private Button _cancelBtn;
         private Button _addBtn;
@@ -1351,11 +1356,35 @@ namespace SoftwareGuard
 
         private void BuildLayout()
         {
-            _tabs = new TabControl { Dock = DockStyle.Fill };
-            Controls.Add(_tabs);
+            // ---- 头部标题条 ----
+            _header = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Theme.Card };
+            var titleLb = new Label
+            {
+                Text = "软件时长守护", Left = 22, Top = 18, AutoSize = true,
+                Font = Theme.Bold(12.5f), ForeColor = Theme.Ink,
+            };
+            var versionLb = new Label
+            {
+                Text = "v" + (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version.ToString(3)),
+                AutoSize = true, Font = Theme.Ui(8.5f), ForeColor = Theme.Muted,
+            };
+            var headLine = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Theme.Line };
+            _header.Controls.Add(titleLb);
+            _header.Controls.Add(versionLb);
+            _header.Controls.Add(headLine);
+            _header.Resize += (s2, e2) => versionLb.Left = _header.Width - versionLb.Width - 22;
+            versionLb.Left = 700;
+
+            // ---- 左侧导航 ----
+            _sidebar = new Panel { Dock = DockStyle.Left, Width = 158, BackColor = Theme.Bg };
+            _content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(18, 8, 18, 8) };
+
+            Controls.Add(_content);
+            Controls.Add(_sidebar);
+            Controls.Add(_header);
 
             // 1) 程序
-            var page1 = new TabPage("管控的程序");
+            var page1 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             var label = new Label
             {
                 Text = "只管控这里列出的程序；其他程序不受影响。",
@@ -1404,10 +1433,10 @@ namespace SoftwareGuard
             page1.Controls.Add(_grid);
             page1.Controls.Add(bar);
             page1.Controls.Add(label);
-            _tabs.TabPages.Add(page1);
+            AddPage("管控的程序", page1);
 
             // 2) 时间
-            var page2 = new TabPage("时间规则");
+            var page2 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             var quotaLabel = new Label { Text = "每日额度（分钟）", Left = 16, Top = 18, Width = 110 };
             _daily = new NumericUpDown { Left = 130, Top = 15, Width = 80, Minimum = 0, Maximum = 720 };
             var dayPanel = new Panel { Left = 10, Top = 50, Width = 520, Height = 300, AutoScroll = true };
@@ -1464,10 +1493,10 @@ namespace SoftwareGuard
             };
             page2.Controls.Add(_presetBtn);
             page2.Controls.AddRange(new Control[] { quotaLabel, _daily, dayPanel, hint });
-            _tabs.TabPages.Add(page2);
+            AddPage("时间规则", page2);
 
             // 3) 行为
-            var page3 = new TabPage("到时行为");
+            var page3 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             _warn = new NumericUpDown { Left = 190, Top = 20, Width = 70, Minimum = 5, Maximum = 300, Value = 30 };
             _grace = new NumericUpDown { Left = 190, Top = 56, Width = 70, Minimum = 0, Maximum = 300, Value = 15 };
             _kill = new CheckBox { Text = "宽限期结束后结束进程", Left = 20, Top = 96, Width = 260, Checked = true };
@@ -1490,10 +1519,10 @@ namespace SoftwareGuard
                     Left = 20, Top = 258, Width = 480, Height = 22, ForeColor = Color.DimGray,
                 },
             });
-            _tabs.TabPages.Add(page3);
+            AddPage("到时行为", page3);
 
             // 4) 例外日期
-            var page4 = new TabPage("例外日期");
+            var page4 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             var exTip = new Label
             {
                 Text = "某一天单独设定：取消「启用」= 这一天全天禁止；填了时段 = 这一天只在这个时段开放。"
@@ -1528,10 +1557,10 @@ namespace SoftwareGuard
             page4.Controls.Add(_exGrid);
             page4.Controls.Add(exBar);
             page4.Controls.Add(exTip);
-            _tabs.TabPages.Add(page4);
+            AddPage("例外日期", page4);
 
             // 5) 提示文案
-            var page5 = new TabPage("提示文案");
+            var page5 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
             var tip5 = new Label
             {
                 Text = "时间到时弹出的那块提示，文字都在这里改。"
@@ -1608,20 +1637,70 @@ namespace SoftwareGuard
                 closer.Start();
             };
 
-            _tabs.TabPages.Add(page5);
+            AddPage("提示文案", page5);
 
             // 底部按钮
-            var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48 };
-            _saveBtn = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30 };
-            _cancelBtn = new Button { Text = "取消", Left = 450, Top = 10, Width = 90, Height = 30, DialogResult = DialogResult.Cancel };
+            _footer = new Panel { Dock = DockStyle.Bottom, Height = 64, BackColor = Theme.Bg };
+            var footLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Line };
+            _footer.Controls.Add(footLine);
+            _saveBtn = new Button { Text = "保存", Left = 580, Top = 18, Width = 96, Height = 32 };
+            _cancelBtn = new Button { Text = "取消", Left = 686, Top = 18, Width = 76, Height = 32, DialogResult = DialogResult.Cancel };
             _saveBtn.Click += (s, e) =>
             {
                 if (!Collect()) return;
                 DialogResult = DialogResult.OK;
                 Close();
             };
-            bottom.Controls.AddRange(new Control[] { _saveBtn, _cancelBtn });
-            Controls.Add(bottom);
+            _footer.Controls.AddRange(new Control[] { _saveBtn, _cancelBtn });
+            Controls.Add(_footer);
+        }
+
+        /// 加一页到内容区，并在左侧导航里加一项
+        public List<Panel> Pages { get { return _pages; } }
+
+        private void AddPage(string title, Panel page)
+        {
+            page.Visible = false;
+            page.Dock = DockStyle.Fill;
+            _content.Controls.Add(page);
+            _pages.Add(page);
+
+            var nav = new Button
+            {
+                Text = title,
+                Left = 0, Top = 14 + _navs.Count * 46, Width = 158, Height = 44,
+                TextAlign = ContentAlignment.MiddleLeft,
+                FlatStyle = FlatStyle.Flat,
+                Padding = new Padding(22, 0, 0, 0),
+                BackColor = Theme.Bg,
+                ForeColor = Theme.Muted,
+                Font = Theme.Ui(9.5f),
+                Cursor = Cursors.Hand,
+            };
+            nav.FlatAppearance.BorderSize = 0;
+            nav.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 241, 249);
+            var index = _navs.Count;
+            nav.Click += (s2, e2) => SelectPage(index);
+            _sidebar.Controls.Add(nav);
+            _navs.Add(nav);
+        }
+
+        private void SelectPage(int index)
+        {
+            for (var i = 0; i < _pages.Count; i++)
+            {
+                var on = i == index;
+                _pages[i].Visible = on;
+                _navs[i].BackColor = on ? Theme.Card : Theme.Bg;
+                _navs[i].ForeColor = on ? Theme.Accent : Theme.Muted;
+                _navs[i].Font = on ? Theme.Bold(9.5f) : Theme.Ui(9.5f);
+            }
+        }
+
+        private void BuildNav()
+        {
+            // 导航项在 AddPage 时已加好，这里只做首次高亮
+            SelectPage(0);
         }
 
         private string PosValue()
@@ -1933,9 +2012,7 @@ namespace SoftwareGuard
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
-                    TabControl tabs = null;
-                    foreach (var c in f.Controls) if (c is TabControl) tabs = (TabControl)c;
-                    check("设置窗口构造成功且有 5 个页签", tabs != null && tabs.TabPages.Count == 5);
+                    check("设置窗口构造成功且有 5 个页面", f.Pages != null && f.Pages.Count == 5);
                 }
             }
             catch (Exception ex)
@@ -1997,27 +2074,10 @@ namespace SoftwareGuard
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
                     var bad = new List<string>();
-                    foreach (Control c1 in f.Controls)
+                    for (var pi = 0; pi < f.Pages.Count; pi++)
                     {
-                        var tabs2 = c1 as TabControl;
-                        if (tabs2 == null) continue;
-                        foreach (TabPage tp in tabs2.TabPages)
-                        {
-                            foreach (Control a in tp.Controls)
-                            {
-                                var la = a as Label;
-                                if (la == null) continue;
-                                foreach (Control b in tp.Controls)
-                                {
-                                    if (ReferenceEquals(a, b)) continue;
-                                    if (b is Label) continue;
-                                    bool xOverlap = a.Left < b.Right && b.Left < a.Right;
-                                    bool yOverlap = a.Top < b.Bottom && b.Top < a.Bottom;
-                                    if (xOverlap && yOverlap)
-                                        bad.Add(tp.Text + " / " + la.Text + " 压住 " + b.GetType().Name);
-                                }
-                            }
-                        }
+                        var tp = f.Pages[pi];
+                        foreach (var msg in OverlapCheck.Find(tp)) bad.Add("第" + (pi + 1) + "页 / " + msg);
                     }
                     sb.AppendLine((bad.Count == 0 ? "PASS  " : "FAIL  ") + "所有页签无控件重叠"
                                   + (bad.Count == 0 ? "" : "：" + string.Join("；", bad.ToArray())));
@@ -2080,12 +2140,11 @@ namespace SoftwareGuard
             using (var f = new SettingsForm(Config.CreateDefault(), "."))
             {
                 sb.AppendLine("FormAutoScaleMode=" + f.AutoScaleMode + " client=" + f.ClientSize);
-                foreach (Control page in f.Controls)
+                for (var pi = 0; pi < f.Pages.Count; pi++)
                 {
-                    if (!(page is TabControl)) continue;
-                    foreach (TabPage tab in ((TabControl)page).TabPages)
                     {
-                        sb.AppendLine("== " + tab.Text + " ==");
+                        var tab = f.Pages[pi];
+                        sb.AppendLine("== 第" + (pi + 1) + "页 ==");
                         foreach (Control c in tab.Controls)
                         {
                             var label = c as Label;
