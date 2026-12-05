@@ -113,6 +113,15 @@
         }
       }
     }
+    const noticeSeconds = src.noticeSeconds === undefined
+      ? base.noticeSeconds
+      : clampInt(src.noticeSeconds, 3, 30, base.noticeSeconds);
+    if (src.noticeSeconds !== undefined && noticeSeconds !== Number(src.noticeSeconds)) {
+      errors.push("noticeSeconds 超出 3–30，已修正");
+    }
+    const noticeText = String(src.noticeText === undefined ? base.noticeText : src.noticeText)
+      .trim().slice(0, 120) || base.noticeText;
+
     const hudPositionRaw = src.hudPosition === undefined ? base.hudPosition : src.hudPosition;
     const hudPosition = hudPositionRaw === "left" ? "left" : "right";
     if (src.hudPosition !== undefined && hudPosition !== src.hudPosition) {
@@ -140,6 +149,9 @@
         grants: Array.isArray(src.grants) ? src.grants : [],
         hudEnabled: src.hudEnabled === undefined ? base.hudEnabled : src.hudEnabled !== false,
         hudPosition,
+        noticeEnabled: src.noticeEnabled === undefined ? base.noticeEnabled : src.noticeEnabled !== false,
+        noticeSeconds,
+        noticeText,
         version: SCHEMA.version,
       },
     };

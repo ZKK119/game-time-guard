@@ -37,6 +37,7 @@
     "4399.com", "7k7k.com", "poki.com", "crazygames.com", "miniclip.com",
     "y8.com", "kongregate.com", "armorgames.com", "itch.io", "friv.com",
     "coolmathgames.com", "krunker.io", "slither.io", "agar.io", "diep.io",
+    "quenq.com", "emulatorgames.net", "retrogames.cc",
   ];
 
   const DEFAULT_KEYWORDS = ["4399小游戏", "7k7k小游戏", "小游戏 - ", "在线小游戏"];
@@ -65,6 +66,9 @@
       grants: [],
       hudEnabled: true,          // 玩游戏时在页面角落常驻显示「已玩 / 剩余」
       hudPosition: "right",      // right | left
+      noticeEnabled: true,       // 开始玩 / 时间用完时的大提示
+      noticeSeconds: 8,
+      noticeText: "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能",
     };
   }
 

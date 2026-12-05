@@ -49,24 +49,81 @@ function probeKey(tab) {
   return `${tab.id}|${tab.url}|${String(tab.title || "").slice(0, 80)}`;
 }
 
+/** 汇总各 frame 的采样结果：跨域 iframe 里的游戏靠这一步才能看到 */
+function mergeFrames(results) {
+  const frames = Array.isArray(results) ? results.filter(Boolean) : [];
+  if (!frames.length) return null;
+  const top = frames.find((f) => f.frameId === 0) || frames[0];
+  const merged = {
+    canvas_ratio: 0,
+    fps: 0,
+    engines: [],
+    webgl: false,
+    pointer_lock: false,
+    no_scroll: Boolean(top && top.result && top.result.no_scroll),
+    frames: frames.length,
+  };
+  let seen = false;
+  for (const frame of frames) {
+    const x = frame.result;
+    if (!x) continue;
+    seen = true;
+    merged.canvas_ratio = Math.max(merged.canvas_ratio, Number(x.canvas_ratio) || 0);
+    merged.fps = Math.max(merged.fps, Number(x.fps) || 0);
+    merged.webgl = merged.webgl || Boolean(x.webgl);
+    merged.pointer_lock = merged.pointer_lock || Boolean(x.pointer_lock);
+    for (const name of x.engines || []) {
+      if (!merged.engines.includes(name)) merged.engines.push(name);
+    }
+  }
+  return seen ? merged : null;
+}
+
 async function probe(tab) {
   const now = Date.now();
   const key = probeKey(tab);
   const cached = probeCache.get(key);
-  if (cached && now - cached.at < PROBE_TTL_MS) return cached.features;
+  if (cached && now - cached.at < (cached.ttl || PROBE_TTL_MS)) return cached.features;
   if (probeCache.size > 40) probeCache.clear();      // 防无限增长
+
+  let features = null;
   try {
-    const [res] = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
+    // allFrames：很多游戏站把游戏放在跨域 iframe 里（如 quenq.com → vc.quenq.com），
+    // 只看顶层页面会得到 0 分，永远认不出来
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: true },
       world: "MAIN",
       func: self.studyGuardProbe,
     });
-    const features = res ? res.result : null;
-    probeCache.set(key, { at: now, features });
-    return features;
+    features = mergeFrames(results);
   } catch (_) {
-    return null;
+    try {
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: "MAIN",
+        func: self.studyGuardProbe,
+      });
+      features = mergeFrames([res]);
+    } catch (_) {
+      features = null;
+    }
   }
+  // 缓存时长分级：
+  //  - 有明显游戏特征 → 5 分钟（省资源）
+  //  - 什么都没采到（注入失败/页面还在加载）→ 15 秒后重试
+  //  - 有 iframe 但还没特征 → 15 秒后重试（游戏可能正在 iframe 里加载）
+  //  - 没有 iframe 的普通页面 → 5 分钟（文字页不会突然变成游戏）
+  const signal = features && (
+    Number(features.canvas_ratio) > 0 ||
+    Number(features.fps) >= 30 ||
+    features.webgl ||
+    (features.engines || []).length > 0
+  );
+  let ttl = PROBE_TTL_MS;
+  if (!features) ttl = 15000;
+  else if (!signal) ttl = Number(features.iframes) > 0 ? 15000 : PROBE_TTL_MS;
+  probeCache.set(key, { at: now, features, ttl });
+  return features;
 }
 
 function setBadge(remainingMs) {
@@ -77,47 +134,80 @@ function setBadge(remainingMs) {
   } catch (_) {}
 }
 
-/** 在游戏页角落常驻显示「已玩 / 剩余」（每跳刷新，不弹窗、不挡操作） */
+/** 秒数格式化：47:26 / 1:05:09 */
+function clockText(ms) {
+  const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = total % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return h ? `${h}:${p(m)}:${p(sec)}` : `${p(m)}:${p(sec)}`;
+}
+
+/** 游戏页角落常驻显示：已玩 / 剩余，精确到秒，每跳刷新 */
 function renderHud(payload) {
   try {
+    const isTop = window.top === window;
+    if (!isTop) {
+      const sw = (window.screen && window.screen.width) || 0;
+      const sh = (window.screen && window.screen.height) || 0;
+      const looksFullscreen = Boolean(document.fullscreenElement) ||
+        (sw > 0 && sh > 0 && window.innerWidth >= sw - 2 && window.innerHeight >= sh - 2);
+      // 子 frame 平时不显示，避免同一页面出现两个角标；
+      // 但游戏用 iframe 真全屏时，只有这个 frame 是可见的，必须由它来显示
+      if (!looksFullscreen) return;
+    }
     const ID = "sg-hud";
     const host = document.fullscreenElement || document.documentElement;
     let el = document.getElementById(ID);
     if (!el) {
       el = document.createElement("div");
       el.id = ID;
-      el.style.cssText = "position:fixed;z-index:2147483647;display:flex;align-items:center;gap:8px;"
-        + "padding:7px 11px;border-radius:10px;background:rgba(17,24,39,.84);color:#fff;"
-        + "font:600 13px/1.45 system-ui,'Microsoft YaHei',sans-serif;pointer-events:none;"
-        + "box-shadow:0 4px 14px rgba(0,0,0,.28);white-space:nowrap;transition:opacity .3s";
-      el.innerHTML = '<span data-k="a"></span><span data-k="b"></span>'
-        + '<span style="width:52px;height:4px;background:rgba(255,255,255,.25);border-radius:2px;overflow:hidden">'
-        + '<i data-k="bar" style="display:block;height:100%;width:0;background:#4ade80"></i></span>';
+      el.style.cssText = "position:fixed;z-index:2147483647;display:flex;flex-direction:column;"
+        + "gap:6px;min-width:210px;padding:10px 14px;border-radius:12px;"
+        + "background:rgba(12,17,28,.9);color:#fff;border:1px solid rgba(255,255,255,.16);"
+        + "font:600 14px/1.35 system-ui,'Microsoft YaHei',sans-serif;pointer-events:none;"
+        + "box-shadow:0 10px 28px rgba(0,0,0,.45);white-space:nowrap;transition:opacity .3s";
+      el.innerHTML =
+        '<div style="display:flex;align-items:baseline;gap:10px">'
+        + '<span data-k="used" style="font-size:15px;color:#e8eefc"></span>'
+        + '<span data-k="left" style="font-size:19px;font-weight:800;letter-spacing:.5px"></span>'
+        + '</div>'
+        + '<div style="height:7px;background:rgba(255,255,255,.18);border-radius:4px;overflow:hidden">'
+        + '<i data-k="bar" style="display:block;height:100%;width:0;background:#4ade80"></i></div>'
+        + '<div data-k="hint" style="font-size:11.5px;font-weight:500;color:#9fb0cc"></div>';
     }
-    // 全屏播放/全屏游戏时，fixed 元素必须挂到全屏元素里才看得见
+    // 全屏时 fixed 元素必须挂到全屏元素里才看得见
     if (el.parentNode !== host) host.appendChild(el);
 
-    const left = Math.max(0, Number(payload.leftMin) || 0);
-    const color = left <= 5 ? "#f87171" : left <= 15 ? "#fbbf24" : "#4ade80";
+    const leftSec = Math.max(0, Math.floor(Number(payload.leftMs || 0) / 1000));
+    const leftMin = leftSec / 60;
+    const color = leftMin <= 5 ? "#f87171" : leftMin <= 15 ? "#fbbf24" : "#4ade80";
     el.style.top = "14px";
     el.style.left = payload.position === "left" ? "14px" : "auto";
     el.style.right = payload.position === "left" ? "auto" : "14px";
+    el.style.borderColor = leftMin <= 5 ? "rgba(248,113,113,.85)" : "rgba(255,255,255,.16)";
 
-    const a = el.querySelector('[data-k="a"]');
-    const b = el.querySelector('[data-k="b"]');
+    const used = el.querySelector('[data-k="used"]');
+    const left = el.querySelector('[data-k="left"]');
     const bar = el.querySelector('[data-k="bar"]');
-    if (a) a.textContent = "已玩 " + (Number(payload.usedMin) || 0) + " 分";
-    if (b) { b.textContent = "剩 " + left + " 分"; b.style.color = color; }
+    const hint = el.querySelector('[data-k="hint"]');
+    if (used) used.textContent = "已玩 " + clockText(payload.usedMs);
+    if (left) { left.textContent = "剩 " + clockText(payload.leftMs); left.style.color = color; }
     if (bar) {
-      const quota = Number(payload.quotaMin) || 0;
-      const pct = quota > 0 ? Math.max(0, Math.min(100, (left / quota) * 100)) : 0;
+      const quota = Number(payload.quotaMs) || 0;
+      const pct = quota > 0 ? Math.max(0, Math.min(100, (Number(payload.leftMs) / quota) * 100)) : 0;
       bar.style.width = pct + "%";
       bar.style.background = color;
+    }
+    if (hint) {
+      hint.textContent = leftMin <= 5 ? "即将用完，请保存进度" : "健康游戏保护 · 家长设置";
+      hint.style.color = leftMin <= 5 ? "#fca5a5" : "#9fb0cc";
     }
     el.dataset.at = String(Date.now());
     el.style.opacity = "1";
 
-    // 进出全屏时立刻跟随，不用等下一跳
+    // 进出全屏时立刻跟随
     if (!window.__sgHudFs) {
       window.__sgHudFs = true;
       document.addEventListener("fullscreenchange", () => {
@@ -127,8 +217,7 @@ function renderHud(payload) {
         if (node.parentNode !== h) h.appendChild(node);
       });
     }
-
-    // 超过 2 分钟没刷新 → 变淡（说明已离开或后台停了），不误导
+    // 2 分钟没刷新 → 变淡（说明已离开或后台停了），不误导
     if (!window.__sgHudTimer) {
       window.__sgHudTimer = setInterval(() => {
         const node = document.getElementById("sg-hud");
@@ -137,6 +226,43 @@ function renderHud(payload) {
         node.style.opacity = stale ? "0.45" : "1";
       }, 15000);
     }
+  } catch (_) {}
+}
+
+/** 开始玩 / 时间用完时的大提示（8 秒，居中，字大） */
+function showGuardNotice(payload) {
+  try {
+    const isTop = window.top === window;
+    if (!isTop) {
+      const sw = (window.screen && window.screen.width) || 0;
+      const sh = (window.screen && window.screen.height) || 0;
+      const looksFullscreen = Boolean(document.fullscreenElement) ||
+        (sw > 0 && sh > 0 && window.innerWidth >= sw - 2 && window.innerHeight >= sh - 2);
+      // 子 frame 平时不显示，避免同一页面出现两个角标；
+      // 但游戏用 iframe 真全屏时，只有这个 frame 是可见的，必须由它来显示
+      if (!looksFullscreen) return;
+    }
+    const ID = "sg-guard-notice";
+    const old = document.getElementById(ID);
+    if (old) old.remove();
+    const host = document.fullscreenElement || document.documentElement;
+    const box = document.createElement("div");
+    box.id = ID;
+    box.style.cssText = "position:fixed;z-index:2147483647;left:50%;top:22%;transform:translateX(-50%);"
+      + "max-width:min(560px,86vw);padding:22px 28px;border-radius:16px;text-align:center;"
+      + "background:rgba(10,14,24,.94);color:#fff;border:1px solid rgba(255,255,255,.18);"
+      + "box-shadow:0 18px 50px rgba(0,0,0,.55);pointer-events:none;"
+      + "font:500 15px/1.6 system-ui,'Microsoft YaHei',sans-serif;transition:opacity .8s";
+    box.innerHTML =
+      '<div style="font-size:26px;font-weight:800;letter-spacing:1px;margin-bottom:10px">'
+      + String(payload.title || "健康游戏保护") + '</div>'
+      + '<div style="font-size:17px;font-weight:600;line-height:1.7">'
+      + String(payload.text || "") + '</div>'
+      + '<div style="margin-top:12px;font-size:13px;color:#9fb0cc">' + String(payload.sub || "") + '</div>';
+    host.appendChild(box);
+    const hold = Math.max(3000, Number(payload.holdMs) || 8000);
+    setTimeout(() => { box.style.opacity = "0"; }, hold);
+    setTimeout(() => { try { box.remove(); } catch (_) {} }, hold + 900);
   } catch (_) {}
 }
 
@@ -246,6 +372,7 @@ async function tickOnce() {
   if (decision.decision === "ALLOW") {
     const win = SG.POLICY.windowFor(rules, now);
     const windowEndAt = win ? SG.POLICY.atTime(now, win.end) : null;
+    const wasPlaying = Boolean(st.current && st.current.domain);
     const focused = (await windowFocused()) && (await idleActive());
     const res = SG.TIMER.accrue(
       st, now,
@@ -254,6 +381,7 @@ async function tickOnce() {
     );
     st = res.state;
     if (st.current) st.current.title = String(tab.title || "").slice(0, 160);
+    const startedNow = !wasPlaying && Boolean(st.current);
     await flushSessions(st, now);
     await SG.STORE.saveState(st);
 
@@ -266,16 +394,35 @@ async function tickOnce() {
       return;
     }
 
+    const quotaMs = SG.POLICY.totalQuotaMs(rules, st);
+    const hudArgs = {
+      usedMs: Number(st.usedMs || 0),
+      leftMs,
+      quotaMs,
+      position: rules.hudPosition === "left" ? "left" : "right",
+    };
     if (rules.hudEnabled !== false) {
       try {
         await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
+          target: { tabId: tab.id, allFrames: true },
           func: renderHud,
+          args: [hudArgs],
+        });
+      } catch (_) {}
+    }
+
+    // 刚开始玩 → 大提示（8 秒）；时间用完 → 也随之提示一次
+    if (rules.noticeEnabled !== false && (startedNow || leftMs <= 0)) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id, allFrames: true },
+          func: showGuardNotice,
           args: [{
-            usedMin: Math.floor(Number(st.usedMs || 0) / 60000),
-            leftMin: Math.ceil(leftMs / 60000),
-            quotaMin: Math.ceil(SG.POLICY.totalQuotaMs(rules, st) / 60000),
-            position: rules.hudPosition === "left" ? "left" : "right",
+            title: "健康游戏保护已启动",
+            text: rules.noticeText
+              || "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能",
+            sub: `本次已玩 ${clockText(st.usedMs)} · 今日剩余 ${clockText(leftMs)}`,
+            holdMs: Math.max(3000, Number(rules.noticeSeconds || 8) * 1000),
           }],
         });
       } catch (_) {}

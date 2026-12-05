@@ -19,6 +19,7 @@ self.studyGuardProbe = async function studyGuardProbe() {
       (!document.body || document.body.innerText.trim().length < 200);
   }
 
+  const frameCount = document.querySelectorAll("iframe, frame").length;
   const canvases = Array.from(document.querySelectorAll("canvas")).slice(0, 4);
   const quick = {
     canvas_ratio: 0,
@@ -27,6 +28,7 @@ self.studyGuardProbe = async function studyGuardProbe() {
     webgl: false,
     pointer_lock: Boolean(document.pointerLockElement),
     no_scroll: noScroll(),
+    iframes: frameCount,
   };
   // 没有 canvas 的页面（文档、新闻、后台系统）立刻返回：不耗这 500ms
   if (!canvases.length) return quick;

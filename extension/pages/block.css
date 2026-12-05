@@ -43,3 +43,18 @@ button {
   padding: 9px 20px; font-size: 13px; cursor: pointer;
 }
 button:hover { background: #222c37; }
+
+/* 顶部保护声明 */
+.guard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -8px 0 22px;
+  padding: 16px 18px;
+  border-radius: 12px;
+  background: #fff6e8;
+  border: 1px solid #ffd9a3;
+  text-align: left;
+}
+.guard strong { font-size: 17px; color: #8a5a00; }
+.guard span { font-size: 14.5px; line-height: 1.6; color: #6b4a12; }

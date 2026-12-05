@@ -102,6 +102,12 @@
           </select>
         </label>
       </div>
+      <div class="inline" style="margin-top:10px">
+        <label><input type="checkbox" id="f-notice"> 开始玩 / 时间用完时显示提示</label>
+        <label>显示 <input id="f-notice-sec" type="number" min="3" max="30" step="1" value="8" style="width:4.5em"> 秒</label>
+      </div>
+      <label class="sub" for="f-notice-text" style="display:block;margin:8px 0 4px">提示文字</label>
+      <textarea id="f-notice-text" rows="2" spellcheck="false" style="width:100%"></textarea>
       <button id="save-hud" type="button">保存显示设置</button>
       <p class="msg" id="hud-msg" role="status"></p>
 

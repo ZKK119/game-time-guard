@@ -42,7 +42,15 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
       onRemoved: { addListener: (f) => listeners.removed.push(f) },
     },
     scripting: {
-      executeScript: async (opts) => { calls.inject.push(opts); return [{ result: null }]; },
+      executeScript: async (opts) => {
+        calls.inject.push(opts);
+        if (opts.func && opts.func.name === "studyGuardProbe") {
+          // 默认当成「普通文字页」：没有 canvas、没有 iframe
+          return [{ frameId: 0, result: { canvas_ratio: 0, fps: 0, engines: [], webgl: false,
+                                          pointer_lock: false, no_scroll: false, iframes: 0 } }];
+        }
+        return [{ result: null }];
+      },
     },
     windows: { getLastFocused: async () => ({ focused: true }) },
     idle: { queryState: async () => "active" },
@@ -190,9 +198,10 @@ async function it(name, fn) {
     assert.strictEqual(list.length, 1, "应注入一次 HUD");
     const payload = list[0].args[0];
     assert.strictEqual(payload.position, "right");
-    assert.ok(payload.usedMin >= 12, "已玩分钟数不对：" + payload.usedMin);
-    assert.ok(payload.leftMin >= 47 && payload.leftMin <= 48, "剩余分钟数不对：" + payload.leftMin);
-    assert.strictEqual(payload.quotaMin, 60);
+    assert.ok(payload.usedMs >= 12 * 60000, "已玩时长不对：" + payload.usedMs);
+    assert.ok(payload.leftMs > 47 * 60000 && payload.leftMs <= 48 * 60000,
+              "剩余时长不对：" + payload.leftMs);
+    assert.strictEqual(payload.quotaMs, 60 * 60000);
     assert.strictEqual(env.calls.inject.filter((c) => c.func.name === "toastInPage").length, 0,
                        "不该再有定时弹窗");
   });
@@ -263,6 +272,51 @@ async function it(name, fn) {
     env.listeners.updated[0](1, { status: "complete" }); await flush();
     const after = huds(env).length;
     assert.ok(after - before <= 1, "节流失效，注入了 " + (after - before) + " 次");
+  });
+
+  await it("跨域 iframe 里的游戏也能认出来（原来只采顶层页面，score=0）", async () => {
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      tab: { id: 9, url: "https://someemu.test/play/vice-city", title: "Play GTA Vice City Online" },
+    });
+    env.ctx.chrome.scripting.executeScript = async (opts) => {
+      env.calls.inject.push(opts);
+      if (opts.func && opts.func.name === "studyGuardProbe" && opts.target.allFrames) {
+        return [
+          { frameId: 0, result: { canvas_ratio: 0, fps: 0, engines: [], webgl: false,
+                                  pointer_lock: false, no_scroll: false } },
+          { frameId: 3, result: { canvas_ratio: 1, fps: 60, engines: ["Emscripten"], webgl: true,
+                                  pointer_lock: false, no_scroll: true } },
+        ];
+      }
+      return [{ result: null }];
+    };
+    await flush();
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain === "someemu.test",
+              "iframe 里的游戏没被认出来");
+    assert.strictEqual(probes(env)[0].target.allFrames, true, "采样应覆盖所有 frame");
+  });
+
+  await it("开始玩时显示大提示（含未成年/健康游戏保护文案）", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    const notices = env.calls.inject.filter((c) => c.func && c.func.name === "showGuardNotice");
+    assert.strictEqual(notices.length, 1, "开始时应有提示");
+    const payload = notices[0].args[0];
+    assert.ok(payload.text.includes("未成年"), payload.text);
+    assert.ok(payload.text.includes("健康游戏保护"), payload.text);
+    assert.strictEqual(payload.holdMs, 8000, "默认显示 8 秒");
+  });
+
+  await it("已经在玩时不再重复弹提示", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.calls.inject.length = 0;
+    env.setNow(env.nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const notices = env.calls.inject.filter((c) => c.func && c.func.name === "showGuardNotice");
+    assert.strictEqual(notices.length, 0, "中途不该重复弹提示");
   });
 
   let failed = 0;

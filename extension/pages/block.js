@@ -25,7 +25,17 @@
     return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  async function applyNoticeText() {
+    try {
+      const data = await chrome.storage.local.get(["sg.rules"]);
+      const text = data["sg.rules"] && data["sg.rules"].noticeText;
+      const el = $("guard-text");
+      if (el && text) el.textContent = text;
+    } catch (_) {}
+  }
+
   async function init() {
+    await applyNoticeText();
     const reason = p.get("reason") || "";
     const decision = p.get("decision") || "";
     $("title").textContent = decision === "PAUSE"

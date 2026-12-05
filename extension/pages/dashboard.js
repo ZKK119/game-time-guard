@@ -236,6 +236,10 @@
 
     $("f-hud").checked = rules.hudEnabled !== false;
     $("f-hud-pos").value = rules.hudPosition === "left" ? "left" : "right";
+    $("f-notice").checked = rules.noticeEnabled !== false;
+    $("f-notice-sec").value = rules.noticeSeconds || 8;
+    $("f-notice-text").value = rules.noticeText
+      || "检测到未成年在该网络游玩游戏，已启动健康游戏保护功能";
 
     const log = $("rec-log");
     log.textContent = "";
@@ -264,6 +268,9 @@
       ...rules,
       hudEnabled: $("f-hud").checked,
       hudPosition: $("f-hud-pos").value === "left" ? "left" : "right",
+      noticeEnabled: $("f-notice").checked,
+      noticeSeconds: Number($("f-notice-sec").value) || 8,
+      noticeText: $("f-notice-text").value.trim(),
     });
     rules = result.rules;
     await renderRecords();
