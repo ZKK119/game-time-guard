@@ -76,6 +76,10 @@ namespace SoftwareGuard
         public bool HudEnabled { get; set; }
         public string HudCorner { get; set; }
         public double HudScale { get; set; }
+        public string AlertHeading { get; set; }
+        public string AlertBody { get; set; }
+        public string AlertCountdown { get; set; }
+        public string AlertButton { get; set; }
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -93,6 +97,10 @@ namespace SoftwareGuard
             HudEnabled = true;
             HudCorner = "tr";
             HudScale = 1.0;
+            AlertHeading = "{reason}";
+            AlertBody = "本机已启用家长设置的软件时间保护。\r\n请保存进度后退出。";
+            AlertCountdown = "还有 {seconds} 秒自动关闭程序";
+            AlertButton = "知道了";
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -146,6 +154,15 @@ namespace SoftwareGuard
             if (HudCorner != "tl" && HudCorner != "tr" && HudCorner != "bl" && HudCorner != "br")
                 HudCorner = "tr";
             HudScale = Math.Max(0.8, Math.Min(1.8, HudScale <= 0 ? 1.0 : HudScale));
+            var d2 = CreateDefault();
+            if (AlertHeading == null) AlertHeading = d2.AlertHeading;
+            if (AlertBody == null) AlertBody = d2.AlertBody;
+            if (AlertCountdown == null) AlertCountdown = d2.AlertCountdown;
+            if (AlertButton == null) AlertButton = d2.AlertButton;
+            AlertHeading = AlertHeading.Length > 40 ? AlertHeading.Substring(0, 40) : AlertHeading;
+            AlertBody = AlertBody.Length > 200 ? AlertBody.Substring(0, 200) : AlertBody;
+            AlertCountdown = AlertCountdown.Length > 60 ? AlertCountdown.Substring(0, 60) : AlertCountdown;
+            AlertButton = AlertButton.Length > 12 ? AlertButton.Substring(0, 12) : AlertButton;
             return this;
         }
     }
@@ -788,7 +805,8 @@ namespace SoftwareGuard
             var auto = Math.Max(0, _cfg.WarnSeconds - late);
             if (_alert == null || _alert.IsDisposed)
             {
-                _alert = new AlertForm(reason, auto, _cfg.KillProcess ? _cfg.GraceSeconds : -1);
+                _alert = new AlertForm(reason, auto, _cfg.KillProcess ? _cfg.GraceSeconds : -1,
+                    _cfg.AlertHeading, _cfg.AlertBody, _cfg.AlertCountdown, _cfg.AlertButton);
                 _alert.FormClosed += (s, e) => { _alert = null; };
                 _alert.Show();
             }
@@ -1064,8 +1082,29 @@ namespace SoftwareGuard
         private readonly Label _count;
         private readonly Button _ok;
 
-        public AlertForm(string reason, double autoSeconds, int grace)
+        private readonly string _headingTpl;
+        private readonly string _countTpl;
+        private static readonly string DefaultHeading = "{reason}";
+        private static readonly string DefaultCount = "还有 {seconds} 秒自动关闭程序";
+
+        private static string Fill(string tpl, string reason, double seconds)
         {
+            if (string.IsNullOrEmpty(tpl)) return "";
+            return tpl.Replace("{reason}", reason ?? "")
+                      .Replace("{seconds}", Math.Ceiling(Math.Max(0, seconds)).ToString("0"));
+        }
+
+        private static bool Empty(string text)
+        {
+            return string.IsNullOrEmpty(text) || text.Trim().Length == 0;
+        }
+
+        public AlertForm(string reason, double autoSeconds, int grace,
+                         string headingTpl, string bodyTpl, string countTpl, string buttonTpl)
+        {
+            _headingTpl = string.IsNullOrEmpty(headingTpl) ? DefaultHeading : headingTpl;
+            _countTpl = string.IsNullOrEmpty(countTpl) ? DefaultCount : countTpl;
+
             Text = "时间到了";
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterScreen;
@@ -1078,7 +1117,7 @@ namespace SoftwareGuard
 
             _title = new Label
             {
-                Text = reason,
+                Text = Fill(_headingTpl, reason, autoSeconds),
                 Font = new Font("Microsoft YaHei UI", 18f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(255, 196, 120),
                 AutoSize = false,
@@ -1087,7 +1126,8 @@ namespace SoftwareGuard
             };
             _detail = new Label
             {
-                Text = "本机已启用家长设置的软件时间保护。\r\n请保存进度后退出。",
+                Text = bodyTpl == null ? "" : bodyTpl,
+                Visible = !Empty(bodyTpl),
                 TextAlign = ContentAlignment.MiddleCenter,
                 ForeColor = Color.FromArgb(200, 210, 225),
                 AutoSize = false,
@@ -1102,23 +1142,26 @@ namespace SoftwareGuard
             };
             _ok = new Button
             {
-                Text = "知道了",
+                Text = Empty(buttonTpl) ? "" : buttonTpl,
+                Visible = !Empty(buttonTpl),
                 Bounds = new Rectangle(160, 158, 100, 30),
                 FlatStyle = FlatStyle.Flat,
             };
             _ok.Click += (s, e) => Close();
 
             Controls.AddRange(new Control[] { _title, _detail, _count, _ok });
+            if (Empty(headingTpl)) _title.Text = "";
+            _title.Visible = !Empty(_title.Text);
             UpdateCountdown(autoSeconds, 0);
         }
 
         public void UpdateCountdown(double autoSeconds, double late)
         {
-            var text = autoSeconds > 0
-                ? "还有 " + Math.Ceiling(autoSeconds) + " 秒自动关闭程序"
-                : "正在关闭…";
+            var text = Fill(_countTpl, "", autoSeconds);
+            if (autoSeconds <= 0) text = "正在关闭…";
             if (late >= 0 && autoSeconds <= 0) text = "已超过宽限时间";
             _count.Text = text;
+            _count.Visible = !Empty(text);
         }
     }
 
@@ -1139,6 +1182,10 @@ namespace SoftwareGuard
         private CheckBox _hudOn;
         private ComboBox _hudCorner;
         private NumericUpDown _hudScale;
+        private TextBox _alertHeading;
+        private TextBox _alertBody;
+        private TextBox _alertCount;
+        private TextBox _alertButton;
         private readonly Dictionary<string, CheckBox> _dayOn = new Dictionary<string, CheckBox>();
         private readonly Dictionary<string, DateTimePicker> _dayStart = new Dictionary<string, DateTimePicker>();
         private readonly Dictionary<string, DateTimePicker> _dayEnd = new Dictionary<string, DateTimePicker>();
@@ -1343,6 +1390,49 @@ namespace SoftwareGuard
             page4.Controls.Add(exTip);
             tabs.TabPages.Add(page4);
 
+            // 5) 提示文案
+            var page5 = new TabPage("提示文案");
+            var tip5 = new Label
+            {
+                Text = "时间到时弹出的那块提示，文字都在这里改。"
+                     + "可用占位符：{reason} = 原因（不在允许时段 / 今日时长已用完）、{seconds} = 剩余秒数。"
+                     + Environment.NewLine + "留空 = 这一行不显示。",
+                Left = 14, Top = 10, Width = 512, Height = 44, ForeColor = Color.DimGray,
+            };
+            _alertHeading = new TextBox { Left = 14, Top = 76, Width = 512, MaxLength = 40 };
+            _alertBody = new TextBox { Left = 14, Top = 122, Width = 512, Height = 52, Multiline = true, MaxLength = 200 };
+            _alertCount = new TextBox { Left = 14, Top = 208, Width = 512, MaxLength = 60 };
+            _alertButton = new TextBox { Left = 14, Top = 268, Width = 200, MaxLength = 12 };
+            var resetAlert = new Button { Text = "恢复默认文案", Left = 14, Top = 306, Width = 120, Height = 28 };
+
+            page5.Controls.AddRange(new Control[]
+            {
+                tip5,
+                new Label { Text = "大标题（{reason}）", Left = 14, Top = 58, Width = 300 },
+                _alertHeading,
+                new Label { Text = "正文（可换行）", Left = 14, Top = 104, Width = 300 },
+                _alertBody,
+                new Label { Text = "倒计时那一行（{seconds}）", Left = 14, Top = 190, Width = 300 },
+                _alertCount,
+                new Label { Text = "按钮文字", Left = 14, Top = 250, Width = 200 },
+                _alertButton,
+                resetAlert,
+                new Label
+                {
+                    Text = "提示窗会在屏幕正中置顶显示，倒计时结束后最小化，宽限期后再结束进程。",
+                    Left = 14, Top = 346, Width = 512, Height = 22, ForeColor = Color.DimGray,
+                },
+            });
+            resetAlert.Click += (s2, e2) =>
+            {
+                var d = Config.CreateDefault();
+                _alertHeading.Text = d.AlertHeading;
+                _alertBody.Text = d.AlertBody;
+                _alertCount.Text = d.AlertCountdown;
+                _alertButton.Text = d.AlertButton;
+            };
+            tabs.TabPages.Add(page5);
+
             // 底部按钮
             var bottom = new Panel { Dock = DockStyle.Bottom, Height = 48 };
             var ok = new Button { Text = "保存", Left = 350, Top = 10, Width = 90, Height = 30 };
@@ -1374,6 +1464,10 @@ namespace SoftwareGuard
             var idx = Array.IndexOf(corners, _cfg.HudCorner);
             _hudCorner.SelectedIndex = idx < 0 ? 0 : idx;
             _hudScale.Value = (decimal)Math.Round(_cfg.HudScale * 100);
+            _alertHeading.Text = _cfg.AlertHeading;
+            _alertBody.Text = _cfg.AlertBody;
+            _alertCount.Text = _cfg.AlertCountdown;
+            _alertButton.Text = _cfg.AlertButton;
 
             foreach (var k in DayKeys)
             {
@@ -1422,6 +1516,12 @@ namespace SoftwareGuard
             var cornersOut = new[] { "tr", "tl", "br", "bl" };
             cfg.HudCorner = cornersOut[Math.Max(0, _hudCorner.SelectedIndex)];
             cfg.HudScale = (double)_hudScale.Value / 100.0;
+            cfg.AlertHeading = _alertHeading.Text;
+        var lf = ((char)10).ToString();
+            var crlf = ((char)13).ToString() + lf;
+            cfg.AlertBody = _alertBody.Text.Replace(crlf, lf).Replace(lf, crlf);
+            cfg.AlertCountdown = _alertCount.Text;
+            cfg.AlertButton = _alertButton.Text;
             cfg.Exceptions = _cfg.Exceptions ?? new Dictionary<string, DayRule>();
             cfg.IdleSeconds = _cfg.IdleSeconds;
             cfg.PollSeconds = _cfg.PollSeconds;
@@ -1637,7 +1737,7 @@ namespace SoftwareGuard
                 {
                     TabControl tabs = null;
                     foreach (var c in f.Controls) if (c is TabControl) tabs = (TabControl)c;
-                    check("设置窗口构造成功且有 4 个页签", tabs != null && tabs.TabPages.Count == 4);
+                    check("设置窗口构造成功且有 5 个页签", tabs != null && tabs.TabPages.Count == 5);
                 }
             }
             catch (Exception ex)
@@ -1658,6 +1758,24 @@ namespace SoftwareGuard
             catch (Exception ex)
             {
                 sb.AppendLine("FAIL  角标窗口: " + ex.Message);
+                fail++;
+            }
+
+            try
+            {
+                using (var a = new AlertForm("今日时长已用完", 12, 5, "{reason}（家长设置）",
+                                             "请保存进度后退出。", "还有 {seconds} 秒", "知道了"))
+                {
+                    check("提示窗能构造并套用自定义文案", a.Text == "时间到了");
+                }
+                using (var b = new AlertForm("不在允许时段", 0, 5, "", "", "", ""))
+                {
+                    check("提示窗允许文案留空", b.Text == "时间到了");
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  提示窗: " + ex.Message);
                 fail++;
             }
 
