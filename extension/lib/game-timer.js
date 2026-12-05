@@ -110,8 +110,9 @@
       closeSession(state, state.lastTickAt || now, "stale");
       anomaly = "stale";
       state.anomalies.push({ at: now, kind: "stale", lastTickAt: state.lastTickAt });
+      // 只有「确认是断档」才重置；正常情况必须保留差值，否则 accrue 永远算出 0
+      state.lastTickAt = now;
     }
-    state.lastTickAt = now;
     return { state, anomaly };
   }
 

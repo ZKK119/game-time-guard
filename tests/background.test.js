@@ -9,7 +9,7 @@ const ROOT = path.join(__dirname, "..", "extension");
 function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
                    tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" } } = {}) {
   const store = {};
-  const calls = { update: [], badge: [], remove: [] };
+  const calls = { update: [], badge: [], remove: [], inject: [] };
   const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [] };
   let activeTab = tab;
 
@@ -40,7 +40,9 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
       onActivated: { addListener: (f) => listeners.activated.push(f) },
       onUpdated: { addListener: (f) => listeners.updated.push(f) },
     },
-    scripting: { executeScript: async () => [{ result: null }] },
+    scripting: {
+      executeScript: async (opts) => { calls.inject.push(opts); return [{ result: null }]; },
+    },
     windows: { getLastFocused: async () => ({ focused: true }) },
     idle: { queryState: async () => "active" },
     alarms: {
@@ -53,9 +55,10 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
     },
   };
 
+  let nowMs = now;
   class FakeDate extends Date {
-    constructor(...args) { if (args.length === 0) super(now); else super(...args); }
-    static now() { return now; }
+    constructor(...args) { if (args.length === 0) super(nowMs); else super(...args); }
+    static now() { return nowMs; }
   }
   const ctx = {
     console, chrome, URL, URLSearchParams, JSON, Math, Date: FakeDate,
@@ -73,7 +76,12 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
   vm.runInContext(fs.readFileSync(path.join(ROOT, "background.js"), "utf8"), ctx,
                   { filename: "background.js" });
 
-  return { ctx, store, calls, listeners, setActive(t) { activeTab = t; } };
+  return {
+    ctx, store, calls, listeners,
+    setActive(t) { activeTab = t; },
+    setNow(t) { nowMs = t; },
+    get nowMs() { return nowMs; },
+  };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 20));
@@ -146,6 +154,65 @@ async function it(name, fn) {
     env.listeners.updated[0](1, { status: "complete" });
     await flush();
     assert.strictEqual(env.calls.update.length, 0, "拦截页里不该再跳");
+  });
+
+  await it("会话归档：离开游戏页后写入「哪天/哪个网页/多久」", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();                                   // 启动 tick 开始会话
+    env.setNow(env.nowMs + 60 * 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();          // 累加 1 分钟
+    env.setNow(env.nowMs + 60 * 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();          // 再累加 1 分钟
+    env.setActive({ id: 2, url: "https://docs.python.org/3/", title: "Python 文档" });
+    env.listeners.updated[0](2, { status: "complete" }); await flush();
+
+    const rec = env.store["sg.records"];
+    assert.ok(rec, "没有写入记录");
+    const day = Object.keys(rec)[0];
+    assert.strictEqual(day, "2026-12-05");
+    assert.ok(rec[day].byHost["www.4399.com"] >= 119000,
+              "4399 时长不对：" + JSON.stringify(rec[day].byHost));
+    assert.ok(rec[day].sessions.length >= 1);
+  });
+
+  await it("玩满 10 分钟 → 页面上弹一次提醒，同一档不重复", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.state"].usedMs = 9 * 60 * 1000;
+    env.store["sg.state"].lastTickAt = env.nowMs - 60 * 1000;
+    env.calls.inject.length = 0;
+
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const toasts = () => env.calls.inject.filter((c) => c.func && c.func.name === "toastInPage");
+    assert.strictEqual(toasts().length, 1, "应提醒一次");
+    assert.ok(toasts()[0].args[0].includes("已玩 10 分钟"), toasts()[0].args[0]);
+
+    env.setNow(env.nowMs + 30 * 1000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(toasts().length, 1, "同一档重复提醒了");
+  });
+
+  await it("关掉提醒后不再弹", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].alertEnabled = false;
+    env.store["sg.state"].usedMs = 9 * 60 * 1000;
+    env.store["sg.state"].lastTickAt = env.nowMs - 60 * 1000;
+    env.calls.inject.length = 0;
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(env.calls.inject.filter((c) => c.func && c.func.name === "toastInPage").length, 0);
+  });
+
+  await it("提醒间隔可改：设成 20 分钟后 10 分钟不提醒", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime() });
+    await flush();
+    env.store["sg.rules"].alertMinutes = 20;
+    env.store["sg.state"].usedMs = 9 * 60 * 1000;
+    env.store["sg.state"].lastTickAt = env.nowMs - 60 * 1000;
+    env.calls.inject.length = 0;
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    assert.strictEqual(env.calls.inject.filter((c) => c.func && c.func.name === "toastInPage").length, 0,
+                       "20 分钟档不该在 10 分钟时提醒");
   });
 
   let failed = 0;

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "家庭游戏时间管理",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "识别网页游戏，按家庭时间规则与每日额度管理；纯本地存储，无需后台程序",
   "permissions": [
     "storage",

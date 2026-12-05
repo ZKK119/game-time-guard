@@ -3,7 +3,7 @@ try { chrome.storage.local.set({ swStartedAt: Date.now() }); } catch (_) {}
 importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
-  "lib/store.js", "lib/probe.js",
+  "lib/store.js", "lib/probe.js", "lib/records.js",
 );
 
 const TICK_ALARM = "sg-tick";
@@ -72,6 +72,54 @@ function setBadge(remainingMs) {
   } catch (_) {}
 }
 
+/** 在游戏页面上弹一条提醒（注入函数必须自包含，不能引用外部变量） */
+function toastInPage(text) {
+  try {
+    const old = document.getElementById("sg-remind-toast");
+    if (old) old.remove();
+    const box = document.createElement("div");
+    box.id = "sg-remind-toast";
+    box.textContent = text;
+    box.style.cssText = "position:fixed;z-index:2147483647;top:18px;left:50%;transform:translateX(-50%);"
+      + "padding:12px 20px;border-radius:10px;background:rgba(18,24,38,.94);color:#fff;"
+      + "font:600 14px/1.5 system-ui,'Microsoft YaHei',sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.35);"
+      + "pointer-events:none;transition:opacity .6s;max-width:80vw;text-align:center";
+    document.documentElement.appendChild(box);
+    setTimeout(() => { box.style.opacity = "0"; }, 5000);
+    setTimeout(() => { try { box.remove(); } catch (_) {} }, 5800);
+  } catch (_) {}
+}
+
+/** 把已关闭的会话归档进「记录」并清空（archive 会重置 st.sessions） */
+async function flushSessions(st, now) {
+  if (!st || !Array.isArray(st.sessions) || !st.sessions.length) return;
+  try {
+    const records = await SG.STORE.getRecords();
+    await SG.STORE.saveRecords(SG.RECORDS.archive(records, st, now));
+  } catch (_) {}
+}
+
+/** 玩满 N 分钟提醒一次：按 usedMs 分档，同一档只提醒一次，不依赖定时器 */
+async function maybeRemind(tab, st, rules) {
+  if (rules.alertEnabled === false) return null;
+  const step = Math.max(1, Math.round(Number(rules.alertMinutes) || 10));
+  const bucket = Math.floor(Number(st.usedMs || 0) / (step * 60000));
+  if (bucket <= Number(st.remindBucket || 0)) return null;
+  st.remindBucket = bucket;
+  const leftMin = Math.max(0, Math.ceil(SG.TIMER.remainingMs(st, rules) / 60000));
+  const text = `已玩 ${bucket * step} 分钟 · 今日还剩 ${leftMin} 分钟`;
+  const host = (st.current && st.current.domain) || "";
+  try {
+    await chrome.storage.local.set({ lastRemind: { at: Date.now(), text, host } });
+  } catch (_) {}
+  if (tab && typeof tab.id === "number" && tab.id >= 0) {
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: toastInPage, args: [text] });
+    } catch (_) {}
+  }
+  return text;
+}
+
 function blockUrl(tab, verdict, decision, st, rules) {
   const quota = SG.POLICY.totalQuotaMs(rules, st);
   const params = new URLSearchParams({
@@ -129,6 +177,7 @@ async function tickOnce() {
   const tab = await activeTab();
   if (!tab) {
     st.lastTickAt = now;
+    await flushSessions(st, now);
     await SG.STORE.saveState(st);
     return;
   }
@@ -139,6 +188,7 @@ async function tickOnce() {
   if (!verdict.game) {
     SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
+    await flushSessions(st, now);
     await SG.STORE.saveState(st);
     setBadge(SG.POLICY.totalQuotaMs(rules, st) - (st.usedMs || 0));
     return;
@@ -156,6 +206,9 @@ async function tickOnce() {
       { remainingMs: decision.remainingMs, windowEndAt },
     );
     st = res.state;
+    if (st.current) st.current.title = String(tab.title || "").slice(0, 160);
+    await maybeRemind(tab, st, rules);      // 可能改写 st.remindBucket
+    await flushSessions(st, now);
     await SG.STORE.saveState(st);
 
     // 刚好吃满额度 → 立刻拦截
@@ -169,6 +222,7 @@ async function tickOnce() {
 
   // BLOCK / PAUSE：不计时，直接跳拦截页
   st.lastTickAt = now;
+  await flushSessions(st, now);
   await SG.STORE.saveState(st);
   await redirect(tab, verdict, decision, st, rules);
   setBadge(0);

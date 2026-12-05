@@ -63,6 +63,8 @@
       allowDomains: [],
       reviewDomains: [],
       grants: [],
+      alertEnabled: true,        // 玩满 N 分钟在页面上提醒一次
+      alertMinutes: 10,
     };
   }
 
@@ -78,6 +80,7 @@
       current: null,
       sessions: [],
       anomalies: [],
+      remindBucket: 0,          // 今天已经提醒到第几个 N 分钟（防重复提醒）
     };
   }
 

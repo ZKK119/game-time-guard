@@ -44,6 +44,7 @@
       <button class="tab on" data-tab="rules">时间规则</button>
       <button class="tab" data-tab="today">今日与紧急</button>
       <button class="tab" data-tab="lists">名单</button>
+      <button class="tab" data-tab="records">记录</button>
       <button class="tab" data-tab="logout">退出</button>
     </nav>
 
@@ -85,6 +86,27 @@
       <p class="msg" id="today-msg" role="status"></p>
     </section>
 
+    <section class="card view" id="view-records" hidden>
+      <h2>今天玩了什么</h2>
+      <p class="sub" id="rec-total">—</p>
+      <div id="rec-hosts" class="bars"></div>
+
+      <h2>提醒</h2>
+      <p class="sub">游戏过程中，每满设定分钟数就在游戏页面上弹一次提醒。</p>
+      <div class="inline">
+        <label><input type="checkbox" id="f-alert"> 开启提醒，每</label>
+        <input id="f-alert-min" type="number" min="1" max="120" step="1" value="10">
+        <span>分钟一次</span>
+      </div>
+      <button id="save-alert" type="button">保存提醒设置</button>
+      <p class="msg" id="alert-msg" role="status"></p>
+
+      <h2>最近日志</h2>
+      <div id="rec-log" class="log"></div>
+      <button id="export" class="ghost" type="button">导出 CSV（最近 30 天）</button>
+      <p class="msg" id="rec-msg" role="status"></p>
+    </section>
+
     <section class="card view" id="view-lists" hidden>
       <h2>游戏名单</h2>
       <p class="sub">一行一个域名，子域名自动包含（写 foo.com 也拦 www.foo.com）。</p>
@@ -104,6 +126,7 @@
 <script src="../lib/rules.js"></script>
 <script src="../lib/auth.js"></script>
 <script src="../lib/store.js"></script>
+<script src="../lib/records.js"></script>
 <script src="dashboard.js"></script>
 </body>
 </html>

@@ -61,3 +61,18 @@ button.ghost { background: transparent; color: var(--muted); }
             background: #05080c; border: 1px solid var(--line2); padding: 12px; }
 .check { display: flex; gap: 8px; align-items: center; margin: 10px 0; font-size: 12.5px; }
 @media (max-width: 620px) { .grid { grid-template-columns: 1fr; } }
+
+/* 记录页 */
+.bars { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 4px; }
+.bar-row { display: grid; grid-template-columns: minmax(90px, 1fr) 2.4fr auto; gap: 10px; align-items: center; font-size: 13px; }
+.bar-row .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-row .track { height: 8px; background: #eef1f6; border-radius: 4px; overflow: hidden; }
+.bar-row .track i { display: block; height: 100%; background: #2d7ef7; }
+.bar-row .ms { font-family: Consolas, monospace; color: #555; white-space: nowrap; }
+.log { border-top: 1px solid #eef1f6; margin: 6px 0 12px; }
+.log-row { display: grid; grid-template-columns: 92px 1fr auto; gap: 10px; padding: 6px 0; border-bottom: 1px solid #f4f6fa; font-size: 12.5px; }
+.log-row .t { color: #888; font-family: Consolas, monospace; }
+.log-row .h { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log-row.open .h::after { content: " · 进行中"; color: #2d7ef7; }
+.inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0 10px; }
+.inline input[type=number] { width: 5em; }

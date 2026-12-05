@@ -8,7 +8,7 @@
 
   async function init() {
     const store = chrome.storage.local;
-    const keys = ["sg.rules", "sg.state"];
+    const keys = ["sg.rules", "sg.state", "sg.records"];
     const data = await store.get([...keys, "swStartedAt", "swTickAt"]);
     const rules = data["sg.rules"] || {};
     let state = data["sg.state"] || {};
@@ -41,6 +41,15 @@
       swEl.textContent = boot
         ? `后台启动 ${new Date(boot).toLocaleTimeString()} · 最近 tick ${lastTick ? new Date(lastTick).toLocaleTimeString() : "无"}`
         : "后台启动：从未";
+    }
+
+    const hostsEl = $("hosts");
+    if (hostsEl && SG.RECORDS) {
+      const view = SG.RECORDS.dayView(data["sg.records"] || {}, state, Date.now());
+      const top = SG.RECORDS.topHosts(view, 3);
+      hostsEl.textContent = top.length
+        ? "主要网页：" + top.map((t) => t.host + " " + SG.RECORDS.fmtDuration(t.ms)).join("、")
+        : "今天还没有游戏记录";
     }
 
     let status = "正常";

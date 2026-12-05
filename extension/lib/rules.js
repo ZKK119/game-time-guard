@@ -113,6 +113,12 @@
         }
       }
     }
+    const alertMinutes = src.alertMinutes === undefined
+      ? base.alertMinutes
+      : clampInt(src.alertMinutes, 1, 120, base.alertMinutes);
+    if (src.alertMinutes !== undefined && alertMinutes !== Number(src.alertMinutes)) {
+      errors.push("alertMinutes 超出 1–120，已修正");
+    }
     const keywords = (src.titleKeywords === undefined
       ? base.titleKeywords
       : src.titleKeywords).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 100);
@@ -133,6 +139,8 @@
         allowDomains: normalizeDomains(src.allowDomains),
         reviewDomains: normalizeDomains(src.reviewDomains),
         grants: Array.isArray(src.grants) ? src.grants : [],
+        alertEnabled: src.alertEnabled === undefined ? base.alertEnabled : src.alertEnabled !== false,
+        alertMinutes,
         version: SCHEMA.version,
       },
     };

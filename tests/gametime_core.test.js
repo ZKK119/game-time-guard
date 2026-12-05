@@ -220,6 +220,16 @@ it("浏览器重启：不补记关闭期间，标记 stale", () => {
   assert.strictEqual(s.current, null);
 });
 
+it("recover 之后正常结算仍能累加（回归：曾把 lastTickAt 无条件重置，导致永远记 0 分钟）", () => {
+  const t0 = SAT_0900;
+  const s = state(t0);
+  TIMER.accrue(s, t0, { domain: "a.test", anyGame: true, focused: true });
+  const recovered = TIMER.recover(s, t0 + 60000).state;
+  const res = TIMER.accrue(recovered, t0 + 60000, { domain: "a.test", anyGame: true, focused: true });
+  assert.strictEqual(res.delta, 60000, "正常一跳应该记 60 秒");
+  assert.strictEqual(recovered.usedMs, 60000);
+});
+
 it("跨天重置并归档会话", () => {
   const t0 = SAT_0900;
   const s = state(t0);

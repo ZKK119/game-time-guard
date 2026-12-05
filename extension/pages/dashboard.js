@@ -7,6 +7,7 @@
 
   let rules = null;
   let state = null;
+  let records = {};
 
   const pad = (n) => String(n).padStart(2, "0");
   const todayKey = () => {
@@ -90,6 +91,7 @@
     renderRules();
     renderToday();
     renderLists();
+    await renderRecords();
   }
 
   // ---------- 规则渲染/保存 ----------
@@ -207,6 +209,86 @@
     }
   });
 
+  // ---------- 记录 ----------
+  async function renderRecords() {
+    records = await SG.STORE.getRecords();
+    const now = Date.now();
+    const view = SG.RECORDS.dayView(records, state, now);
+    const hostCount = Object.keys(view.byHost || {}).length;
+
+    $("rec-total").textContent = view.totalMs > 0
+      ? "今天共 " + SG.RECORDS.fmtDuration(view.totalMs) + "，涉及 " + hostCount + " 个网页"
+      : "今天还没有游戏记录";
+
+    const box = $("rec-hosts");
+    box.textContent = "";
+    const top = SG.RECORDS.topHosts(view, 8);
+    const max = top.length ? Math.max(1, top[0].ms) : 1;
+    for (const item of top) {
+      const row = document.createElement("div");
+      row.className = "bar-row";
+      row.innerHTML = '<span class="name"></span><span class="track"><i></i></span><span class="ms"></span>';
+      row.querySelector(".name").textContent = item.host;
+      row.querySelector("i").style.width = Math.max(3, Math.round((item.ms / max) * 100)) + "%";
+      row.querySelector(".ms").textContent = SG.RECORDS.fmtDuration(item.ms);
+      box.appendChild(row);
+    }
+
+    $("f-alert").checked = rules.alertEnabled !== false;
+    $("f-alert-min").value = rules.alertMinutes || 10;
+
+    const log = $("rec-log");
+    log.textContent = "";
+    const rows = SG.RECORDS.recentSessions(records, state, now, 40);
+    if (!rows.length) {
+      const empty = document.createElement("p");
+      empty.className = "sub";
+      empty.textContent = "还没有记录。开始玩游戏时会自动记录。";
+      log.appendChild(empty);
+    }
+    for (const item of rows) {
+      const row = document.createElement("div");
+      row.className = "log-row" + (item.status === "open" ? " open" : "");
+      row.innerHTML = '<span class="t"></span><span class="h"></span><span class="ms"></span>';
+      const day = item.day === todayKey() ? "今天" : item.day.slice(5);
+      row.querySelector(".t").textContent = day + " " + SG.RECORDS.hhmmss(item.startAt);
+      row.querySelector(".h").textContent = item.host + (item.title ? " · " + item.title : "");
+      row.querySelector(".ms").textContent = SG.RECORDS.fmtDuration(item.ms);
+      log.appendChild(row);
+    }
+  }
+
+  $("save-alert").addEventListener("click", async () => {
+    setMsg($("alert-msg"), "保存中…");
+    const result = await SG.STORE.saveRules({
+      ...rules,
+      alertEnabled: $("f-alert").checked,
+      alertMinutes: Number($("f-alert-min").value) || 10,
+    });
+    rules = result.rules;
+    await renderRecords();
+    setMsg($("alert-msg"),
+      result.errors.length
+        ? "已保存，但有修正：" + result.errors.join("；")
+        : "已保存：每 " + rules.alertMinutes + " 分钟" + (rules.alertEnabled ? "提醒一次" : "不提醒") + "。",
+      result.errors.length ? "err" : "ok");
+  });
+
+  $("export").addEventListener("click", async () => {
+    const all = await SG.STORE.getRecords();
+    const csv = "\uFEFF" + SG.RECORDS.toCsv(all);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "游戏记录_" + todayKey() + ".csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+    setMsg($("rec-msg"), "已导出 CSV，可用 Excel 打开。", "ok");
+  });
+
   // ---------- 首次设置 ----------
   let pendingCode = "";
   $("s-go").addEventListener("click", async () => {
@@ -280,7 +362,7 @@
       tab.classList.add("on");
       document.querySelectorAll(".view").forEach((v) => (v.hidden = true));
       $("view-" + tab.dataset.tab).hidden = false;
-      if (tab.dataset.tab === "today") await reload();
+      if (tab.dataset.tab === "today" || tab.dataset.tab === "records") await reload();
     });
   });
 
