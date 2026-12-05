@@ -13,3 +13,4 @@ desktop/SoftwareGuard.exe
 desktop/config.json
 desktop/usage.json
 desktop/usage.log
+.guard_pw.py

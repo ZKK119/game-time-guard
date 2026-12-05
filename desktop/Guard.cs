@@ -11,6 +11,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -130,6 +131,96 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 家长口令 / 配置加密 ----------------
+    /// guard.auth 文件内容：口令的 PBKDF2 摘要 + 配置 MAC 用的盐
+    public class AuthFile
+    {
+        public int v { get; set; }
+        public string salt { get; set; }
+        public string hash { get; set; }
+        public int iter { get; set; }
+        public string macSalt { get; set; }
+
+        public AuthFile()
+        {
+            v = 1;
+            salt = "";
+            hash = "";
+            iter = 120000;
+            macSalt = "";
+        }
+    }
+
+    public class SecureConfig
+    {
+        public int v { get; set; }
+        public string payload { get; set; }
+        public string mac { get; set; }
+
+        public SecureConfig()
+        {
+            v = 1;
+            payload = "";
+            mac = "";
+        }
+    }
+
+    public static class Auth
+    {
+        public const string RegPath = @"Software\SoftwareGuard";
+
+        public static byte[] RandomBytes(int n)
+        {
+            var b = new byte[n];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
+            return b;
+        }
+
+        public static byte[] Derive(string password, byte[] salt, int iter, int len)
+        {
+            using (var kdf = new Rfc2898DeriveBytes(password, salt, iter)) return kdf.GetBytes(len);
+        }
+
+        public static byte[] Hmac(byte[] key, byte[] data)
+        {
+            using (var h = new HMACSHA256(key)) return h.ComputeHash(data);
+        }
+
+        public static string B64(byte[] b) { return Convert.ToBase64String(b); }
+        public static byte[] FromB64(string s) { return Convert.FromBase64String(s); }
+
+        public static bool FixedEquals(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            var diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        public static AuthFile Create(string password)
+        {
+            var salt = RandomBytes(16);
+            var macSalt = RandomBytes(16);
+            var f = new AuthFile();
+            f.salt = B64(salt);
+            f.hash = B64(Derive(password, salt, f.iter, 32));
+            f.macSalt = B64(macSalt);
+            return f;
+        }
+
+        public static bool Verify(AuthFile f, string password)
+        {
+            if (f == null || string.IsNullOrEmpty(password)) return false;
+            try
+            {
+                var want = FromB64(f.hash);
+                var got = Derive(password, FromB64(f.salt), f.iter, want.Length);
+                return FixedEquals(want, got);
+            }
+            catch { return false; }
+        }
+    }
+
     // ---------------- Win32 ----------------
     internal static class Native
     {
@@ -171,6 +262,8 @@ namespace SoftwareGuard
         private readonly string _cfgPath;
         private readonly string _usagePath;
         private readonly string _logPath;
+        private readonly string _authPath;
+        private AuthFile _auth;
 
         private Config _cfg;
         private Usage _usage;
@@ -191,6 +284,10 @@ namespace SoftwareGuard
             _cfgPath = Path.Combine(_dir, "config.json");
             _usagePath = Path.Combine(_dir, "usage.json");
             _logPath = Path.Combine(_dir, "usage.log");
+
+            _authPath = Path.Combine(_dir, "guard.auth");
+            _auth = LoadAuth();
+            if (_auth == null && !SetInitialPassword()) { ExitThread(); return; }
 
             _cfg = LoadConfig();
             _usage = LoadUsage();
@@ -222,15 +319,113 @@ namespace SoftwareGuard
             }
         }
 
-        // ---------- 持久化 ----------
+        // ---------- 口令 ----------
+        private AuthFile LoadAuth()
+        {
+            try
+            {
+                if (File.Exists(_authPath))
+                    return _json.Deserialize<AuthFile>(File.ReadAllText(_authPath, Encoding.UTF8));
+            }
+            catch { }
+            // 文件被删了？从注册表恢复（防止孩子删文件重置口令）
+            try
+            {
+                using (var key = Registry.CurrentUser.OpenSubKey(Auth.RegPath))
+                {
+                    var raw = key == null ? null : key.GetValue("Auth") as string;
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        var f = _json.Deserialize<AuthFile>(raw);
+                        if (f != null)
+                        {
+                            File.WriteAllText(_authPath, raw, new UTF8Encoding(false));
+                            return f;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private void SaveAuth(AuthFile f)
+        {
+            var raw = _json.Serialize(f);
+            File.WriteAllText(_authPath, raw, new UTF8Encoding(false));
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(Auth.RegPath))
+                    if (key != null) key.SetValue("Auth", raw);
+            }
+            catch { }
+        }
+
+        private bool SetInitialPassword()
+        {
+            while (true)
+            {
+                using (var dlg = new PasswordDialog(PasswordDialog.Mode.Set))
+                {
+                    if (dlg.ShowDialog() != DialogResult.OK) return false;
+                    _auth = Auth.Create(dlg.Password);
+                    SaveAuth(_auth);
+                    var seed = Config.CreateDefault();
+                    _cfg = seed;
+                    SaveConfig(seed);
+                    AppendLog("已设置家长口令");
+                    return true;
+                }
+            }
+        }
+
+        private bool AskPassword(string title)
+        {
+            if (_auth == null) return true;
+            for (int i = 0; i < 3; i++)
+            {
+                using (var dlg = new PasswordDialog(PasswordDialog.Mode.Verify) { Text = title })
+                {
+                    if (dlg.ShowDialog() != DialogResult.OK) return false;
+                    if (Auth.Verify(_auth, dlg.Password)) return true;
+                    MessageBox.Show("口令不正确。", "软件时长守护", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+            AppendLog("口令连续输错，已拒绝访问设置");
+            return false;
+        }
+
+        // ---------- 持久化（配置加密存储） ----------
         private Config LoadConfig()
         {
             try
             {
                 if (File.Exists(_cfgPath))
                 {
-                    var cfg = _json.Deserialize<Config>(File.ReadAllText(_cfgPath, Encoding.UTF8));
-                    if (cfg != null) return cfg.Normalize();
+                    var raw = File.ReadAllText(_cfgPath, Encoding.UTF8);
+                    if (_auth != null)
+                    {
+                        var box = _json.Deserialize<SecureConfig>(raw);
+                        if (box != null && !string.IsNullOrEmpty(box.payload))
+                        {
+                            var payload = Auth.FromB64(box.payload);
+                            var macKey = Auth.Derive("mac:" + Convert.ToBase64String(Auth.FromB64(_auth.macSalt)),
+                                Auth.FromB64(_auth.salt), Math.Min(_auth.iter, 50000), 32);
+                            var want = Auth.Hmac(macKey, payload);
+                            if (Auth.FixedEquals(want, Auth.FromB64(box.mac)))
+                            {
+                                var cfg = _json.Deserialize<Config>(Encoding.UTF8.GetString(payload));
+                                if (cfg != null) return cfg.Normalize();
+                            }
+                            // MAC 对不上 = 配置被改过 → 回到默认（默认更严），并要求口令才能改回
+                            AppendLog("配置文件校验失败（可能被改动），已回退默认规则");
+                            var safe = Config.CreateDefault();
+                            SaveConfig(safe);
+                            return safe;
+                        }
+                    }
+                    var plain = _json.Deserialize<Config>(raw);
+                    if (plain != null) return plain.Normalize();
                 }
             }
             catch { }
@@ -241,7 +436,19 @@ namespace SoftwareGuard
 
         private void SaveConfig(Config cfg)
         {
-            File.WriteAllText(_cfgPath, _json.Serialize(cfg), new UTF8Encoding(false));
+            var json = _json.Serialize(cfg);
+            if (_auth == null)
+            {
+                File.WriteAllText(_cfgPath, json, new UTF8Encoding(false));
+                return;
+            }
+            var payload = Encoding.UTF8.GetBytes(json);
+            var macKey = Auth.Derive("mac:" + Convert.ToBase64String(Auth.FromB64(_auth.macSalt)),
+                Auth.FromB64(_auth.salt), Math.Min(_auth.iter, 50000), 32);
+            var box = new SecureConfig();
+            box.payload = Auth.B64(payload);
+            box.mac = Auth.B64(Auth.Hmac(macKey, payload));
+            File.WriteAllText(_cfgPath, _json.Serialize(box), new UTF8Encoding(false));
         }
 
         private Usage LoadUsage()
@@ -524,6 +731,7 @@ namespace SoftwareGuard
         // ---------- 菜单 ----------
         private void PauseOneHour()
         {
+            if (!AskPassword("暂停管控")) return;
             _pausedUntil = DateTime.Now.AddHours(1);
             _tray.ShowBalloonTip(4000, "软件时长守护", "已暂停管控 1 小时。", ToolTipIcon.Info);
             AppendLog("家长暂停 1 小时");
@@ -543,6 +751,7 @@ namespace SoftwareGuard
 
         private void OpenSettings()
         {
+            if (!AskPassword("进入设置")) return;
             using (var f = new SettingsForm(_cfg, _dir))
             {
                 if (f.ShowDialog() == DialogResult.OK && f.Result != null)
@@ -581,6 +790,7 @@ namespace SoftwareGuard
 
         private void Quit()
         {
+            if (!AskPassword("退出守护")) return;
             SaveUsage();
             _timer.Stop();
             _tray.Visible = false;
@@ -874,6 +1084,80 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 口令输入窗 ----------------
+    public class PasswordDialog : Form
+    {
+        public enum Mode { Set, Verify }
+
+        private readonly Mode _mode;
+        private readonly TextBox _p1;
+        private readonly TextBox _p2;
+
+        public string Password { get { return _p1.Text; } }
+
+        public PasswordDialog(Mode mode)
+        {
+            _mode = mode;
+            Text = mode == Mode.Set ? "设置家长口令" : "请输入家长口令";
+            ClientSize = new Size(380, mode == Mode.Set ? 190 : 140);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterScreen;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            var tip = new Label
+            {
+                Text = mode == Mode.Set
+                    ? "第一次使用，请设置家长口令（至少 6 位）。\r\n孩子没有口令就进不了设置、也退不掉守护。"
+                    : "修改设置、暂停或退出都需要家长口令。",
+                Left = 16, Top = 12, Width = 348, Height = 46, ForeColor = Color.DimGray,
+            };
+            _p1 = new TextBox { Left = 16, Top = 66, Width = 348, UseSystemPasswordChar = true };
+            Controls.Add(tip);
+            Controls.Add(new Label { Text = "口令", Left = 16, Top = 48, Width = 60 });
+            Controls.Add(_p1);
+
+            if (mode == Mode.Set)
+            {
+                _p2 = new TextBox { Left = 16, Top = 110, Width = 348, UseSystemPasswordChar = true };
+                Controls.Add(new Label { Text = "再输一次", Left = 16, Top = 92, Width = 70 });
+                Controls.Add(_p2);
+            }
+
+            var ok = new Button
+            {
+                Text = mode == Mode.Set ? "保存口令" : "确定",
+                Left = 178, Top = mode == Mode.Set ? 148 : 100, Width = 90, Height = 30,
+                DialogResult = DialogResult.None,
+            };
+            var cancel = new Button
+            {
+                Text = "取消", Left = 274, Top = mode == Mode.Set ? 148 : 100, Width = 90, Height = 30,
+                DialogResult = DialogResult.Cancel,
+            };
+            ok.Click += (s, e) =>
+            {
+                if (_p1.Text.Length < 6)
+                {
+                    MessageBox.Show("口令至少 6 位。", "软件时长守护", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (_mode == Mode.Set && _p1.Text != _p2.Text)
+                {
+                    MessageBox.Show("两次输入不一致。", "软件时长守护", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                DialogResult = DialogResult.OK;
+                Close();
+            };
+            Controls.Add(ok);
+            Controls.Add(cancel);
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+    }
+
     // ---------------- 简易输入框 ----------------
     public class InputBox : Form
     {
@@ -895,11 +1179,62 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 自检（--selftest）：只验证口令与配置加密，不碰界面 ----------------
+    internal static class SelfTest
+    {
+        public static void Run(string path)
+        {
+            var sb = new StringBuilder();
+            var pass = 0;
+            var fail = 0;
+            Action<string, bool> check = (name, ok) =>
+            {
+                sb.AppendLine((ok ? "PASS  " : "FAIL  ") + name);
+                if (ok) pass++; else fail++;
+            };
+
+            var json = new JavaScriptSerializer();
+            var auth = Auth.Create("test123456");
+
+            check("正确口令能通过", Auth.Verify(auth, "test123456"));
+            check("错误口令被拒绝", !Auth.Verify(auth, "wrong-pass"));
+            check("空口令被拒绝", !Auth.Verify(auth, ""));
+
+            var cfg = Config.CreateDefault();
+            cfg.DailyMinutes = 45;
+            var payload = Encoding.UTF8.GetBytes(json.Serialize(cfg));
+            var macKey = Auth.Derive("mac:" + Convert.ToBase64String(Auth.FromB64(auth.macSalt)),
+                Auth.FromB64(auth.salt), Math.Min(auth.iter, 50000), 32);
+            var box = new SecureConfig();
+            box.payload = Auth.B64(payload);
+            box.mac = Auth.B64(Auth.Hmac(macKey, payload));
+
+            var back = json.Deserialize<Config>(Encoding.UTF8.GetString(Auth.FromB64(box.payload)));
+            check("配置能解密还原", back != null && back.DailyMinutes == 45);
+
+            // 篡改：把 payload 里的 45 改成 450
+            var tamperedJson = json.Serialize(cfg).Replace("\"DailyMinutes\":45", "\"DailyMinutes\":450");
+            var tamperedPayload = Encoding.UTF8.GetBytes(tamperedJson);
+            var wantMac = Auth.Hmac(macKey, tamperedPayload);
+            check("篡改配置会导致 MAC 对不上",
+                  !Auth.FixedEquals(wantMac, Auth.FromB64(box.mac)));
+
+            sb.AppendLine();
+            sb.AppendLine(pass + " passed, " + fail + " failed");
+            File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+        }
+    }
+
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0] == "--selftest")
+            {
+                SelfTest.Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "selftest.log"));
+                return;
+            }
             bool created;
             using (var mutex = new System.Threading.Mutex(true, "SoftwareGuard_SingleInstance", out created))
             {
