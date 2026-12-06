@@ -23,7 +23,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.6")]
+[assembly: System.Reflection.AssemblyVersion("1.7.7")]
 
 namespace SoftwareGuard
 {
@@ -729,6 +729,7 @@ namespace SoftwareGuard
         private bool _warnedNear;
         private bool _warnedLast;
         private bool _fsLogged;
+        private string _lastFgName = "";
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
         private DateTime _pausedUntil = DateTime.MinValue;
@@ -1060,6 +1061,42 @@ namespace SoftwareGuard
         }
 
         // ---------- 目标集合 ----------
+        /// 目标里带反斜杠结尾（或本身就是已存在的目录）→ 当作"整个文件夹"
+        private List<string> TargetFolders()
+        {
+            var list = new List<string>();
+            foreach (var t in _cfg.Targets)
+            {
+                if (!t.Enabled || string.IsNullOrWhiteSpace(t.Exe)) continue;
+                var raw = t.Exe.Trim().Trim('"');
+                var isFolder = raw.EndsWith("\\") || Directory.Exists(raw);
+                if (!isFolder) continue;
+                var full = Path.GetFullPath(raw);
+                if (!full.EndsWith("\\")) full += "\\";
+                list.Add(full.ToLowerInvariant());
+            }
+            return list;
+        }
+
+        private static string SafePath(Process p)
+        {
+            try { return p.MainModule == null ? null : p.MainModule.FileName; }
+            catch { return null; }
+        }
+
+        /// 判断某个前台进程是不是被管控的（名字或所在目录）
+        internal static bool IsTargetProcess(string exeName, string exePath, HashSet<string> names, List<string> folders)
+        {
+            if (!string.IsNullOrEmpty(exeName) && names.Contains(exeName)) return true;
+            if (!string.IsNullOrEmpty(exePath) && folders.Count > 0)
+            {
+                var lower = exePath.ToLowerInvariant();
+                for (var i = 0; i < folders.Count; i++)
+                    if (lower.StartsWith(folders[i], StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
         private List<string> TargetExeNames()
         {
             return _cfg.Targets.Where(t => t.Enabled && !string.IsNullOrWhiteSpace(t.Exe))
@@ -1132,19 +1169,41 @@ namespace SoftwareGuard
             return result;
         }
 
-        private static string ForegroundExe()
+        private sealed class FgInfo
         {
+            public string Name = "";
+            public string Path = "";
+            public bool Ok;
+        }
+
+        private static FgInfo ForegroundProcess()
+        {
+            var info = new FgInfo();
             try
             {
                 var h = Native.GetForegroundWindow();
-                if (h == IntPtr.Zero) return "";
+                if (h == IntPtr.Zero) return info;
                 uint pid;
                 Native.GetWindowThreadProcessId(h, out pid);
-                if (pid == 0) return "";
+                if (pid == 0) return info;
                 using (var p = Process.GetProcessById((int)pid))
-                    return p.ProcessName.ToLowerInvariant() + ".exe";
+                {
+                    info.Name = p.ProcessName.ToLowerInvariant() + ".exe";
+                    info.Path = SafePath(p) ?? "";
+                    info.Ok = true;
+                }
             }
-            catch { return ""; }
+            catch { }
+            return info;
+        }
+
+        /// 前台进程变化时记一条，方便排查"为什么没识别到"
+        private void LogForeground(string name, string path)
+        {
+            if (string.IsNullOrEmpty(name)) return;
+            if (name == _lastFgName) return;
+            _lastFgName = name;
+            AppendLog("前台程序：" + name + (string.IsNullOrEmpty(path) ? "" : "（" + path + "）"));
         }
 
         // ---------- 主循环 ----------
@@ -1163,10 +1222,13 @@ namespace SoftwareGuard
             }
 
             var targets = ActiveNames();
-            if (targets.Count == 0) return;
+            var folders = TargetFolders();
+            if (targets.Count == 0 && folders.Count == 0) return;
 
-            var fg = ForegroundExe();
-            var isPlaying = targets.Contains(fg);
+            var fgInfo = ForegroundProcess();
+            var fg = fgInfo.Name;
+            var isPlaying = fgInfo.Ok && IsTargetProcess(fgInfo.Name, fgInfo.Path, targets, folders);
+            LogForeground(fgInfo.Name, fgInfo.Path);
 
             var fullscreen = isPlaying && Native.ForegroundIsFullscreen();
             UpdateHud(isPlaying && !fullscreen);
@@ -1424,11 +1486,13 @@ namespace SoftwareGuard
         private void Enforce()
         {
             var targets = ActiveNames();
+            var folders = TargetFolders();
             var killed = 0;
-            foreach (var name in targets)
+            foreach (var p in Process.GetProcesses())
             {
-                foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(name)))
                 {
+                    if (!IsTargetProcess(p.ProcessName.ToLowerInvariant() + ".exe", SafePath(p), targets, folders))
+                        continue;
                     try
                     {
                         if (_cfg.MinimizeWindow && p.MainWindowHandle != IntPtr.Zero)
@@ -1828,6 +1892,7 @@ namespace SoftwareGuard
         private Button _saveBtn;
         private Button _cancelBtn;
         private Button _addBtn;
+        private Button addDirRef;
         private Button _addNameBtn;
         private Button _delBtn;
         private Button _exAddBtn;
@@ -1920,7 +1985,7 @@ namespace SoftwareGuard
                 RowHeadersVisible = false,
                 BackgroundColor = Color.White,
             };
-            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "exe", HeaderText = "程序（exe 路径或文件名）", FillWeight = 70 });
+            _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "exe", HeaderText = "程序（exe 名 / 完整路径 / 文件夹）", FillWeight = 70 });
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "children", HeaderText = "含子进程", FillWeight = 15 });
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 15 });
 
@@ -1948,7 +2013,19 @@ namespace SoftwareGuard
             {
                 foreach (DataGridViewRow row in _grid.SelectedRows) _grid.Rows.Remove(row);
             };
-            bar.Controls.AddRange(new Control[] { _addBtn, _addNameBtn, _delBtn });
+            var addDir = new Button { Text = "添加文件夹…", Left = 324, Top = 7, Width = 110, Height = 28 };
+            addDir.Click += (s2, e2) =>
+            {
+                using (var d = new FolderBrowserDialog())
+                {
+                    d.Description = "选择启动器所在的文件夹：该文件夹下所有程序都会被管控";
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    var sep = Path.DirectorySeparatorChar.ToString();
+                    _grid.Rows.Add(d.SelectedPath.TrimEnd(Path.DirectorySeparatorChar) + sep, true, true);
+                }
+            };
+            bar.Controls.AddRange(new Control[] { _addBtn, _addNameBtn, _delBtn, addDir });
+            addDirRef = addDir;
             page1.Controls.Add(_grid);
             page1.Controls.Add(bar);
             page1.Controls.Add(label);
@@ -2953,6 +3030,24 @@ namespace SoftwareGuard
             catch (Exception ex)
             {
                 sb.AppendLine("FAIL  周额度计算: " + ex.Message);
+                fail++;
+            }
+
+            try
+            {
+                var names2 = new HashSet<string>(new[] { "start.exe" }, StringComparer.OrdinalIgnoreCase);
+                var sep = Path.DirectorySeparatorChar.ToString();
+                var folders2 = new List<string> { ("d:" + sep + "games" + sep + "start" + sep).ToLowerInvariant() };
+                check("按名字匹配命中",
+                      GuardApp.IsTargetProcess("start.exe", "d:" + sep + "x" + sep + "START.exe", names2, folders2));
+                check("按文件夹匹配命中",
+                      GuardApp.IsTargetProcess("stream.exe", "D:" + sep + "Games" + sep + "START" + sep + "bin" + sep + "stream.exe", names2, folders2));
+                check("文件夹外不命中",
+                      !GuardApp.IsTargetProcess("other.exe", "D:" + sep + "Games" + sep + "Other" + sep + "other.exe", names2, folders2));
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  目标匹配: " + ex.Message);
                 fail++;
             }
 
