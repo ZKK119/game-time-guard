@@ -24,7 +24,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.8")]
+[assembly: System.Reflection.AssemblyVersion("1.7.9")]
 
 namespace SoftwareGuard
 {
@@ -733,6 +733,7 @@ namespace SoftwareGuard
         private bool _warnedLast;
         private bool _fsLogged;
         private string _lastFgName = "";
+        public static bool Elevated;
         private bool _alertLogged;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
@@ -745,6 +746,13 @@ namespace SoftwareGuard
         public GuardApp()
         {
             _dir = AppDomain.CurrentDomain.BaseDirectory;
+            try
+            {
+                var id = System.Security.Principal.WindowsIdentity.GetCurrent();
+                var pr = new System.Security.Principal.WindowsPrincipal(id);
+                Elevated = pr.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+            }
+            catch { }
             _cfgPath = Path.Combine(_dir, "config.json");
             _usagePath = Path.Combine(_dir, "usage.json");
             _logPath = Path.Combine(_dir, "usage.log");
@@ -783,6 +791,9 @@ namespace SoftwareGuard
 
             _sync = System.Threading.SynchronizationContext.Current;
             StartBridge();
+            AppendLog("启动 v" + typeof(GuardApp).Assembly.GetName().Version.ToString(3)
+                      + "；权限：" + (Elevated ? "管理员（可以结束提权运行的程序）" : "普通（无法结束以管理员运行的程序）")
+                      + "；被控程序 " + _cfg.Targets.Count + " 项");
 
             SyncAutoStart();
             if (!IsElevated())
@@ -1113,6 +1124,54 @@ namespace SoftwareGuard
             return _pathMap;
         }
 
+        /// 守护自己、以及启动它的父进程链，一律不动（否则可能把自己杀掉）
+        private static bool IsSelfOrRelative(Process p)
+        {
+            try
+            {
+                var me = Process.GetCurrentProcess();
+                if (p.Id == me.Id) return true;
+                var mine = (SafePath(me) ?? "").Trim();
+                var other = (SafePath(p) ?? "").Trim();
+                if (mine.Length > 0 && string.Equals(mine, other, StringComparison.OrdinalIgnoreCase)) return true;
+                // 父进程链（守护是被计划任务/资源管理器拉起的，那些也不能动）
+                var parent = ParentPid(p.Id);
+                for (var i = 0; i < 4 && parent > 0; i++)
+                {
+                    if (parent == me.Id) return true;
+                    parent = ParentPid(parent);
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static Dictionary<int, int> _ppidMap = new Dictionary<int, int>();
+        private static DateTime _ppidAt = DateTime.MinValue;
+
+        private static int ParentPid(int pid)
+        {
+            if ((DateTime.Now - _ppidAt).TotalSeconds > 10)
+            {
+                _ppidAt = DateTime.Now;
+                var map = new Dictionary<int, int>();
+                try
+                {
+                    using (var q = new ManagementObjectSearcher("SELECT ProcessId, ParentProcessId FROM Win32_Process"))
+                    using (var all = q.Get())
+                        foreach (ManagementObject mo in all)
+                        {
+                            try { map[Convert.ToInt32(mo["ProcessId"])] = Convert.ToInt32(mo["ParentProcessId"]); }
+                            catch { }
+                        }
+                }
+                catch { }
+                _ppidMap = map;
+            }
+            int ppid;
+            return _ppidMap.TryGetValue(pid, out ppid) ? ppid : 0;
+        }
+
         private static string SafePath(Process p)
         {
             try { return p.MainModule == null ? null : p.MainModule.FileName; }
@@ -1243,6 +1302,16 @@ namespace SoftwareGuard
 
         // ---------- 主循环 ----------
         private void Tick()
+        {
+            try { TickCore(); }
+            catch (Exception ex)
+            {
+                // 守护不能因为一处异常整只挂掉
+                try { AppendLog("内部错误：" + ex.GetType().Name + " " + ex.Message); } catch { }
+            }
+        }
+
+        private void TickCore()
         {
             var now = DateTime.Now;
             var last = _lastTick == DateTime.MinValue ? now : _lastTick;
@@ -1391,7 +1460,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.7.8" },
+                { "version", "1.7.9" },
             };
         }
 
@@ -1532,7 +1601,8 @@ namespace SoftwareGuard
         {
             var targets = ActiveNames();
             var folders = TargetFolders();
-            var killed = 0;
+            var done = new List<string>();
+            var failed = new List<string>();
             var needPath = folders.Count > 0;
             var paths = needPath ? ProcessPaths() : null;
             foreach (var p in Process.GetProcesses())
@@ -1548,6 +1618,7 @@ namespace SoftwareGuard
                     }
                     if (!hit)
                         continue;
+                    if (IsSelfOrRelative(p)) continue;
                     try
                     {
                         if (_cfg.MinimizeWindow && p.MainWindowHandle != IntPtr.Zero)
@@ -1555,13 +1626,24 @@ namespace SoftwareGuard
                         if (_cfg.KillProcess)
                         {
                             p.Kill();
-                            killed++;
+                            if (p.WaitForExit(4000)) done.Add(pname + "#" + p.Id);
+                            else failed.Add(pname + "#" + p.Id + "(未退出)");
                         }
+                        else done.Add(pname + "#" + p.Id);
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        var why = ex is System.ComponentModel.Win32Exception && ((System.ComponentModel.Win32Exception)ex).NativeErrorCode == 5
+                            ? "拒绝访问：需要以管理员身份运行守护"
+                            : ex.GetType().Name;
+                        failed.Add(pname + "#" + p.Id + "(" + why + ")");
+                    }
                 }
             }
-            AppendLog("执行限制：" + (_cfg.KillProcess ? "结束进程 " + killed + " 个" : "最小化") );
+            var line = _cfg.KillProcess ? "结束进程 " + done.Count + " 个" : "最小化 " + done.Count + " 个";
+            if (done.Count > 0) line += "：" + string.Join("、", done.ToArray());
+            if (failed.Count > 0) line += "；失败 " + failed.Count + " 个：" + string.Join("、", failed.ToArray());
+            AppendLog("执行限制：" + line);
             _violationSince = DateTime.MinValue;
             HideAlert();
         }
