@@ -730,6 +730,7 @@ namespace SoftwareGuard
         private bool _warnedLast;
         private bool _fsLogged;
         private string _lastFgName = "";
+        private bool _alertLogged;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
         private DateTime _pausedUntil = DateTime.MinValue;
@@ -1230,6 +1231,16 @@ namespace SoftwareGuard
             var isPlaying = fgInfo.Ok && IsTargetProcess(fgInfo.Name, fgInfo.Path, targets, folders);
             LogForeground(fgInfo.Name, fgInfo.Path);
 
+            // 会话开始：先清提醒标记，再做全屏/声音判断（否则刚设的标记会被清掉）
+            if (isPlaying && !_playing)
+            {
+                _playing = true;
+                _warnedNear = false;
+                _warnedLast = false;
+                _fsLogged = false;
+                ShowStartNotice();
+            }
+
             var fullscreen = isPlaying && Native.ForegroundIsFullscreen();
             UpdateHud(isPlaying && !fullscreen);
 
@@ -1259,18 +1270,7 @@ namespace SoftwareGuard
                 _fsLogged = false;
             }
 
-            if (isPlaying)
-            {
-                if (!_playing)
-                {
-                    _playing = true;
-                    _warnedNear = false;
-                    _warnedLast = false;
-                    _fsLogged = false;
-                    ShowStartNotice();
-                }
-                _lastPlayAt = now;
-            }
+            if (isPlaying) _lastPlayAt = now;
             else if (_playing && (now - _lastPlayAt).TotalMinutes >= 2)
             {
                 _playing = false;          // 离开超过 2 分钟，下次再进来重新提示
@@ -1296,6 +1296,7 @@ namespace SoftwareGuard
                     UpdateTooltip();
                 }
                 _violationSince = DateTime.MinValue;
+                _alertLogged = false;
                 HideAlert();
             }
 
@@ -1356,7 +1357,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.7.5" },
+                { "version", "1.7.7" },
             };
         }
 
@@ -1396,7 +1397,7 @@ namespace SoftwareGuard
                     .Replace("{used}", usedMin + " 分钟")
                     .Replace("{quota}", _cfg.DailyMinutes + " 分钟");
                 if (_notice != null) { try { _notice.Close(); } catch { } _notice = null; }
-                _notice = new NoticeForm(_cfg.StartNoticeTitle, body, _cfg.StartNoticeSeconds);
+                _notice = new NoticeForm(_cfg.StartNoticeTitle, body, _cfg.StartNoticeSeconds, true);
                 _notice.FormClosed += (s2, e2) => { _notice = null; };
                 _notice.Show();
                 AppendLog("开始提示已显示（" + _cfg.StartNoticeSeconds + " 秒）");
@@ -1409,11 +1410,18 @@ namespace SoftwareGuard
         {
             try
             {
-                for (var i = 0; i < times; i++)
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
                 {
-                    System.Media.SystemSounds.Exclamation.Play();
-                    System.Threading.Thread.Sleep(700);
-                }
+                    try
+                    {
+                        for (var i = 0; i < times; i++)
+                        {
+                            System.Media.SystemSounds.Exclamation.Play();
+                            System.Threading.Thread.Sleep(700);
+                        }
+                    }
+                    catch { }
+                });
             }
             catch { }
         }
@@ -1470,6 +1478,9 @@ namespace SoftwareGuard
                 _alert = new AlertForm(reason, auto, _cfg.KillProcess ? _cfg.GraceSeconds : -1, _cfg);
                 _alert.FormClosed += (s, e) => { _alert = null; };
                 _alert.Show();
+                if (!_alertLogged) { _alertLogged = true; AppendLog("到点提示已显示：" + reason); }
+                // 全屏时这张卡片看不见，补一声提示音，别让孩子"莫名其妙被最小化"
+                if (_cfg.SoundEnabled && Native.ForegroundIsFullscreen()) PlayChime(2);
             }
             else
             {
@@ -2690,8 +2701,9 @@ namespace SoftwareGuard
     {
         private readonly Timer _closer;
 
-        public NoticeForm(string title, string body, int seconds)
+        public NoticeForm(string title, string body, int seconds, bool nonActivate = false)
         {
+            _noActivate = nonActivate;
             Text = "SoftwareGuardNotice";
             AutoScaleMode = AutoScaleMode.None;
             FormBorderStyle = FormBorderStyle.None;
@@ -2739,6 +2751,20 @@ namespace SoftwareGuard
         {
             _closer.Stop();
             base.OnFormClosed(e);
+        }
+
+        private bool _noActivate;
+
+        protected override bool ShowWithoutActivation { get { return _noActivate; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                if (_noActivate) cp.ExStyle |= 0x08000000;   // WS_EX_NOACTIVATE
+                return cp;
+            }
         }
     }
 
