@@ -14,3 +14,12 @@ desktop/config.json
 desktop/usage.json
 desktop/usage.log
 .guard_pw.py
+
+# 运行时产物（口令/配置/用量，绝不入库）
+desktop/guard.auth
+desktop/config.json
+desktop/usage.json
+desktop/usage.log
+desktop/selftest.log
+desktop/layout.log
+config.json
