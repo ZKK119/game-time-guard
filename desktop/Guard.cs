@@ -24,7 +24,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.9")]
+[assembly: System.Reflection.AssemblyVersion("1.8.0")]
 
 namespace SoftwareGuard
 {
@@ -1460,7 +1460,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.7.9" },
+                { "version", "1.8.0" },
             };
         }
 
@@ -2093,6 +2093,8 @@ namespace SoftwareGuard
         private Button _startResetBtn;
         private RadioButton _rbDaily;
         private RadioButton _rbWeekly;
+        private Label _dailyUnit;
+        private Label _weeklyUnit;
         private NumericUpDown _weekly;
         private CheckBox _bridgeOn;
         private NumericUpDown _bridgePort;
@@ -2219,18 +2221,36 @@ namespace SoftwareGuard
 
             // 2) 时间
             var page2 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
-            _rbDaily = new RadioButton { Text = "每日额度", Left = 16, Top = 14, Width = 110, Checked = true };
-            _rbWeekly = new RadioButton { Text = "每周固定额度", Left = 140, Top = 14, Width = 140 };
-            var quotaLabel = new Label { Text = "每日（分钟）", Left = 16, Top = 46, Width = 110, Height = 20, AutoSize = false };
-            _daily = new NumericUpDown { Left = 130, Top = 44, Width = 80, Minimum = 0, Maximum = 1440 };
-            var weekLabel = new Label { Text = "每周（分钟）", Left = 16, Top = 76, Width = 110, Height = 20, AutoSize = false, ForeColor = Theme.Muted };
-            _weekly = new NumericUpDown { Left = 130, Top = 74, Width = 80, Minimum = 0, Maximum = 10080 };
-            var dayPanel = new Panel { Left = 10, Top = 106, Width = 520, Height = 250, AutoScroll = true };
+            var modeTitle = new Label
+            {
+                Text = "额度用哪种算法",
+                Left = 16, Top = 8, Width = 300, Height = 22, AutoSize = false,
+                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+            };
+            _rbDaily = new RadioButton { Text = "每日额度", Left = 16, Top = 36, Width = 92, Height = 24, Checked = true };
+            _daily = new NumericUpDown { Left = 112, Top = 36, Width = 76, Minimum = 0, Maximum = 1440 };
+            _dailyUnit = new Label { Text = "分钟/天", Left = 196, Top = 39, Width = 60, Height = 20, AutoSize = false, ForeColor = Theme.Muted };
+
+            _rbWeekly = new RadioButton { Text = "每周额度", Left = 268, Top = 36, Width = 92, Height = 24 };
+            _rbDaily.CheckedChanged += (s2, e2) => SyncQuotaMode();
+            _rbWeekly.CheckedChanged += (s2, e2) => SyncQuotaMode();
+            _weekly = new NumericUpDown { Left = 364, Top = 36, Width = 76, Minimum = 0, Maximum = 10080 };
+            _weeklyUnit = new Label { Text = "分钟/周", Left = 448, Top = 39, Width = 70, Height = 20, AutoSize = false, ForeColor = Theme.Muted };
+
+            var sepLine = new Panel { Left = 16, Top = 70, Width = 548, Height = 1, BackColor = Color.FromArgb(226, 230, 236) };
+
+            var dayTitle = new Label
+            {
+                Text = "每日开放时段（时段外一律不允许，和上面的额度是\"同时满足\"关系）",
+                Left = 16, Top = 80, Width = 548, Height = 22, AutoSize = false,
+                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+            };
+            var dayPanel = new Panel { Left = 16, Top = 108, Width = 548, Height = 252, AutoScroll = true };
             for (int i = 0; i < DayKeys.Length; i++)
             {
-                var y = 6 + i * 40;
+                var y = 4 + i * 35;
                 var k = DayKeys[i];
-                var on = new CheckBox { Text = DayNames[i], Left = 6, Top = y + 3, Width = 70 };
+                var on = new CheckBox { Text = DayNames[i], Left = 6, Top = y + 4, Width = 70 };
                 var st = new DateTimePicker
                 {
                     Format = DateTimePickerFormat.Custom,
@@ -2253,13 +2273,13 @@ namespace SoftwareGuard
             }
             var hint = new Label
             {
-                Text = "时段外、或额度用完 → 先提示再关。额度按“前台窗口 + 有键鼠操作”累计。",
-                Left = 16, Top = 356, Width = 520, Height = 40, ForeColor = Color.DimGray,
+                Text = "额度按\"前台窗口 + 有键鼠操作\"累计；时段外或额度用完 → 先提示再处理。",
+                Left = 16, Top = 368, Width = 548, Height = 22, ForeColor = Color.DimGray,
             };
             _presetBtn = new Button
             {
                 Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
-                Left = 16, Top = 406, Width = 420, Height = 32,
+                Left = 16, Top = 396, Width = 460, Height = 32,
             };
             _presetBtn.Click += (s2, e2) =>
             {
@@ -2267,55 +2287,74 @@ namespace SoftwareGuard
                 {
                     var on = k == "fri" || k == "sat" || k == "sun";
                     _dayOn[k].Checked = on;
-                    var st = on ? 20 * 60 : 9 * 60;
-                    _dayStart[k].Value = DateTime.Today.AddMinutes(st);
-                    _dayEnd[k].Value = DateTime.Today.AddMinutes(on ? 21 * 60 : 21 * 60);
+                    _dayStart[k].Value = DateTime.Today.AddMinutes(20 * 60);
+                    _dayEnd[k].Value = DateTime.Today.AddMinutes(21 * 60);
                 }
                 _daily.Value = 60;
                 MessageBox.Show(
-                    "已填入：周五/周六/周日 20:00–21:00，每日 60 分钟。\r\n\r\n"
+                    "已填入：周五/周六/周日 20:00–21:00，每日 60 分钟。" + Environment.NewLine + Environment.NewLine
                     + "法定节假日请到「例外日期」页逐天添加，时段同样填 20:00–21:00。",
                     "按国标预设", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
-            page2.Controls.Add(_presetBtn);
-            page2.Controls.AddRange(new Control[] { quotaLabel, _daily, dayPanel, hint });
+            page2.Controls.AddRange(new Control[]
+            {
+                modeTitle, _rbDaily, _daily, _dailyUnit,
+                _rbWeekly, _weekly, _weeklyUnit, sepLine,
+                dayTitle, dayPanel, hint, _presetBtn,
+            });
             AddPage("时间规则", page2);
 
             // 3) 行为
             var page3 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
-            _warn = new NumericUpDown { Left = 190, Top = 20, Width = 70, Minimum = 5, Maximum = 300, Value = 30 };
-            _grace = new NumericUpDown { Left = 190, Top = 56, Width = 70, Minimum = 0, Maximum = 300, Value = 15 };
-            _kill = new CheckBox { Text = "宽限期结束后结束进程", Left = 20, Top = 96, Width = 260, Checked = true };
-            _minimize = new CheckBox { Text = "先最小化窗口", Left = 20, Top = 124, Width = 260, Checked = true };
-            _autoStart = new CheckBox { Text = "开机自动启动（当前用户）", Left = 20, Top = 160, Width = 260 };
-            _hudOn = new CheckBox { Text = "在游戏画面上显示计时角标（已玩 / 剩余）", Left = 20, Top = 196, Width = 320, Checked = true };
-            _hudCorner = new ComboBox { Left = 96, Top = 226, Width = 110, DropDownStyle = ComboBoxStyle.DropDownList };
+            Func<string, int, Label> sec = delegate(string text, int top)
+            {
+                return new Label
+                {
+                    Text = text, Left = 16, Top = top, Width = 420, Height = 22, AutoSize = false,
+                    Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+                };
+            };
+
+            _warn = new NumericUpDown { Left = 190, Top = 36, Width = 70, Minimum = 5, Maximum = 300, Value = 30 };
+            _grace = new NumericUpDown { Left = 190, Top = 66, Width = 70, Minimum = 0, Maximum = 300, Value = 15 };
+            _kill = new CheckBox { Text = "宽限期结束后结束进程（推荐，云游戏/启动器必须勾）", Left = 16, Top = 104, Width = 460, Height = 24, Checked = true };
+            _minimize = new CheckBox { Text = "先最小化窗口（最小化会打破全屏，提示卡片才看得见）", Left = 16, Top = 130, Width = 460, Height = 24, Checked = true };
+            _autoStart = new CheckBox { Text = "开机自动启动（当前用户）", Left = 16, Top = 156, Width = 300, Height = 24 };
+
+            _hudOn = new CheckBox { Text = "在游戏画面上显示计时角标（已玩 / 剩余）", Left = 16, Top = 196, Width = 340, Height = 24, Checked = true };
+            _hudCorner = new ComboBox { Left = 100, Top = 226, Width = 110, DropDownStyle = ComboBoxStyle.DropDownList };
             _hudCorner.Items.AddRange(new object[] { "右上角", "左上角", "右下角", "左下角" });
-            _hudScale = new NumericUpDown { Left = 300, Top = 226, Width = 70, Minimum = 80, Maximum = 180, Increment = 10, Value = 100 };
+            _hudScale = new NumericUpDown { Left = 310, Top = 226, Width = 70, Minimum = 80, Maximum = 180, Increment = 10, Value = 100 };
+
             page3.Controls.AddRange(new Control[]
             {
-                new Label { Text = "提示多少秒后自动处理", Left = 20, Top = 23, Width = 160 }, _warn,
-                new Label { Text = "再等多少秒后结束进程", Left = 20, Top = 59, Width = 160 }, _grace,
-                _kill, _minimize, _autoStart, _hudOn,
-                new Label { Text = "角标位置", Left = 20, Top = 229, Width = 70 }, _hudCorner,
-                new Label { Text = "大小 %", Left = 232, Top = 229, Width = 60 }, _hudScale,
+                sec("到点后怎么处理", 8),
+                new Label { Text = "先提示多少秒", Left = 16, Top = 39, Width = 160, Height = 20, AutoSize = false, ForeColor = Theme.Ink }, _warn,
+                new Label { Text = "再等多少秒执行", Left = 16, Top = 69, Width = 160, Height = 20, AutoSize = false, ForeColor = Theme.Ink }, _grace,
+                _kill, _minimize, _autoStart,
+
+                _hudOn,
+                new Label { Text = "角标位置", Left = 40, Top = 229, Width = 60, Height = 20, AutoSize = false, ForeColor = Color.DimGray }, _hudCorner,
+                new Label { Text = "大小 %", Left = 240, Top = 229, Width = 60, Height = 20, AutoSize = false, ForeColor = Color.DimGray }, _hudScale,
                 new Label
                 {
-                    Text = "角标只在被控程序处于前台时出现，鼠标可以穿透，不挡操作。",
-                    Left = 20, Top = 250, Width = 480, Height = 20, ForeColor = Color.DimGray,
+                    Text = "角标只在被控程序处于前台时出现，鼠标穿透，不挡操作。",
+                    Left = 40, Top = 250, Width = 480, Height = 20, ForeColor = Color.DimGray,
                 },
+
+                sec("全屏与提醒", 280),
                 _hudFs = new CheckBox
                 {
                     Text = "全屏时也尝试显示角标（无边框全屏有效，独占全屏无效）",
-                    Left = 20, Top = 274, Width = 460, Height = 24,
+                    Left = 16, Top = 306, Width = 500, Height = 24,
                 },
                 _soundOn = new CheckBox
                 {
-                    Text = "游戏全屏（看不到角标）时改用声音提醒", Left = 20, Top = 304, Width = 320, Height = 24, Checked = true,
+                    Text = "看不到角标时改用声音提醒", Left = 16, Top = 332, Width = 300, Height = 24, Checked = true,
                 },
-                new Label { Text = "剩余", Left = 40, Top = 336, Width = 40, Height = 20, AutoSize = false, ForeColor = Theme.Ink },
-                _soundMin = new NumericUpDown { Left = 82, Top = 334, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
-                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 336, Width = 320, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+                new Label { Text = "剩余", Left = 40, Top = 362, Width = 40, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+                _soundMin = new NumericUpDown { Left = 82, Top = 360, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
+                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 362, Width = 340, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
             });
             AddPage("到时行为", page3);
 
@@ -2607,7 +2646,11 @@ namespace SoftwareGuard
         {
             var weekly = _rbWeekly.Checked;
             _daily.Enabled = !weekly;
+            _dailyUnit.Enabled = !weekly;
             _weekly.Enabled = weekly;
+            _weeklyUnit.Enabled = weekly;
+            _dailyUnit.ForeColor = weekly ? Color.Silver : Theme.Muted;
+            _weeklyUnit.ForeColor = weekly ? Theme.Muted : Color.Silver;
         }
 
         private string PosValue()
