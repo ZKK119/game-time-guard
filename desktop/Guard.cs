@@ -24,7 +24,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.7.7")]
+[assembly: System.Reflection.AssemblyVersion("1.7.8")]
 
 namespace SoftwareGuard
 {
@@ -101,6 +101,7 @@ namespace SoftwareGuard
         public bool ExtensionEnabled { get; set; }   // 是否允许浏览器插件生效
         public bool SoundEnabled { get; set; }       // 全屏看不到角标时改用声音提醒
         public int SoundWarnMinutes { get; set; }    // 剩余多少分钟时响一声
+        public bool HudOnFullscreen { get; set; }    // 全屏时也尝试显示角标（无边框全屏有效）
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -137,6 +138,7 @@ namespace SoftwareGuard
             ExtensionEnabled = true;
             SoundEnabled = true;
             SoundWarnMinutes = 5;
+            HudOnFullscreen = false;
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -774,7 +776,8 @@ namespace SoftwareGuard
             _tray.ContextMenuStrip = menu;
             _tray.DoubleClick += (s, e) => OpenSettings();
 
-            _timer = new Timer { Interval = Math.Max(1, _cfg.PollSeconds) * 1000 };
+            // 固定 1 秒：计时用时间戳差值，轮询快一点不增加误差，到点反应更及时
+            _timer = new Timer { Interval = 1000 };
             _timer.Tick += (s, e) => Tick();
             _timer.Start();
 
@@ -1273,7 +1276,7 @@ namespace SoftwareGuard
             }
 
             var fullscreen = isPlaying && Native.ForegroundIsFullscreen();
-            UpdateHud(isPlaying && !fullscreen);
+            UpdateHud(isPlaying && (!fullscreen || _cfg.HudOnFullscreen));
 
             if (isPlaying && fullscreen && _cfg.SoundEnabled)
             {
@@ -1388,7 +1391,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.7.7" },
+                { "version", "1.7.8" },
             };
         }
 
@@ -1910,13 +1913,49 @@ namespace SoftwareGuard
             catch { }
         }
 
-        public void UpdateCountdown(double autoSeconds, double late)
+        private DateTime _deadline = DateTime.MinValue;
+        private bool _overGrace;
+        private Timer _clock;
+
+        /// 弹窗自己按 250ms 走表，读的是截止时刻，所以轮询间隔多大都不会跳秒
+        private void StartClock(double autoSeconds)
         {
-            var text = Fill(_countTpl, "", autoSeconds);
-            if (autoSeconds <= 0) text = "正在关闭…";
-            if (late >= 0 && autoSeconds <= 0) text = "已超过宽限时间";
+            _deadline = DateTime.Now.AddSeconds(Math.Max(0, autoSeconds));
+            if (_clock == null)
+            {
+                _clock = new Timer { Interval = 250 };
+                _clock.Tick += (s2, e2) => PaintCountdown();
+            }
+            _clock.Start();
+            PaintCountdown();
+        }
+
+        private void PaintCountdown()
+        {
+            if (IsDisposed) return;
+            var left = (_deadline - DateTime.Now).TotalSeconds;
+            string text;
+            if (_overGrace) text = "已超过宽限时间";
+            else if (left <= 0)
+            {
+                text = Fill(_countTpl, "", 0);
+                if (Empty(_countTpl)) text = "正在关闭…";
+            }
+            else text = Fill(_countTpl, "", left);
             _count.Text = text;
             _count.Visible = !Empty(text);
+        }
+
+        public void UpdateCountdown(double autoSeconds, double late)
+        {
+            _overGrace = (late >= 0 && autoSeconds <= 0);
+            StartClock(autoSeconds);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_clock != null) { try { _clock.Stop(); _clock.Dispose(); } catch { } _clock = null; }
+            base.OnFormClosed(e);
         }
     }
 
@@ -1979,6 +2018,7 @@ namespace SoftwareGuard
         private CheckBox _extOn;
         private Label _bridgeState;
         private CheckBox _soundOn;
+        private CheckBox _hudFs;
         private NumericUpDown _soundMin;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
@@ -2180,15 +2220,20 @@ namespace SoftwareGuard
                 new Label
                 {
                     Text = "角标只在被控程序处于前台时出现，鼠标可以穿透，不挡操作。",
-                    Left = 20, Top = 258, Width = 480, Height = 22, ForeColor = Color.DimGray,
+                    Left = 20, Top = 250, Width = 480, Height = 20, ForeColor = Color.DimGray,
+                },
+                _hudFs = new CheckBox
+                {
+                    Text = "全屏时也尝试显示角标（无边框全屏有效，独占全屏无效）",
+                    Left = 20, Top = 274, Width = 460, Height = 24,
                 },
                 _soundOn = new CheckBox
                 {
-                    Text = "游戏全屏（看不到角标）时改用声音提醒", Left = 20, Top = 292, Width = 320, Height = 24, Checked = true,
+                    Text = "游戏全屏（看不到角标）时改用声音提醒", Left = 20, Top = 304, Width = 320, Height = 24, Checked = true,
                 },
-                new Label { Text = "剩余", Left = 40, Top = 324, Width = 40, Height = 20, AutoSize = false, ForeColor = Theme.Ink },
-                _soundMin = new NumericUpDown { Left = 82, Top = 322, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
-                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 324, Width = 320, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+                new Label { Text = "剩余", Left = 40, Top = 336, Width = 40, Height = 20, AutoSize = false, ForeColor = Theme.Ink },
+                _soundMin = new NumericUpDown { Left = 82, Top = 334, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
+                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 336, Width = 320, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
             });
             AddPage("到时行为", page3);
 
@@ -2504,6 +2549,7 @@ namespace SoftwareGuard
             _tokenBox.Text = _cfg.BridgeToken;
             _extOn.Checked = _cfg.ExtensionEnabled;
             _soundOn.Checked = _cfg.SoundEnabled;
+            _hudFs.Checked = _cfg.HudOnFullscreen;
             _soundMin.Value = _cfg.SoundWarnMinutes;
             SyncQuotaMode();
             _bridgePort.Enabled = _bridgeOn.Checked;
@@ -2577,6 +2623,7 @@ namespace SoftwareGuard
             cfg.BridgeToken = _tokenBox.Text.Trim();
             cfg.ExtensionEnabled = _extOn.Checked;
             cfg.SoundEnabled = _soundOn.Checked;
+            cfg.HudOnFullscreen = _hudFs.Checked;
             cfg.SoundWarnMinutes = (int)_soundMin.Value;
             cfg.WarnSeconds = (int)_warn.Value;
             cfg.GraceSeconds = (int)_grace.Value;
