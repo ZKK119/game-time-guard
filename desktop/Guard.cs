@@ -16,6 +16,7 @@ using System.Net.Sockets;
 using System.Threading;
 using Timer = System.Windows.Forms.Timer;
 using System.Runtime.InteropServices;
+using System.Management;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -1079,6 +1080,36 @@ namespace SoftwareGuard
             return list;
         }
 
+        private Dictionary<int, string> _pathMap = new Dictionary<int, string>();
+        private DateTime _pathMapAt = DateTime.MinValue;
+
+        /// 一次 WMI 查出所有进程路径并缓存 5 秒；只在配置了"文件夹"目标时才需要
+        private Dictionary<int, string> ProcessPaths()
+        {
+            if ((DateTime.Now - _pathMapAt).TotalSeconds <= 5) return _pathMap;
+            _pathMapAt = DateTime.Now;
+            _pathMap = new Dictionary<int, string>();
+            try
+            {
+                using (var q = new ManagementObjectSearcher("SELECT ProcessId, ExecutablePath FROM Win32_Process"))
+                using (var all = q.Get())
+                {
+                    foreach (ManagementObject mo in all)
+                    {
+                        try
+                        {
+                            var pid = Convert.ToInt32(mo["ProcessId"]);
+                            var path = mo["ExecutablePath"] as string;
+                            if (!string.IsNullOrEmpty(path)) _pathMap[pid] = path;
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+            return _pathMap;
+        }
+
         private static string SafePath(Process p)
         {
             try { return p.MainModule == null ? null : p.MainModule.FileName; }
@@ -1499,10 +1530,20 @@ namespace SoftwareGuard
             var targets = ActiveNames();
             var folders = TargetFolders();
             var killed = 0;
+            var needPath = folders.Count > 0;
+            var paths = needPath ? ProcessPaths() : null;
             foreach (var p in Process.GetProcesses())
             {
                 {
-                    if (!IsTargetProcess(p.ProcessName.ToLowerInvariant() + ".exe", SafePath(p), targets, folders))
+                    var pname = p.ProcessName.ToLowerInvariant() + ".exe";
+                    var hit = targets.Contains(pname);
+                    if (!hit && needPath)
+                    {
+                        string path;
+                        if (paths.TryGetValue(p.Id, out path))
+                            hit = IsTargetProcess(null, path, targets, folders);
+                    }
+                    if (!hit)
                         continue;
                     try
                     {
@@ -1760,6 +1801,18 @@ namespace SoftwareGuard
     // ---------------- 到时提示窗 ----------------
     public class AlertForm : Form
     {
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000;      // WS_EX_NOACTIVATE：不抢前台焦点
+                return cp;
+            }
+        }
+
         private readonly Label _title;
         private readonly Label _detail;
         private readonly Label _count;
