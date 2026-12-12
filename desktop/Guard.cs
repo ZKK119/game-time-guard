@@ -320,16 +320,280 @@ namespace SoftwareGuard
 
     public class Usage
     {
+        public int schemaVersion { get; set; }
+        public string MigrationCutoverUtc { get; set; }
+        public bool MigrationComplete { get; set; }
+        public Dictionary<string, double> LegacyAdjustments { get; set; }
+        public List<UsageSession> Sessions { get; set; }
+        public Dictionary<string, double> EventIds { get; set; }
+        public Dictionary<string, double> DailySummary { get; set; }
         public string Date { get; set; }
         public double UsedMs { get; set; }
         public Dictionary<string, double> ByTarget { get; set; }
-        public Dictionary<string, double> History { get; set; }   // 日期 → 当天已用毫秒（用于周额度）
+        public Dictionary<string, double> History { get; set; }   // 本地日期 → 当天已用毫秒（用于周额度）
 
         public Usage()
         {
+            schemaVersion = 2;
+            MigrationCutoverUtc = "";
+            MigrationComplete = false;
+            LegacyAdjustments = new Dictionary<string, double>();
+            Sessions = new List<UsageSession>();
+            EventIds = new Dictionary<string, double>(StringComparer.Ordinal);
+            DailySummary = new Dictionary<string, double>();
             Date = "";
             ByTarget = new Dictionary<string, double>();
             History = new Dictionary<string, double>();
+        }
+    }
+
+    public class UsageSession
+    {
+        public string EventId { get; set; }
+        public string StartUtc { get; set; }
+        public string EndUtc { get; set; }
+        public string LocalDate { get; set; }
+        public double Milliseconds { get; set; }
+
+        public UsageSession()
+        {
+            EventId = "";
+            StartUtc = "";
+            EndUtc = "";
+            LocalDate = "";
+        }
+    }
+
+    internal static class UsagePersistence
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        internal static Action<string, string> ReplaceFile = delegate(string source, string destination)
+        {
+            if (File.Exists(destination)) File.Replace(source, destination, null);
+            else File.Move(source, destination);
+        };
+
+        public static Usage Load(string path, DateTime localNow, DateTime utcNow, Action<string> log)
+        {
+            byte[] original;
+            try
+            {
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var memory = new MemoryStream())
+                {
+                    stream.CopyTo(memory);
+                    original = memory.ToArray();
+                }
+            }
+            catch (FileNotFoundException) { return NewUsage(localNow, utcNow); }
+            catch (DirectoryNotFoundException) { return NewUsage(localNow, utcNow); }
+            catch (Exception ex)
+            {
+                Log(log, "Usage read failed; no empty ledger substituted: " + ex.GetType().Name + ": " + ex.Message);
+                throw;
+            }
+            Usage usage;
+            try
+            {
+                var text = new UTF8Encoding(false, true).GetString(original);
+                var raw = Json.Deserialize<Dictionary<string, object>>(text);
+                if (raw == null) throw new InvalidDataException("Usage JSON root must be an object.");
+                usage = Json.Deserialize<Usage>(text);
+                if (usage == null) throw new InvalidDataException("Usage JSON did not deserialize.");
+                if (!raw.ContainsKey("schemaVersion"))
+                {
+                    ValidateLegacy(usage);
+                    var migrated = NewUsage(localNow, utcNow);
+                    migrated.Date = usage.Date;
+                    migrated.UsedMs = usage.UsedMs;
+                    migrated.ByTarget = usage.ByTarget ?? new Dictionary<string, double>();
+                    migrated.History = usage.History ?? new Dictionary<string, double>();
+                    foreach (var pair in migrated.History) migrated.LegacyAdjustments[pair.Key] = pair.Value;
+                    migrated.LegacyAdjustments[migrated.Date] = migrated.UsedMs;
+                    migrated.MigrationComplete = true;
+                    Save(path, migrated, log);
+                    return migrated;
+                }
+                if (usage.schemaVersion != 2 || !usage.MigrationComplete ||
+                    string.IsNullOrEmpty(usage.MigrationCutoverUtc))
+                    throw new InvalidDataException("Unsupported or incomplete Usage schema.");
+                NormalizeAndValidate(usage);
+                return usage;
+            }
+            catch (Exception ex)
+            {
+                Log(log, "Usage load/migration failed; original file left unchanged: " + ex.GetType().Name + ": " + ex.Message);
+                throw new InvalidDataException("Usage load/migration failed; original file was not replaced.", ex);
+            }
+        }
+
+        public static Usage NewUsage(DateTime localNow, DateTime utcNow)
+        {
+            var usage = new Usage();
+            usage.Date = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            usage.MigrationCutoverUtc = utcNow.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+            usage.MigrationComplete = true;
+            return usage;
+        }
+
+        public static void Save(string path, Usage usage, Action<string> log)
+        {
+            if (usage == null) throw new ArgumentNullException("usage");
+            NormalizeAndValidate(usage);
+            var bytes = new UTF8Encoding(false).GetBytes(Json.Serialize(usage));
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            var temp = Path.Combine(dir, Path.GetFileName(path) + ".tmp." + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    stream.Write(bytes, 0, bytes.Length);
+                    stream.Flush(true);
+                }
+                var verified = Json.Deserialize<Usage>(new UTF8Encoding(false, true).GetString(File.ReadAllBytes(temp)));
+                NormalizeAndValidate(verified);
+                ReplaceFile(temp, path);
+            }
+            catch (Exception ex)
+            {
+                Log(log, "Usage atomic save failed; destination was not intentionally modified: " + ex.GetType().Name + ": " + ex.Message);
+                throw;
+            }
+            finally
+            {
+                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+            }
+        }
+
+        public static double AddEvent(Usage usage, string eventId, DateTime startUtc, DateTime endUtc,
+                                      string source, TimeZoneInfo zone)
+        {
+            if (usage == null) throw new ArgumentNullException("usage");
+            if (string.IsNullOrWhiteSpace(eventId)) throw new ArgumentException("eventId is required.");
+            if (startUtc.Kind != DateTimeKind.Utc || endUtc.Kind != DateTimeKind.Utc || endUtc < startUtc)
+                throw new ArgumentException("Event interval must be ordered UTC values.");
+            if (endUtc <= startUtc) throw new ArgumentException("Event interval must have positive duration.");
+            double confirmation;
+            if (usage.EventIds.TryGetValue(eventId, out confirmation)) return confirmation;
+            var cutover = DateTime.Parse(usage.MigrationCutoverUtc, CultureInfo.InvariantCulture,
+                DateTimeStyles.RoundtripKind).ToUniversalTime();
+            if (startUtc < cutover) startUtc = cutover;
+            if (endUtc <= startUtc)
+            {
+                usage.EventIds[eventId] = 0;
+                return 0;
+            }
+            var cursor = startUtc;
+            while (cursor < endUtc)
+            {
+                var local = TimeZoneInfo.ConvertTimeFromUtc(cursor, zone);
+                var day = local.Date;
+                var boundaryLocal = DateTime.SpecifyKind(day.AddDays(1), DateTimeKind.Unspecified);
+                var boundaryUtc = TimeZoneInfo.ConvertTimeToUtc(boundaryLocal, zone);
+                if (boundaryUtc <= cursor) boundaryUtc = endUtc;
+                var segmentEnd = boundaryUtc < endUtc ? boundaryUtc : endUtc;
+                var millis = (segmentEnd - cursor).TotalMilliseconds;
+                usage.Sessions.Add(new UsageSession {
+                    EventId = eventId, StartUtc = cursor.ToString("o", CultureInfo.InvariantCulture),
+                    EndUtc = segmentEnd.ToString("o", CultureInfo.InvariantCulture),
+                    LocalDate = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Milliseconds = millis
+                });
+                cursor = segmentEnd;
+            }
+            confirmation = (endUtc - startUtc).TotalMilliseconds;
+            usage.EventIds[eventId] = confirmation;
+            RebuildDailySummary(usage);
+            var target = string.IsNullOrEmpty(source) ? "(unknown)" : source;
+            if (!usage.ByTarget.ContainsKey(target)) usage.ByTarget[target] = 0;
+            usage.ByTarget[target] += confirmation;
+            return confirmation;
+        }
+
+        public static void RebuildDailySummary(Usage usage)
+        {
+            var prior = usage.DailySummary ?? new Dictionary<string, double>();
+            var rebuilt = new Dictionary<string, double>();
+            var groups = usage.Sessions.GroupBy(s => s.LocalDate, StringComparer.Ordinal);
+            foreach (var group in groups)
+            {
+                var intervals = group.Select(s => new UtcInterval(
+                    DateTime.Parse(s.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    DateTime.Parse(s.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()));
+                rebuilt[group.Key] = IntervalLedger.UnionMilliseconds(intervals);
+            }
+            foreach (var pair in rebuilt)
+            {
+                var oldValue = prior.ContainsKey(pair.Key) ? prior[pair.Key] : 0;
+                var added = Math.Max(0, pair.Value - oldValue);
+                if (added <= 0) continue;
+                if (!usage.History.ContainsKey(pair.Key))
+                    usage.History[pair.Key] = usage.LegacyAdjustments.ContainsKey(pair.Key) ? usage.LegacyAdjustments[pair.Key] : 0;
+                usage.History[pair.Key] += added;
+                if (pair.Key == usage.Date) usage.UsedMs += added;
+            }
+            usage.DailySummary = rebuilt;
+        }
+
+        private static void ValidateLegacy(Usage usage)
+        {
+            if (!DateUtil.IsValid(usage.Date) || !ValidAmount(usage.UsedMs))
+                throw new InvalidDataException("Legacy Usage has invalid Date or UsedMs.");
+            if (usage.History != null)
+                foreach (var pair in usage.History)
+                    if (!DateUtil.IsValid(pair.Key) || !ValidAmount(pair.Value))
+                        throw new InvalidDataException("Legacy Usage has invalid History entry: " + pair.Key);
+            if (usage.ByTarget != null)
+                foreach (var pair in usage.ByTarget)
+                    if (!ValidAmount(pair.Value)) throw new InvalidDataException("Legacy Usage has invalid ByTarget entry.");
+        }
+
+        private static void NormalizeAndValidate(Usage usage)
+        {
+            if (usage == null || usage.schemaVersion != 2 || !usage.MigrationComplete ||
+                !DateUtil.IsValid(usage.Date) || !ValidAmount(usage.UsedMs))
+                throw new InvalidDataException("Usage schema or current daily data is invalid.");
+            DateTime cutover;
+            if (!DateTime.TryParse(usage.MigrationCutoverUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out cutover) || cutover.Kind != DateTimeKind.Utc)
+                throw new InvalidDataException("Usage MigrationCutoverUtc must be UTC.");
+            if (usage.LegacyAdjustments == null) usage.LegacyAdjustments = new Dictionary<string, double>();
+            if (usage.Sessions == null) usage.Sessions = new List<UsageSession>();
+            if (usage.EventIds == null) usage.EventIds = new Dictionary<string, double>(StringComparer.Ordinal);
+            if (usage.DailySummary == null) usage.DailySummary = new Dictionary<string, double>();
+            if (usage.History == null) usage.History = new Dictionary<string, double>();
+            if (usage.ByTarget == null) usage.ByTarget = new Dictionary<string, double>();
+            foreach (var pair in usage.LegacyAdjustments)
+                if (!DateUtil.IsValid(pair.Key) || !ValidAmount(pair.Value)) throw new InvalidDataException("Invalid LegacyAdjustments entry.");
+            foreach (var pair in usage.EventIds)
+                if (string.IsNullOrEmpty(pair.Key) || !ValidAmount(pair.Value)) throw new InvalidDataException("Invalid event ID confirmation.");
+            foreach (var session in usage.Sessions)
+            {
+                DateTime start, end;
+                if (session == null || string.IsNullOrEmpty(session.EventId) || !usage.EventIds.ContainsKey(session.EventId) ||
+                    !DateUtil.IsValid(session.LocalDate) ||
+                    !DateTime.TryParse(session.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out start) || start.Kind != DateTimeKind.Utc ||
+                    !DateTime.TryParse(session.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out end) || end.Kind != DateTimeKind.Utc ||
+                    end <= start || !ValidAmount(session.Milliseconds) || Math.Abs((end - start).TotalMilliseconds - session.Milliseconds) >= 1)
+                    throw new InvalidDataException("Invalid UTC session interval.");
+            }
+            var expected = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var group in usage.Sessions.GroupBy(s => s.LocalDate, StringComparer.Ordinal))
+            {
+                var intervals = group.Select(s => new UtcInterval(
+                    DateTime.Parse(s.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    DateTime.Parse(s.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()));
+                expected[group.Key] = IntervalLedger.UnionMilliseconds(intervals);
+            }
+            if (usage.DailySummary.Count != expected.Count || expected.Any(pair =>
+                !usage.DailySummary.ContainsKey(pair.Key) || Math.Abs(usage.DailySummary[pair.Key] - pair.Value) >= 1))
+                throw new InvalidDataException("DailySummary does not match the UTC session union.");
+        }
+
+        private static bool ValidAmount(double amount) { return !double.IsNaN(amount) && !double.IsInfinity(amount) && amount >= 0; }
+        private static void Log(Action<string> log, string message)
+        {
+            try { if (log != null) log(message); }
+            catch { }
+            Trace.TraceError(message);
         }
     }
 
@@ -1076,26 +1340,13 @@ namespace SoftwareGuard
 
         private Usage LoadUsage()
         {
-            var today = DateTime.Now.ToString("yyyy-MM-dd");
-            try
-            {
-                if (File.Exists(_usagePath))
-                {
-                    var u = _json.Deserialize<Usage>(File.ReadAllText(_usagePath, Encoding.UTF8));
-                    if (u != null && u.Date == today)
-                    {
-                        if (u.ByTarget == null) u.ByTarget = new Dictionary<string, double>();
-                        return u;
-                    }
-                }
-            }
-            catch { }
-            return new Usage { Date = today };
+            return UsagePersistence.Load(_usagePath, DateTime.Now, DateTime.UtcNow, AppendLog);
         }
 
         private void SaveUsage()
         {
-            try { File.WriteAllText(_usagePath, _json.Serialize(_usage), new UTF8Encoding(false)); } catch { }
+            try { UsagePersistence.Save(_usagePath, _usage, AppendLog); }
+            catch (Exception ex) { AppendLog("用量账本保存失败：" + ex.GetType().Name + " " + ex.Message); }
         }
 
         private void AppendLog(string line)
@@ -1454,7 +1705,11 @@ namespace SoftwareGuard
             {
                 RememberDay();
                 AppendLog("日切，昨日用量 " + Math.Round(_usage.UsedMs / 60000.0, 1) + " 分钟");
-                _usage = new Usage { Date = now.Date.ToString("yyyy-MM-dd") };
+                _usage.Date = now.Date.ToString("yyyy-MM-dd");
+                var dateKey = _usage.Date;
+                var adjustment = _usage.LegacyAdjustments.ContainsKey(dateKey) ? _usage.LegacyAdjustments[dateKey] : 0;
+                var sessions = _usage.DailySummary.ContainsKey(dateKey) ? _usage.DailySummary[dateKey] : 0;
+                _usage.UsedMs = adjustment + sessions;
                 SaveUsage();
             }
 
@@ -1532,10 +1787,10 @@ namespace SoftwareGuard
                 if (delta > _cfg.IdleSeconds * 1000.0) delta = 0;       // 断档不补记
                 if (delta > 0)
                 {
-                    _usage.UsedMs += delta;
-                    var key = isPlaying ? fg : "(后台运行)";
-                    if (!_usage.ByTarget.ContainsKey(key)) _usage.ByTarget[key] = 0;
-                    _usage.ByTarget[key] += delta;
+                    var sessionEnd = now.ToUniversalTime();
+                    var sessionStart = sessionEnd.AddMilliseconds(-delta);
+                    UsagePersistence.AddEvent(_usage, Guid.NewGuid().ToString("N"), sessionStart, sessionEnd,
+                        isPlaying ? fg : "(后台运行)", TimeZoneInfo.Local);
                     RememberDay();
                     SaveUsage();
                     UpdateTooltip();
@@ -3354,6 +3609,118 @@ namespace SoftwareGuard
             }) == 15000);
 
             var json = new JavaScriptSerializer();
+            var legacyUsage = json.Deserialize<Usage>("{\"Date\":\"2026-12-12\",\"UsedMs\":1200,\"ByTarget\":{\"game.exe\":1200},\"History\":{\"2026-12-11\":800}} ");
+            check("旧 Usage 格式仍可完整解析",
+                  legacyUsage != null && legacyUsage.Date == "2026-12-12" &&
+                  legacyUsage.UsedMs == 1200 && legacyUsage.ByTarget.ContainsKey("game.exe") &&
+                  legacyUsage.History.ContainsKey("2026-12-11"));
+            check("旧格式周汇总使用当前 UsedMs 覆盖同日 History",
+                  Math.Abs(Quota.WeekUsed(legacyUsage, new DateTime(2026, 12, 12)) - 2000) < 1);
+            var usageJson = json.Serialize(new Usage { Date = "2026-12-12" });
+            var usageObject = json.Deserialize<Dictionary<string, object>>(usageJson);
+            check("Usage schema v2 含迁移标记、LegacyAdjustments、会话及幂等 ID",
+                  usageObject.ContainsKey("schemaVersion") && usageObject.ContainsKey("MigrationCutoverUtc") &&
+                  usageObject.ContainsKey("LegacyAdjustments") && usageObject.ContainsKey("Sessions") &&
+                  usageObject.ContainsKey("EventIds") && usageObject.ContainsKey("DailySummary"));
+
+            var usageTestDir = Path.Combine(Path.GetTempPath(), "sg-usage-selftest-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(usageTestDir);
+            var usageTestPath = Path.Combine(usageTestDir, "usage.json");
+            try
+            {
+                var localNow = new DateTime(2026, 12, 12, 12, 0, 0, DateTimeKind.Local);
+                var utcNow = localNow.ToUniversalTime();
+                var missing = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
+                check("缺失文件返回新 schema v2 空账本", missing.schemaVersion == 2 && missing.MigrationComplete && missing.Sessions.Count == 0);
+
+                var legacyBytes = Encoding.UTF8.GetBytes("{\"Date\":\"2026-12-12\",\"UsedMs\":1200,\"ByTarget\":{\"game.exe\":1200},\"History\":{\"2026-12-12\":999,\"2026-12-11\":800}}");
+                File.WriteAllBytes(usageTestPath, legacyBytes);
+                var migrated = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
+                check("旧数据迁移保留 History、当前 UsedMs 覆盖同日调整且不伪造区间",
+                      migrated.MigrationComplete && migrated.LegacyAdjustments["2026-12-12"] == 1200 &&
+                      migrated.LegacyAdjustments["2026-12-11"] == 800 && migrated.History["2026-12-12"] == 999 &&
+                      migrated.Sessions.Count == 0 && migrated.EventIds.Count == 0 &&
+                      Math.Abs(Quota.WeekUsed(migrated, localNow) - 2000) < 1);
+                var migratedAgain = UsagePersistence.Load(usageTestPath, localNow.AddDays(1), utcNow.AddDays(1), null);
+                check("重复加载不重复导入旧调整值", migratedAgain.LegacyAdjustments.Count == 2 && migratedAgain.LegacyAdjustments["2026-12-12"] == 1200);
+                File.WriteAllBytes(usageTestPath, legacyBytes);
+                var oldReplaceDuringMigration = UsagePersistence.ReplaceFile;
+                var migrationFailureDiagnosed = false;
+                var failedMigration = false;
+                try
+                {
+                    UsagePersistence.ReplaceFile = delegate(string sourcePath, string destinationPath)
+                    { throw new IOException("injected migration replace failure"); };
+                    try { UsagePersistence.Load(usageTestPath, localNow, utcNow, message => { migrationFailureDiagnosed = message.Contains("migration failed"); }); }
+                    catch (InvalidDataException) { failedMigration = true; }
+                }
+                finally { UsagePersistence.ReplaceFile = oldReplaceDuringMigration; }
+                check("迁移提交失败保留旧 Usage 原字节并记录诊断",
+                      failedMigration && migrationFailureDiagnosed && legacyBytes.SequenceEqual(File.ReadAllBytes(usageTestPath)));
+                migrated = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
+                var savedJson = File.ReadAllText(usageTestPath, Encoding.UTF8);
+                check("迁移后 JSON 可重新解析且 marker 已持久化",
+                      json.Deserialize<Usage>(savedJson).MigrationComplete &&
+                      json.Deserialize<Usage>(savedJson).schemaVersion == 2);
+
+                var original = Encoding.UTF8.GetBytes("{broken-json");
+                File.WriteAllBytes(usageTestPath, original);
+                var corruptRejected = false;
+                try { UsagePersistence.Load(usageTestPath, localNow, utcNow, null); }
+                catch (InvalidDataException) { corruptRejected = true; }
+                check("损坏 JSON 拒绝加载且源字节不变",
+                      corruptRejected && original.SequenceEqual(File.ReadAllBytes(usageTestPath)));
+
+                UsagePersistence.Save(usageTestPath, missing, null);
+                var beforeFailedSave = File.ReadAllBytes(usageTestPath);
+                var oldReplace = UsagePersistence.ReplaceFile;
+                var diagnosed = false;
+                try
+                {
+                    UsagePersistence.ReplaceFile = delegate(string sourcePath, string destinationPath)
+                    { throw new IOException("injected replace failure"); };
+                    try { UsagePersistence.Save(usageTestPath, missing, message => { diagnosed = message.Contains("atomic save failed"); }); }
+                    catch (IOException) { }
+                }
+                finally { UsagePersistence.ReplaceFile = oldReplace; }
+                check("原子替换失败记录诊断且旧 Usage 字节完全保留",
+                      diagnosed && beforeFailedSave.SequenceEqual(File.ReadAllBytes(usageTestPath)));
+
+                var zone = TimeZoneInfo.Local;
+                var localMidnight = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Unspecified);
+                var sessionStart = TimeZoneInfo.ConvertTimeToUtc(localMidnight.AddMilliseconds(-500), zone);
+                var sessionEnd = TimeZoneInfo.ConvertTimeToUtc(localMidnight.AddMilliseconds(500), zone);
+                var intervals = UsagePersistence.NewUsage(localMidnight.AddDays(-1), sessionStart.AddTicks(-1));
+                var receipt = UsagePersistence.AddEvent(intervals, "test-event-1", sessionStart, sessionEnd, "game.exe", zone);
+                var countAfterFirst = intervals.Sessions.Count;
+                var duplicateReceipt = UsagePersistence.AddEvent(intervals, "test-event-1", sessionStart, sessionEnd, "game.exe", zone);
+                check("事件 ID 重复返回同一确认且不重复计量", receipt == duplicateReceipt && intervals.EventIds.Count == 1 && intervals.Sessions.Count == countAfterFirst);
+                check("跨本地午夜区间切片到两个日桶且区间总量一致",
+                      intervals.Sessions.Count == 2 && intervals.DailySummary.Count == 2 &&
+                      Math.Abs(intervals.DailySummary.Values.Sum() - receipt) < 1);
+                var weekDay = localMidnight.AddDays(-1);
+                intervals.Date = weekDay.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                intervals.UsedMs = intervals.DailySummary[intervals.Date];
+                intervals.History[localMidnight.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)] =
+                    intervals.DailySummary[localMidnight.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)];
+                check("跨周周统计仍按本地周一边界", Math.Abs(Quota.WeekUsed(intervals, localMidnight) - intervals.DailySummary[localMidnight.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)]) < 1);
+                UsagePersistence.Save(usageTestPath, intervals, null);
+                var afterRestart = UsagePersistence.Load(usageTestPath, localMidnight.AddDays(1), localMidnight.AddDays(1).ToUniversalTime(), null);
+                var sessionsBeforeReplay = afterRestart.Sessions.Count;
+                var persistedConfirmation = UsagePersistence.AddEvent(afterRestart, "test-event-1", sessionStart, sessionEnd, "game.exe", zone);
+                check("重启后重复事件 ID 返回持久化确认且不再加量",
+                      persistedConfirmation == receipt && afterRestart.Sessions.Count == sessionsBeforeReplay);
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  用量迁移测试: " + ex.GetType().Name + " " + ex.Message);
+                fail++;
+            }
+            finally
+            {
+                try { Directory.Delete(usageTestDir, true); } catch { }
+            }
+
             var auth = Auth.Create("test123456");
 
             check("正确口令能通过", Auth.Verify(auth, "test123456"));
