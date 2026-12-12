@@ -465,6 +465,25 @@ namespace SoftwareGuard
             }
         }
 
+        public sealed class AddEventResult
+        {
+            public Usage Usage { get; private set; }
+            public double AcknowledgedMilliseconds { get; private set; }
+            internal AddEventResult(Usage usage, double acknowledgedMilliseconds)
+            { Usage = usage; AcknowledgedMilliseconds = acknowledgedMilliseconds; }
+        }
+
+        public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
+            DateTime startUtc, DateTime endUtc, string source, TimeZoneInfo zone, Action<string> log)
+        {
+            if (current == null) throw new ArgumentNullException("current");
+            var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
+            var acknowledged = AddEvent(candidate, eventId, startUtc, endUtc, source, zone);
+            RebuildDailySummary(candidate);
+            Save(path, candidate, log);
+            return new AddEventResult(candidate, acknowledged);
+        }
+
         public static double AddEvent(Usage usage, string eventId, DateTime startUtc, DateTime endUtc,
                                       string source, TimeZoneInfo zone)
         {
@@ -488,9 +507,7 @@ namespace SoftwareGuard
             {
                 var local = TimeZoneInfo.ConvertTimeFromUtc(cursor, zone);
                 var day = local.Date;
-                var boundaryLocal = DateTime.SpecifyKind(day.AddDays(1), DateTimeKind.Unspecified);
-                var boundaryUtc = TimeZoneInfo.ConvertTimeToUtc(boundaryLocal, zone);
-                if (boundaryUtc <= cursor) boundaryUtc = endUtc;
+                var boundaryUtc = GetNextLocalDayBoundaryUtc(day, cursor, zone);
                 var segmentEnd = boundaryUtc < endUtc ? boundaryUtc : endUtc;
                 var millis = (segmentEnd - cursor).TotalMilliseconds;
                 usage.Sessions.Add(new UsageSession {
@@ -509,9 +526,38 @@ namespace SoftwareGuard
             return confirmation;
         }
 
+        private static DateTime GetNextLocalDayBoundaryUtc(DateTime day, DateTime cursorUtc, TimeZoneInfo zone)
+        {
+            var localBoundary = DateTime.SpecifyKind(day.AddDays(1), DateTimeKind.Unspecified);
+            // 有些时区会在午夜跳时，午夜本地时间不存在；向前逐分钟找第一个有效时刻。
+            var attempts = 0;
+            while (zone.IsInvalidTime(localBoundary) && attempts++ < 1440)
+                localBoundary = localBoundary.AddMinutes(1);
+            if (zone.IsInvalidTime(localBoundary))
+                throw new InvalidOperationException("Could not find a valid local day boundary.");
+
+            DateTime boundaryUtc;
+            if (zone.IsAmbiguousTime(localBoundary))
+            {
+                // 回拨造成歧义时，采用严格晚于 cursor 的最早 UTC 候选，避免漏算或循环。
+                var candidates = zone.GetAmbiguousTimeOffsets(localBoundary)
+                    .Select(offset => new DateTimeOffset(localBoundary, offset).UtcDateTime)
+                    .Where(candidate => candidate > cursorUtc)
+                    .OrderBy(candidate => candidate)
+                    .ToList();
+                if (candidates.Count == 0)
+                    throw new InvalidOperationException("Ambiguous local day boundary has no UTC candidate after cursor.");
+                boundaryUtc = candidates[0];
+            }
+            else boundaryUtc = TimeZoneInfo.ConvertTimeToUtc(localBoundary, zone);
+
+            if (boundaryUtc <= cursorUtc)
+                throw new InvalidOperationException("Local day boundary must be later than cursor.");
+            return boundaryUtc;
+        }
+
         public static void RebuildDailySummary(Usage usage)
         {
-            var prior = usage.DailySummary ?? new Dictionary<string, double>();
             var rebuilt = new Dictionary<string, double>();
             var groups = usage.Sessions.GroupBy(s => s.LocalDate, StringComparer.Ordinal);
             foreach (var group in groups)
@@ -523,14 +569,12 @@ namespace SoftwareGuard
             }
             foreach (var pair in rebuilt)
             {
-                var oldValue = prior.ContainsKey(pair.Key) ? prior[pair.Key] : 0;
-                var added = Math.Max(0, pair.Value - oldValue);
-                if (added <= 0) continue;
-                if (!usage.History.ContainsKey(pair.Key))
-                    usage.History[pair.Key] = usage.LegacyAdjustments.ContainsKey(pair.Key) ? usage.LegacyAdjustments[pair.Key] : 0;
-                usage.History[pair.Key] += added;
-                if (pair.Key == usage.Date) usage.UsedMs += added;
+                var adjustment = usage.LegacyAdjustments.ContainsKey(pair.Key) ? usage.LegacyAdjustments[pair.Key] : 0;
+                usage.History[pair.Key] = adjustment + pair.Value;
             }
+            var currentAdjustment = usage.LegacyAdjustments.ContainsKey(usage.Date) ? usage.LegacyAdjustments[usage.Date] : 0;
+            var currentSessions = rebuilt.ContainsKey(usage.Date) ? rebuilt[usage.Date] : 0;
+            usage.UsedMs = currentAdjustment + currentSessions;
             usage.DailySummary = rebuilt;
         }
 
@@ -1789,11 +1833,18 @@ namespace SoftwareGuard
                 {
                     var sessionEnd = now.ToUniversalTime();
                     var sessionStart = sessionEnd.AddMilliseconds(-delta);
-                    UsagePersistence.AddEvent(_usage, Guid.NewGuid().ToString("N"), sessionStart, sessionEnd,
-                        isPlaying ? fg : "(后台运行)", TimeZoneInfo.Local);
-                    RememberDay();
-                    SaveUsage();
-                    UpdateTooltip();
+                    try
+                    {
+                        var committed = UsagePersistence.AddEventAndSave(_usagePath, _usage,
+                            Guid.NewGuid().ToString("N"), sessionStart, sessionEnd,
+                            isPlaying ? fg : "(后台运行)", TimeZoneInfo.Local, AppendLog);
+                        _usage = committed.Usage;
+                        UpdateTooltip();
+                    }
+                    catch (Exception ex)
+                    {
+                        try { AppendLog("用量事件提交失败，保留旧账本：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                    }
                 }
                 _violationSince = DateTime.MinValue;
                 _alertLogged = false;
@@ -1868,22 +1919,45 @@ namespace SoftwareGuard
         {
             if (ms > 0 && ms < 30 * 60000)
             {
+                Dictionary<string, object> response = null;
                 var action = new System.Threading.SendOrPostCallback(o =>
                 {
-                    var add = Convert.ToDouble(o);
-                    _usage.UsedMs += add;
-                    var key = string.IsNullOrEmpty(source) ? "浏览器插件" : source;
-                    if (!_usage.ByTarget.ContainsKey(key)) _usage.ByTarget[key] = 0;
-                    _usage.ByTarget[key] += add;
-                    RememberDay();
-                    SaveUsage();
-                    UpdateTooltip();
+                    try
+                    {
+                        var add = Convert.ToDouble(o);
+                        var endUtc = DateTime.UtcNow;
+                        var committed = UsagePersistence.AddEventAndSave(_usagePath, _usage,
+                            Guid.NewGuid().ToString("N"), endUtc.AddMilliseconds(-add), endUtc,
+                            string.IsNullOrEmpty(source) ? "浏览器插件" : source, TimeZoneInfo.Local, AppendLog);
+                        _usage = committed.Usage;
+                        UpdateTooltip();
+                        response = BridgeStatus();
+                        response["added"] = Math.Round(committed.AcknowledgedMilliseconds);
+                    }
+                    catch (Exception ex)
+                    {
+                        try { AppendLog("插件用量提交失败：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                        response = new Dictionary<string, object>
+                        { { "ok", false }, { "error", "usage-write-failed" }, { "added", 0 } };
+                    }
                 });
-                if (_sync != null) _sync.Send(action, ms);
+                try
+                {
+                    if (_sync == null) throw new InvalidOperationException("UI synchronization context is unavailable.");
+                    _sync.Send(action, ms);
+                }
+                catch (Exception ex)
+                {
+                    try { AppendLog("插件用量提交失败：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                    response = new Dictionary<string, object>
+                    { { "ok", false }, { "error", "usage-write-failed" }, { "added", 0 } };
+                }
+                return response ?? new Dictionary<string, object>
+                { { "ok", false }, { "error", "usage-write-failed" }, { "added", 0 } };
             }
-            var st = BridgeStatus();
-            st["added"] = Math.Round(ms);
-            return st;
+            var status = BridgeStatus();
+            status["added"] = 0;
+            return status;
         }
 
         /// 目标程序一到前台就提示一次（同一次连续玩只提示一次）
@@ -1957,7 +2031,11 @@ namespace SoftwareGuard
         private void RememberDay()
         {
             if (_usage.History == null) _usage.History = new Dictionary<string, double>();
-            _usage.History[_usage.Date] = _usage.UsedMs;
+            var adjustment = _usage.LegacyAdjustments != null && _usage.LegacyAdjustments.ContainsKey(_usage.Date)
+                ? _usage.LegacyAdjustments[_usage.Date] : 0;
+            var sessions = _usage.DailySummary != null && _usage.DailySummary.ContainsKey(_usage.Date)
+                ? _usage.DailySummary[_usage.Date] : 0;
+            _usage.History[_usage.Date] = adjustment + sessions;
             var cutoff = DateTime.Now.Date.AddDays(-30).ToString("yyyy-MM-dd");
             foreach (var k in new List<string>(_usage.History.Keys))
                 if (string.CompareOrdinal(k, cutoff) < 0) _usage.History.Remove(k);
@@ -3633,6 +3711,18 @@ namespace SoftwareGuard
                 var missing = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
                 check("缺失文件返回新 schema v2 空账本", missing.schemaVersion == 2 && missing.MigrationComplete && missing.Sessions.Count == 0);
 
+                var rebuildUsage = UsagePersistence.NewUsage(localNow, utcNow);
+                var rebuildDate = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                rebuildUsage.LegacyAdjustments[rebuildDate] = 1200;
+                rebuildUsage.History[rebuildDate] = 999;
+                UsagePersistence.AddEvent(rebuildUsage, "rebuild-event", utcNow.AddSeconds(1), utcNow.AddSeconds(4), "test", TimeZoneInfo.Local);
+                check("DailySummary 重建以 LegacyAdjustment + DailySummary 覆盖旧 History",
+                      rebuildUsage.History[rebuildDate] == 4200 && rebuildUsage.UsedMs == 4200);
+                UsagePersistence.RebuildDailySummary(rebuildUsage);
+                UsagePersistence.Save(usageTestPath, rebuildUsage, null);
+                var rebuiltAfterRestart = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
+                check("重复重建及 Save/Load 后每日汇总保持不变", rebuiltAfterRestart.History[rebuildDate] == 4200 && rebuiltAfterRestart.UsedMs == 4200 && Math.Abs(Quota.WeekUsed(rebuiltAfterRestart, localNow) - 4200) < 1);
+
                 var legacyBytes = Encoding.UTF8.GetBytes("{\"Date\":\"2026-12-12\",\"UsedMs\":1200,\"ByTarget\":{\"game.exe\":1200},\"History\":{\"2026-12-12\":999,\"2026-12-11\":800}}");
                 File.WriteAllBytes(usageTestPath, legacyBytes);
                 var migrated = UsagePersistence.Load(usageTestPath, localNow, utcNow, null);
@@ -3671,6 +3761,27 @@ namespace SoftwareGuard
                 check("损坏 JSON 拒绝加载且源字节不变",
                       corruptRejected && original.SequenceEqual(File.ReadAllBytes(usageTestPath)));
 
+                var transactionUsage = UsagePersistence.NewUsage(localNow, utcNow);
+                transactionUsage.Date = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                UsagePersistence.Save(usageTestPath, transactionUsage, null);
+                var beforeTransactionFailure = File.ReadAllBytes(usageTestPath);
+                var beforeTransactionUsage = new JavaScriptSerializer().Serialize(transactionUsage);
+                var oldReplaceForEvent = UsagePersistence.ReplaceFile;
+                var failedEventAcknowledged = false;
+                UsagePersistence.AddEventResult failedResult = null;
+                try
+                {
+                    UsagePersistence.ReplaceFile = delegate(string sourcePath, string destinationPath)
+                    { throw new IOException("injected event replace failure"); };
+                    try { failedResult = UsagePersistence.AddEventAndSave(usageTestPath, transactionUsage, "failed-event", utcNow.AddSeconds(10), utcNow.AddSeconds(13), "test", TimeZoneInfo.Local, null); }
+                    catch (IOException) { }
+                    failedEventAcknowledged = failedResult != null;
+                }
+                finally { UsagePersistence.ReplaceFile = oldReplaceForEvent; }
+                check("事件事务提交失败不改变文件与内存且不返回确认",
+                      beforeTransactionFailure.SequenceEqual(File.ReadAllBytes(usageTestPath)) &&
+                      beforeTransactionUsage == new JavaScriptSerializer().Serialize(transactionUsage) && !failedEventAcknowledged);
+
                 UsagePersistence.Save(usageTestPath, missing, null);
                 var beforeFailedSave = File.ReadAllBytes(usageTestPath);
                 var oldReplace = UsagePersistence.ReplaceFile;
@@ -3686,7 +3797,46 @@ namespace SoftwareGuard
                 check("原子替换失败记录诊断且旧 Usage 字节完全保留",
                       diagnosed && beforeFailedSave.SequenceEqual(File.ReadAllBytes(usageTestPath)));
 
+                var weekLedger = UsagePersistence.NewUsage(new DateTime(2026, 12, 6, 12, 0, 0), new DateTime(2026, 12, 6, 12, 0, 0, DateTimeKind.Utc));
+                weekLedger.LegacyAdjustments["2026-12-06"] = 300;
+                weekLedger.LegacyAdjustments["2026-12-07"] = 500;
+                weekLedger.History["2026-12-06"] = 300;
+                weekLedger.History["2026-12-07"] = 500;
+                weekLedger.Date = "2026-12-06";
+                weekLedger.UsedMs = 300;
+                var sundayStart = new DateTime(2026, 12, 6, 23, 59, 59, DateTimeKind.Utc);
+                weekLedger.MigrationCutoverUtc = sundayStart.AddSeconds(-1).ToString("o", CultureInfo.InvariantCulture);
+                UsagePersistence.AddEvent(weekLedger, "week-boundary-event", sundayStart, sundayStart.AddSeconds(2), "test", TimeZoneInfo.Utc);
+                check("周日最后一秒所在周含周日 legacy 与周日区间，不含周一",
+                      Math.Abs(Quota.WeekUsed(weekLedger, new DateTime(2026, 12, 6, 23, 59, 59)) - 1300) < 1);
+                weekLedger.Date = "2026-12-07";
+                weekLedger.UsedMs = weekLedger.LegacyAdjustments["2026-12-07"] + weekLedger.DailySummary["2026-12-07"];
+                check("周一边界后所在周含周一 legacy 与周一区间，不含周日",
+                      Math.Abs(Quota.WeekUsed(weekLedger, new DateTime(2026, 12, 7, 0, 0, 1)) - 1500) < 1);
+
                 var zone = TimeZoneInfo.Local;
+                TimeZoneInfo cuba = null;
+                try { cuba = TimeZoneInfo.FindSystemTimeZoneById("Cuba Standard Time"); }
+                catch (TimeZoneNotFoundException) { }
+                catch (InvalidTimeZoneException) { }
+                if (cuba == null)
+                    check("Cuba Standard Time 不存在，DST 午夜边界测试明确跳过", true);
+                else
+                {
+                    var cubaMidnight = new DateTime(2024, 3, 10, 0, 0, 0, DateTimeKind.Unspecified);
+                    if (cuba.IsInvalidTime(cubaMidnight))
+                    {
+                        var cubaStart = TimeZoneInfo.ConvertTimeToUtc(new DateTime(2024, 3, 9, 23, 59, 59, DateTimeKind.Unspecified), cuba);
+                        var cubaEnd = cubaStart.AddSeconds(3);
+                        var cubaUsage = UsagePersistence.NewUsage(new DateTime(2024, 3, 9), cubaStart.AddTicks(-1));
+                        var cubaAdded = UsagePersistence.AddEvent(cubaUsage, "cuba-midnight", cubaStart, cubaEnd, "test", cuba);
+                        check("Cuba 午夜 DST 缺失边界完整覆盖区间且本地日期递增",
+                              Math.Abs(cubaUsage.Sessions.Sum(s => s.Milliseconds) - cubaAdded) < 1 &&
+                              cubaUsage.Sessions.Select(s => s.LocalDate).SequenceEqual(cubaUsage.Sessions.Select(s => s.LocalDate).OrderBy(d => d, StringComparer.Ordinal)) &&
+                              cubaUsage.Sessions.Count >= 2);
+                    }
+                    else check("Cuba 2024-03-10 午夜不是 invalid，DST 规则条件不满足而跳过", true);
+                }
                 var localMidnight = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Unspecified);
                 var sessionStart = TimeZoneInfo.ConvertTimeToUtc(localMidnight.AddMilliseconds(-500), zone);
                 var sessionEnd = TimeZoneInfo.ConvertTimeToUtc(localMidnight.AddMilliseconds(500), zone);
