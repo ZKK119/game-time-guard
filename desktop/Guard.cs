@@ -24,7 +24,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.8.0")]
+[assembly: System.Reflection.AssemblyVersion("1.8.1")]
 
 namespace SoftwareGuard
 {
@@ -339,8 +339,6 @@ namespace SoftwareGuard
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
 
-        [DllImport("user32.dll")]
-        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
 
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -402,6 +400,39 @@ namespace SoftwareGuard
         }
 
         public const int SW_MINIMIZE = 6;
+        public const int SW_FORCEMINIMIZE = 11;
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        /// 某个进程的所有可见顶层窗口（全屏游戏的主窗口不一定等于 MainWindowHandle）
+        public static List<IntPtr> WindowsOf(int pid)
+        {
+            var list = new List<IntPtr>();
+            try
+            {
+                EnumWindows(delegate(IntPtr h, IntPtr l)
+                {
+                    uint wpid;
+                    GetWindowThreadProcessId(h, out wpid);
+                    if (wpid == (uint)pid && IsWindowVisible(h)) list.Add(h);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return list;
+        }
 
         public static double IdleSeconds()
         {
@@ -782,6 +813,18 @@ namespace SoftwareGuard
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, (s, e) => Quit());
             _tray.ContextMenuStrip = menu;
+            if (!Elevated && _cfg.KillProcess)
+            {
+                try
+                {
+                    _tray.ShowBalloonTip(8000, "权限提醒",
+                        "当前不是以管理员身份运行，可能无法结束以管理员身份运行的游戏。"
+                        + "请用 安装.cmd 安装（计划任务以最高权限启动），或右键 exe → 以管理员身份运行。",
+                        ToolTipIcon.Warning);
+                    AppendLog("警告：未以管理员运行，结束提权进程会失败");
+                }
+                catch { }
+            }
             _tray.DoubleClick += (s, e) => OpenSettings();
 
             // 固定 1 秒：计时用时间戳差值，轮询快一点不增加误差，到点反应更及时
@@ -1403,14 +1446,16 @@ namespace SoftwareGuard
                 HideAlert();
             }
 
-            if (isPlaying && !allowed)
+            // 关键：违规计时只看"目标进程是否还在运行"，不看它是否在前台。
+            // 否则提示框弹出、防作弊覆盖层、Alt-Tab 都会把倒计时清零，永远到不了执行点。
+            if (!allowed && HasRunningTarget(targets, folders))
             {
                 if (_violationSince == DateTime.MinValue) _violationSince = now;
                 var late = (now - _violationSince).TotalSeconds;
                 ShowAlert(reason, late);
                 if (late >= _cfg.WarnSeconds + _cfg.GraceSeconds) Enforce();
             }
-            else if (!isPlaying)
+            else if (!allowed)
             {
                 _violationSince = DateTime.MinValue;
             }
@@ -1460,7 +1505,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.8.0" },
+                { "version", "1.8.1" },
             };
         }
 
@@ -1597,6 +1642,30 @@ namespace SoftwareGuard
             if (_alert != null) { try { _alert.Close(); } catch { } _alert = null; }
         }
 
+        /// 是否有被管控的进程在运行（不管在前台还是后台）
+        private bool HasRunningTarget(HashSet<string> names, List<string> folders)
+        {
+            try
+            {
+                var needPath = folders.Count > 0;
+                var paths = needPath ? ProcessPaths() : null;
+                foreach (var p in Process.GetProcesses())
+                {
+                    string pname;
+                    try { pname = p.ProcessName.ToLowerInvariant() + ".exe"; }
+                    catch { continue; }
+                    if (names.Contains(pname)) return true;
+                    if (needPath)
+                    {
+                        string path;
+                        if (paths.TryGetValue(p.Id, out path) && IsTargetProcess(null, path, names, folders)) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private void Enforce()
         {
             var targets = ActiveNames();
@@ -1621,15 +1690,29 @@ namespace SoftwareGuard
                     if (IsSelfOrRelative(p)) continue;
                     try
                     {
-                        if (_cfg.MinimizeWindow && p.MainWindowHandle != IntPtr.Zero)
-                            Native.ShowWindow(p.MainWindowHandle, Native.SW_MINIMIZE);
+                        var note = "";
+                        if (_cfg.MinimizeWindow)
+                        {
+                            var wins = Native.WindowsOf(p.Id);
+                            if (wins.Count == 0 && p.MainWindowHandle != IntPtr.Zero) wins.Add(p.MainWindowHandle);
+                            foreach (var h in wins)
+                            {
+                                Native.ShowWindow(h, Native.SW_MINIMIZE);
+                                if (!Native.IsIconic(h))
+                                {
+                                    Native.ShowWindow(h, Native.SW_FORCEMINIMIZE);   // 全屏游戏常用这招
+                                    if (!Native.IsIconic(h)) note = "(最小化无效)";
+                                }
+                            }
+                            if (wins.Count == 0) note = "(没有可见窗口)";
+                        }
                         if (_cfg.KillProcess)
                         {
                             p.Kill();
                             if (p.WaitForExit(4000)) done.Add(pname + "#" + p.Id);
                             else failed.Add(pname + "#" + p.Id + "(未退出)");
                         }
-                        else done.Add(pname + "#" + p.Id);
+                        else done.Add(pname + "#" + p.Id + note);
                     }
                     catch (Exception ex)
                     {
