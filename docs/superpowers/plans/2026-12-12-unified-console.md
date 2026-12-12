@@ -55,12 +55,14 @@ assert.equal(unionMs([[0, 10000], [0, 10000]]), 10000);
 
 **文件：** `desktop/Guard.cs`（Usage schema、读写、原子保存）；新增 `tests/usage-migration.test.js` 或桌面 `SelfTest`。
 
-- [ ] 先写旧格式迁移测试：旧 `Date/UsedMs/ByTarget/History` 能读；新文件包含 `schemaVersion`、确认事件 ID、会话区间与每日汇总；旧数据不能重复导入。
+- [ ] 先写旧格式迁移测试：旧 `Date/UsedMs/ByTarget/History` 能读；新 `Usage` 包含 `schemaVersion=2`、`MigrationCutoverUtc`、`LegacyAdjustments`（本地日期键→毫秒）、会话区间及 eventId 去重集合、每日汇总。
+- [ ] 迁移策略：旧 `History` 按原本地日期键逐日复制到 `LegacyAdjustments`；当前 `Date/UsedMs` 覆盖当前日期的旧调整值（不与同日 History 相加）；不伪造旧 UTC 会话区间。记录一次 `MigrationCutoverUtc`，从切点之后只写新 UTC interval；migration marker 使旧调整只导入一次。
+- [ ] 新区间按该次计时所在的 Windows 本地日边界切片汇总；自然周仍按本地周一 00:00 起计算。旧日期调整保留原日/周语义；跨端区间只对切点后的真实区间做并集去重。
 - [ ] 验证测试在迁移代码前失败。
-- [ ] 实现一次性迁移标记；写临时文件后原子替换；写入失败保留旧文件并日志报错。事件 ID 重复提交返回同一确认，不增加额度。
-- [ ] 自检覆盖文件缺失、损坏、重复迁移和跨午夜分桶；确认不读取/覆盖 `guard.auth`。
-- [ ] 运行桌面 `--selftest` 并检查用量文件 ZIP/JSON 可读性与迁移前后总量。
-- [ ] Commit：`feat(账本): 持久化计时区间并迁移旧用量`。
+- [ ] 实现一次性迁移标记；写临时文件后原子替换；写入失败保留旧文件并日志报错。重复 eventId 返回同一确认，不增加额度；重复加载/迁移不改变旧调整总额。
+- [ ] 自检覆盖文件缺失、损坏、重复迁移、旧当前日与 History 同日覆盖、跨午夜本地分桶和写入失败保留旧文件；确认不读取/覆盖 `guard.auth`。
+- [ ] 运行桌面 `--selftest` 并检查用量文件 JSON 可读性与迁移前后每日/周总量。
+- [ ] Commit：`feat(账本): 持久化区间并迁移旧用量`。
 
 ### 任务 4：版本化桥接读策略与上报区间
 
