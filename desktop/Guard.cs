@@ -24,7 +24,7 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.8.1")]
+[assembly: System.Reflection.AssemblyVersion("1.8.2")]
 
 namespace SoftwareGuard
 {
@@ -102,6 +102,7 @@ namespace SoftwareGuard
         public bool SoundEnabled { get; set; }       // 全屏看不到角标时改用声音提醒
         public int SoundWarnMinutes { get; set; }    // 剩余多少分钟时响一声
         public bool HudOnFullscreen { get; set; }    // 全屏时也尝试显示角标（无边框全屏有效）
+        public string TimerMode { get; set; }        // 计时口径：foreground | visible | running
         public Dictionary<string, DayRule> Days { get; set; }
         public Dictionary<string, DayRule> Exceptions { get; set; }
         public List<Target> Targets { get; set; }
@@ -139,6 +140,7 @@ namespace SoftwareGuard
             SoundEnabled = true;
             SoundWarnMinutes = 5;
             HudOnFullscreen = false;
+            TimerMode = "foreground";
             Days = new Dictionary<string, DayRule>();
             Exceptions = new Dictionary<string, DayRule>();
             Targets = new List<Target>();
@@ -211,6 +213,7 @@ namespace SoftwareGuard
             StartNoticeTitle = StartNoticeTitle.Length > 40 ? StartNoticeTitle.Substring(0, 40) : StartNoticeTitle;
             StartNoticeText = StartNoticeText.Length > 200 ? StartNoticeText.Substring(0, 200) : StartNoticeText;
             if (QuotaMode != "daily" && QuotaMode != "weekly") QuotaMode = "daily";
+            if (TimerMode != "foreground" && TimerMode != "visible" && TimerMode != "running") TimerMode = "foreground";
             WeeklyMinutes = Math.Max(0, Math.Min(10080, WeeklyMinutes));
             BridgePort = Math.Max(1024, Math.Min(65000, BridgePort == 0 ? 17866 : BridgePort));
             SoundWarnMinutes = Math.Max(1, Math.Min(60, SoundWarnMinutes));
@@ -1427,7 +1430,15 @@ namespace SoftwareGuard
             string reason;
             var allowed = Allowed(now, out reason);
 
-            if (isPlaying && allowed && idle <= _cfg.IdleSeconds)
+            // 计时口径：foreground=前台才算（默认）  visible=有可见窗口就算  running=进程在跑就算
+            var counting = isPlaying;
+            if (!counting && _cfg.TimerMode != "foreground")
+            {
+                var st = TargetState(targets, folders);
+                counting = _cfg.TimerMode == "visible" ? (st == 2) : (st >= 1);
+            }
+
+            if (counting && allowed && idle <= _cfg.IdleSeconds)
             {
                 var delta = (now - last).TotalMilliseconds;
                 if (delta < 0) delta = 0;
@@ -1435,8 +1446,9 @@ namespace SoftwareGuard
                 if (delta > 0)
                 {
                     _usage.UsedMs += delta;
-                    if (!_usage.ByTarget.ContainsKey(fg)) _usage.ByTarget[fg] = 0;
-                    _usage.ByTarget[fg] += delta;
+                    var key = isPlaying ? fg : "(后台运行)";
+                    if (!_usage.ByTarget.ContainsKey(key)) _usage.ByTarget[key] = 0;
+                    _usage.ByTarget[key] += delta;
                     RememberDay();
                     SaveUsage();
                     UpdateTooltip();
@@ -1505,7 +1517,7 @@ namespace SoftwareGuard
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
                 { "paused", DateTime.Now < _pausedUntil },
-                { "version", "1.8.1" },
+                { "version", "1.8.2" },
             };
         }
 
@@ -1640,6 +1652,38 @@ namespace SoftwareGuard
         private void HideAlert()
         {
             if (_alert != null) { try { _alert.Close(); } catch { } _alert = null; }
+        }
+
+        /// 目标进程状态：0=没有在跑  1=在跑但窗口都最小化/不可见  2=有可见窗口
+        private int TargetState(HashSet<string> names, List<string> folders)
+        {
+            var best = 0;
+            try
+            {
+                var needPath = folders.Count > 0;
+                var paths = needPath ? ProcessPaths() : null;
+                foreach (var p in Process.GetProcesses())
+                {
+                    string pname;
+                    try { pname = p.ProcessName.ToLowerInvariant() + ".exe"; }
+                    catch { continue; }
+                    var hit = names.Contains(pname);
+                    if (!hit && needPath)
+                    {
+                        string path;
+                        if (paths.TryGetValue(p.Id, out path)) hit = IsTargetProcess(null, path, names, folders);
+                    }
+                    if (!hit) continue;
+                    best = 1;
+                    foreach (var h in Native.WindowsOf(p.Id))
+                    {
+                        if (!Native.IsIconic(h)) { best = 2; break; }
+                    }
+                    if (best == 2) return 2;
+                }
+            }
+            catch { }
+            return best;
         }
 
         /// 是否有被管控的进程在运行（不管在前台还是后台）
@@ -2186,6 +2230,9 @@ namespace SoftwareGuard
         private Label _bridgeState;
         private CheckBox _soundOn;
         private CheckBox _hudFs;
+        private RadioButton _tmFg;
+        private RadioButton _tmVisible;
+        private RadioButton _tmRunning;
         private NumericUpDown _soundMin;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
@@ -2438,6 +2485,11 @@ namespace SoftwareGuard
                 new Label { Text = "剩余", Left = 40, Top = 362, Width = 40, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
                 _soundMin = new NumericUpDown { Left = 82, Top = 360, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
                 new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 362, Width = 340, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+
+                sec("什么情况下算「在玩」（计时口径）", 386),
+                _tmFg = new RadioButton { Text = "程序在前台才算（最保守，切走就暂停）", Left = 16, Top = 410, Width = 460, Height = 22, Checked = true },
+                _tmVisible = new RadioButton { Text = "程序窗口没最小化就算（切到别的窗口也继续计时）", Left = 16, Top = 431, Width = 520, Height = 22 },
+                _tmRunning = new RadioButton { Text = "程序在运行就算（最严，客户端挂后台也计时）", Left = 16, Top = 452, Width = 460, Height = 22 },
             });
             AddPage("到时行为", page3);
 
@@ -2758,6 +2810,9 @@ namespace SoftwareGuard
             _extOn.Checked = _cfg.ExtensionEnabled;
             _soundOn.Checked = _cfg.SoundEnabled;
             _hudFs.Checked = _cfg.HudOnFullscreen;
+            _tmFg.Checked = _cfg.TimerMode == "foreground";
+            _tmVisible.Checked = _cfg.TimerMode == "visible";
+            _tmRunning.Checked = _cfg.TimerMode == "running";
             _soundMin.Value = _cfg.SoundWarnMinutes;
             SyncQuotaMode();
             _bridgePort.Enabled = _bridgeOn.Checked;
@@ -2832,6 +2887,7 @@ namespace SoftwareGuard
             cfg.ExtensionEnabled = _extOn.Checked;
             cfg.SoundEnabled = _soundOn.Checked;
             cfg.HudOnFullscreen = _hudFs.Checked;
+            cfg.TimerMode = _tmRunning.Checked ? "running" : (_tmVisible.Checked ? "visible" : "foreground");
             cfg.SoundWarnMinutes = (int)_soundMin.Value;
             cfg.WarnSeconds = (int)_warn.Value;
             cfg.GraceSeconds = (int)_grace.Value;
@@ -3226,6 +3282,26 @@ namespace SoftwareGuard
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
                     check("设置窗口构造成功且有 7 个页面", f.Pages != null && f.Pages.Count == 7);
+
+                    // 内容区高度 482，任何控件不得超出（否则会被裁掉）
+                    const int ContentH = 482;
+                    var over = new List<string>();
+                    if (f.Pages != null)
+                    {
+                        for (var pi = 0; pi < f.Pages.Count; pi++)
+                        {
+                            foreach (Control c in f.Pages[pi].Controls)
+                            {
+                                if (c.Top + c.Height <= ContentH) continue;
+                                var t = c.Text ?? "";
+                                if (t.Length > 12) t = t.Substring(0, 12);
+                                over.Add("第" + (pi + 1) + "页 " + (t.Length == 0 ? c.GetType().Name : t)
+                                         + " 底部 " + (c.Top + c.Height));
+                            }
+                        }
+                    }
+                    check("所有页签内容不超出可视区域", over.Count == 0);
+                    foreach (var o in over) sb.AppendLine("      越界：" + o);
                 }
             }
             catch (Exception ex)
