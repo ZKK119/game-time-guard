@@ -70,6 +70,60 @@ namespace SoftwareGuard
         }
     }
 
+    public struct UtcInterval
+    {
+        public readonly DateTime StartUtc;
+        public readonly DateTime EndUtc;
+
+        public UtcInterval(DateTime startUtc, DateTime endUtc)
+        {
+            if (startUtc.Kind != DateTimeKind.Utc || endUtc.Kind != DateTimeKind.Utc)
+                throw new ArgumentException("Interval endpoints must be UTC DateTime values.");
+            if (endUtc < startUtc)
+                throw new ArgumentException("Interval end must not precede its start.");
+            StartUtc = startUtc;
+            EndUtc = endUtc;
+        }
+    }
+
+    public static class IntervalLedger
+    {
+        /// <summary>Returns elapsed milliseconds in the union of half-open UTC intervals [start, end).</summary>
+        public static long UnionMilliseconds(IEnumerable<UtcInterval> intervals)
+        {
+            if (intervals == null) throw new ArgumentNullException("intervals");
+
+            var sorted = intervals.Where(x => x.EndUtc > x.StartUtc).ToList();
+            sorted.Sort((a, b) =>
+            {
+                var byStart = a.StartUtc.Ticks.CompareTo(b.StartUtc.Ticks);
+                return byStart != 0 ? byStart : a.EndUtc.Ticks.CompareTo(b.EndUtc.Ticks);
+            });
+
+            if (sorted.Count == 0) return 0;
+
+            long totalTicks = 0;
+            var mergedStart = sorted[0].StartUtc.Ticks;
+            var mergedEnd = sorted[0].EndUtc.Ticks;
+            for (var i = 1; i < sorted.Count; i++)
+            {
+                var next = sorted[i];
+                if (next.StartUtc.Ticks <= mergedEnd)
+                {
+                    if (next.EndUtc.Ticks > mergedEnd) mergedEnd = next.EndUtc.Ticks;
+                }
+                else
+                {
+                    totalTicks = checked(totalTicks + mergedEnd - mergedStart);
+                    mergedStart = next.StartUtc.Ticks;
+                    mergedEnd = next.EndUtc.Ticks;
+                }
+            }
+            totalTicks = checked(totalTicks + mergedEnd - mergedStart);
+            return totalTicks / TimeSpan.TicksPerMillisecond;
+        }
+    }
+
     public class Config
     {
         public int DailyMinutes { get; set; }
@@ -3274,6 +3328,30 @@ namespace SoftwareGuard
                 sb.AppendLine((ok ? "PASS  " : "FAIL  ") + name);
                 if (ok) pass++; else fail++;
             };
+
+            var epoch = new DateTime(2026, 12, 12, 0, 0, 0, DateTimeKind.Utc);
+            Func<long, DateTime> utcMs = ms => epoch.AddMilliseconds(ms);
+            check("区间并集：部分重叠", IntervalLedger.UnionMilliseconds(new[] {
+                new UtcInterval(utcMs(0), utcMs(10000)),
+                new UtcInterval(utcMs(5000), utcMs(15000))
+            }) == 15000);
+            check("区间并集：相同区间重复", IntervalLedger.UnionMilliseconds(new[] {
+                new UtcInterval(utcMs(0), utcMs(10000)),
+                new UtcInterval(utcMs(0), utcMs(10000))
+            }) == 10000);
+            check("区间并集：相邻区间", IntervalLedger.UnionMilliseconds(new[] {
+                new UtcInterval(utcMs(0), utcMs(10000)),
+                new UtcInterval(utcMs(10000), utcMs(15000))
+            }) == 15000);
+            var midnight = new DateTime(2026, 12, 13, 0, 0, 0, DateTimeKind.Utc);
+            check("区间并集：UTC 午夜跨日绝对时长", IntervalLedger.UnionMilliseconds(new[] {
+                new UtcInterval(midnight.AddMilliseconds(-5000), midnight.AddMilliseconds(5000)),
+                new UtcInterval(midnight.AddMilliseconds(3000), midnight.AddMilliseconds(8000))
+            }) == 13000);
+            check("区间并集：不同来源重叠", IntervalLedger.UnionMilliseconds(new[] {
+                new UtcInterval(utcMs(1000), utcMs(11000)),
+                new UtcInterval(utcMs(6000), utcMs(16000))
+            }) == 15000);
 
             var json = new JavaScriptSerializer();
             var auth = Auth.Create("test123456");
