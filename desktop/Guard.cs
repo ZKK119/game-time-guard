@@ -231,6 +231,39 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 共享策略快照 V2（客户端数据契约，不代表 HTTP endpoint） ----------------
+    public sealed class SharedPolicySnapshotV2
+    {
+        public int schemaVersion { get; set; }
+        public int revision { get; set; }
+        public string mode { get; set; }
+        public int quotaMinutes { get; set; }
+        public double usedMs { get; set; }
+        public double remainingMs { get; set; }
+        public Dictionary<string, object> windows { get; set; }
+        public Dictionary<string, object> overrides { get; set; }
+        public string timerMode { get; set; }
+        public bool emergencyLocked { get; set; }
+        public string temporaryAllowUntilUtc { get; set; }
+        public bool extensionEnabled { get; set; }
+
+        public SharedPolicySnapshotV2()
+        {
+            schemaVersion = 2;
+            revision = 0;
+            mode = "daily";
+            quotaMinutes = 0;
+            usedMs = 0;
+            remainingMs = 0;
+            windows = new Dictionary<string, object>();
+            overrides = new Dictionary<string, object>();
+            timerMode = "foreground";
+            emergencyLocked = false;
+            temporaryAllowUntilUtc = null;
+            extensionEnabled = false;
+        }
+    }
+
     public class Usage
     {
         public string Date { get; set; }
@@ -3260,6 +3293,31 @@ namespace SoftwareGuard
 
             var back = json.Deserialize<Config>(Encoding.UTF8.GetString(Auth.FromB64(box.payload)));
             check("配置能解密还原", back != null && back.DailyMinutes == 45);
+
+            var snapshot = new SharedPolicySnapshotV2
+            {
+                revision = 17,
+                mode = "weekly",
+                quotaMinutes = 300,
+                usedMs = 1200,
+                remainingMs = 17998800,
+                timerMode = "visible",
+                emergencyLocked = true,
+                temporaryAllowUntilUtc = "2026-12-12T10:00:00Z",
+                extensionEnabled = true,
+            };
+            snapshot.windows["sat"] = new Dictionary<string, object> { { "start", 540 }, { "end", 1260 } };
+            snapshot.overrides["2026-12-12"] = new Dictionary<string, object> { { "start", 600 }, { "end", 1200 } };
+            var snapshotJson = json.Serialize(snapshot);
+            var snapshotBack = json.Deserialize<Dictionary<string, object>>(snapshotJson);
+            check("策略快照序列化包含独立 schemaVersion/revision 和共享字段",
+                  Convert.ToInt32(snapshotBack["schemaVersion"]) == 2 &&
+                  Convert.ToInt32(snapshotBack["revision"]) == 17 &&
+                  snapshotBack.ContainsKey("mode") && snapshotBack.ContainsKey("quotaMinutes") &&
+                  snapshotBack.ContainsKey("usedMs") && snapshotBack.ContainsKey("remainingMs") &&
+                  snapshotBack.ContainsKey("windows") && snapshotBack.ContainsKey("overrides") &&
+                  snapshotBack.ContainsKey("timerMode") && snapshotBack.ContainsKey("emergencyLocked") &&
+                  snapshotBack.ContainsKey("temporaryAllowUntilUtc") && snapshotBack.ContainsKey("extensionEnabled"));
 
             // 篡改：把 payload 里的 45 改成 450
             var tamperedJson = json.Serialize(cfg).Replace("\"DailyMinutes\":45", "\"DailyMinutes\":450");
