@@ -870,6 +870,41 @@ namespace SoftwareGuard
         }
     }
 
+    internal static class BridgeAddResponse
+    {
+        public static Dictionary<string, object> Create(
+            Func<double> commit,
+            Func<Dictionary<string, object>> status,
+            Action<string> warn)
+        {
+            double added;
+            try
+            {
+                added = commit();
+            }
+            catch
+            {
+                return new Dictionary<string, object>
+                { { "ok", false }, { "error", "usage-write-failed" }, { "added", 0 } };
+            }
+
+            try
+            {
+                var response = status();
+                if (response == null) throw new InvalidOperationException("Bridge status response is null.");
+                response["ok"] = true;
+                response["added"] = added;
+                return response;
+            }
+            catch (Exception ex)
+            {
+                try { if (warn != null) warn("插件用量已提交，但状态响应构造失败：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                return new Dictionary<string, object>
+                { { "ok", true }, { "added", added } };
+            }
+        }
+    }
+
     // ---------------- 本机接口：给浏览器插件当"账本" ----------------
     internal sealed class BridgeServer
     {
@@ -1922,24 +1957,30 @@ namespace SoftwareGuard
                 Dictionary<string, object> response = null;
                 var action = new System.Threading.SendOrPostCallback(o =>
                 {
-                    try
-                    {
-                        var add = Convert.ToDouble(o);
-                        var endUtc = DateTime.UtcNow;
-                        var committed = UsagePersistence.AddEventAndSave(_usagePath, _usage,
-                            Guid.NewGuid().ToString("N"), endUtc.AddMilliseconds(-add), endUtc,
-                            string.IsNullOrEmpty(source) ? "浏览器插件" : source, TimeZoneInfo.Local, AppendLog);
-                        _usage = committed.Usage;
-                        UpdateTooltip();
-                        response = BridgeStatus();
-                        response["added"] = Math.Round(committed.AcknowledgedMilliseconds);
-                    }
-                    catch (Exception ex)
-                    {
-                        try { AppendLog("插件用量提交失败：" + ex.GetType().Name + " " + ex.Message); } catch { }
-                        response = new Dictionary<string, object>
-                        { { "ok", false }, { "error", "usage-write-failed" }, { "added", 0 } };
-                    }
+                    response = BridgeAddResponse.Create(
+                        delegate
+                        {
+                            var add = Convert.ToDouble(o);
+                            var endUtc = DateTime.UtcNow;
+                            var committed = UsagePersistence.AddEventAndSave(_usagePath, _usage,
+                                Guid.NewGuid().ToString("N"), endUtc.AddMilliseconds(-add), endUtc,
+                                string.IsNullOrEmpty(source) ? "浏览器插件" : source, TimeZoneInfo.Local, AppendLog);
+                            _usage = committed.Usage;
+                            return committed.AcknowledgedMilliseconds;
+                        },
+                        delegate
+                        {
+                            try { UpdateTooltip(); }
+                            catch (Exception ex)
+                            {
+                                try { AppendLog("插件用量已提交，但托盘提示更新失败：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                            }
+                            return BridgeStatus();
+                        },
+                        delegate(string warning)
+                        {
+                            try { AppendLog(warning); } catch { }
+                        });
                 });
                 try
                 {
@@ -3700,6 +3741,23 @@ namespace SoftwareGuard
                   usageObject.ContainsKey("schemaVersion") && usageObject.ContainsKey("MigrationCutoverUtc") &&
                   usageObject.ContainsKey("LegacyAdjustments") && usageObject.ContainsKey("Sessions") &&
                   usageObject.ContainsKey("EventIds") && usageObject.ContainsKey("DailySummary"));
+
+            var statusFallbackWarned = false;
+            var committedFallbackResponse = BridgeAddResponse.Create(
+                delegate { return 321.0; },
+                delegate { throw new InvalidOperationException("injected status construction failure"); },
+                delegate { statusFallbackWarned = true; });
+            check("提交后状态构造失败仍返回确认成功并记录 fallback warning",
+                  (bool)committedFallbackResponse["ok"] &&
+                  Convert.ToDouble(committedFallbackResponse["added"]) == 321.0 && statusFallbackWarned);
+            var failedTransactionResponse = BridgeAddResponse.Create(
+                delegate { throw new IOException("injected transaction failure"); },
+                delegate { return new Dictionary<string, object> { { "ok", true } }; },
+                delegate { });
+            check("事务异常仍返回 usage-write-failed 且 added 为 0",
+                  !(bool)failedTransactionResponse["ok"] &&
+                  (string)failedTransactionResponse["error"] == "usage-write-failed" &&
+                  Convert.ToDouble(failedTransactionResponse["added"]) == 0);
 
             var usageTestDir = Path.Combine(Path.GetTempPath(), "sg-usage-selftest-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(usageTestDir);
