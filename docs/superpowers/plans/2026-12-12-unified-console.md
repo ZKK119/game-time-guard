@@ -28,11 +28,11 @@
 
 **文件：** 创建 `tests/shared-client.test.js`；创建 `extension/lib/shared-client.js`；修改 `desktop/Guard.cs` 桥接状态 DTO 和 `SelfTest`。
 
-- [ ] 编写测试：V2 快照含 `revision`、`mode`、`quotaMinutes`、`usedMs`、`remainingMs`、`windows`、`overrides`、`timerMode`、`emergencyLocked`、`temporaryAllowUntilUtc`、`extensionEnabled`；无字段/未知版本必须报告不兼容，不得静默回退成“每日”。
+- [ ] 编写测试：V2 快照必须有 `schemaVersion: 2`（协议/数据结构版本）与 `revision`（策略修订号，两者独立）；字段含 `mode`、`quotaMinutes`、`usedMs`、`remainingMs`、`windows`、`overrides`、`timerMode`、`emergencyLocked`、`temporaryAllowUntilUtc`、`extensionEnabled`。缺少 `schemaVersion` 或未知版本必须报告不兼容，不能静默回退成“每日”。
 - [ ] 运行 `node tests/shared-client.test.js`，确认因模块/字段缺失而失败。
-- [ ] 实现纯 JS 快照验证/归一化；C# 序列化同名 DTO，并为无效 token、版本不兼容、服务器关闭提供不同错误码。
+- [ ] 实现纯 JS 快照验证/归一化；C# 序列化相同 DTO 并在 SelfTest 验字段与 schemaVersion。客户端错误映射分别返回 `bad-token`（HTTP 401）、`unsupported-version`（快照版本错误）、`unavailable`（网络失败/桌面服务未开）；本任务不改 HTTP handler 或现有 401 响应，不实现新 endpoint。
 - [ ] 运行 `node tests/shared-client.test.js` 与 `desktop/SoftwareGuard.exe --selftest`，确认通过。
-- [ ] Commit：`feat(桥接): 定义策略快照 V2 契约`。
+- [ ] Commit：`feat(桥接): 定义共享策略快照 V2 契约`。
 
 ### 任务 2：实现墙钟区间并集纯函数
 
