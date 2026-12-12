@@ -22,4 +22,5 @@ desktop/usage.json
 desktop/usage.log
 desktop/selftest.log
 desktop/layout.log
-config.json
+# Markdown 编辑器本地会话状态
+.solomd/
