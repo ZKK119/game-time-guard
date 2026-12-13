@@ -68,6 +68,13 @@ function runPopup({ storage = {}, records = {}, state = null } = {}) {
 
 const txt = (dom, id) => (dom.el(id).textContent || "");
 
+/** 与 popup 一致的本地日期键（不能用 toISOString，那是 UTC，跨午夜会差一天） */
+function localDateKey() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 function snap(over = {}) {
   return {
     schemaVersion: 2, revision: 42, mode: "weekly", quotaMinutes: 300,
@@ -179,7 +186,7 @@ const flush = () => new Promise((r) => setTimeout(r, 30));
   // ---------- 非游戏 / 游戏计时 ----------
   const nonGame = runPopup({
     storage: { "sg.policyCache": { version: 1, savedAt: Date.now(), snapshot: snap() } },
-    state: { date: new Date().toISOString().slice(0, 10), usedMs: 0, current: null },
+    state: { date: localDateKey(), usedMs: 0, current: null },
   });
   await flush();
   it("当前页面非游戏时说明未在计时", () => {
@@ -189,7 +196,7 @@ const flush = () => new Promise((r) => setTimeout(r, 30));
 
   const gaming = runPopup({
     storage: { "sg.policyCache": { version: 1, savedAt: Date.now(), snapshot: snap() } },
-    state: { date: new Date().toISOString().slice(0, 10), usedMs: 60000,
+    state: { date: localDateKey(), usedMs: 60000,
              current: { id: "s1", domain: "www.4399.com" } },
   });
   await flush();

@@ -541,7 +541,9 @@ namespace SoftwareGuard
             StartNoticeTitle = StartNoticeTitle.Length > 40 ? StartNoticeTitle.Substring(0, 40) : StartNoticeTitle;
             StartNoticeText = StartNoticeText.Length > 200 ? StartNoticeText.Substring(0, 200) : StartNoticeText;
             if (QuotaMode != "daily" && QuotaMode != "weekly") QuotaMode = "daily";
-            if (TimerMode != "foreground" && TimerMode != "visible" && TimerMode != "running") TimerMode = "foreground";
+            // Task 14：统一计时口径为「运行即计时」。旧版的 foreground/visible（以及未知值）
+            // 在迁移时一律升到 running——用户已确认切后台/最小化/输入闲置都要继续计时。
+            if (TimerMode != "running") TimerMode = "running";
             WeeklyMinutes = Math.Max(0, Math.Min(10080, WeeklyMinutes));
             BridgePort = Math.Max(1024, Math.Min(65000, BridgePort == 0 ? 17866 : BridgePort));
             SoundWarnMinutes = Math.Max(1, Math.Min(60, SoundWarnMinutes));
@@ -1456,12 +1458,16 @@ namespace SoftwareGuard
         private volatile bool _running = true;
         // 最近一次成功应答的 UTC ticks。只在内存里更新，不写文件，扩展频繁轮询也不会产生磁盘 IO。
         private long _lastSuccessUtcTicks;
+        private long _successCount;
 
         public long LastSuccessUtcTicks { get { return Interlocked.Read(ref _lastSuccessUtcTicks); } }
+        /// 成功应答的累计次数（单调递增，用于自检精确判定"每个成功路径都打了点"）
+        public long SuccessCount { get { return Interlocked.Read(ref _successCount); } }
 
         private void MarkSuccess()
         {
             Interlocked.Exchange(ref _lastSuccessUtcTicks, DateTime.UtcNow.Ticks);
+            Interlocked.Increment(ref _successCount);
         }
 
         public BridgeServer(int port, string token,
@@ -4943,6 +4949,57 @@ namespace SoftwareGuard
                   (bool)reEnforceHandledMethod.Invoke(null, new object[] { true, true }) &&
                   !(bool)reEnforceHandledMethod.Invoke(null, new object[] { false, true }));
             var configJson = new JavaScriptSerializer();
+            // ---- Task 14：旧配置迁移（1.8.2 → 统一策略） ----
+            try
+            {
+                // 旧默认口径是 foreground；用户已确认统一为「运行即计时」。
+                var legacyForeground = configJson.Deserialize<Config>("{\"TimerMode\":\"foreground\",\"DailyMinutes\":45}").Normalize();
+                var legacyVisible = configJson.Deserialize<Config>("{\"TimerMode\":\"visible\"}").Normalize();
+                var legacyRunning = configJson.Deserialize<Config>("{\"TimerMode\":\"running\"}").Normalize();
+                check("旧 foreground/visible 迁移为 running、已显式 running 保持不变",
+                    legacyForeground.TimerMode == "running" && legacyForeground.DailyMinutes == 45
+                    && legacyVisible.TimerMode == "running" && legacyRunning.TimerMode == "running");
+                var unknownTimer = configJson.Deserialize<Config>("{\"TimerMode\":\"weird\"}").Normalize();
+                check("未知计时口径也落到 running 而不是旧 foreground", unknownTimer.TimerMode == "running");
+
+                // 旧版「暂停 1 小时」写入的是 TemporaryAllowUntilUtc：必须仍是临时放行，不能被当成紧急锁定。
+                var future = DateTime.UtcNow.AddMinutes(45);
+                var legacyPause = configJson.Deserialize<Config>(
+                    "{\"TemporaryAllowUntilUtc\":\"" + future.ToString("o", CultureInfo.InvariantCulture) + "\"}")
+                    .Normalize();
+                check("旧「暂停 1 小时」迁移为临时放行且不是紧急锁定",
+                    legacyPause.TemporaryAllowUntilUtc != null && !legacyPause.EmergencyLocked
+                    && AccessPolicy.Decide(legacyPause.EmergencyLocked,
+                        ConfigUtc.Parse(legacyPause.TemporaryAllowUntilUtc), false, DateTime.UtcNow)
+                       == AccessDecision.TemporarilyAllowed);
+
+                // 旧字段 paused / emergencyPaused 只存在于扩展侧；桌面配置里没有它们，
+                // 反序列化后不能凭空得到 EmergencyLocked=true。
+                var legacyPausedJson = configJson.Deserialize<Config>(
+                    "{\"paused\":true,\"emergencyPaused\":true,\"DailyMinutes\":30}").Normalize();
+                check("旧 paused/emergencyPaused 不会被误当成紧急锁定",
+                    !legacyPausedJson.EmergencyLocked && legacyPausedJson.EmergencyLockSinceUtc == null
+                    && legacyPausedJson.DailyMinutes == 30);
+
+                // 过期的临时放行必须被清掉（不能复活成永久放行）
+                var expired = configJson.Deserialize<Config>(
+                    "{\"TemporaryAllowUntilUtc\":\"" + DateTime.UtcNow.AddHours(-2).ToString("o", CultureInfo.InvariantCulture) + "\"}")
+                    .Normalize();
+                check("过期的临时放行迁移后被清除", expired.TemporaryAllowUntilUtc == null);
+
+                // 无 ledger schema 的旧 usage 也要能迁移（由 Task 3 的 UsagePersistence 负责，
+                // 这里只确认配置侧不会因缺少新字段而报错）。
+                var sparse = configJson.Deserialize<Config>("{}").Normalize();
+                check("缺少新字段的旧配置可安全迁移",
+                    sparse.TimerMode == "running" && sparse.QuotaMode == "daily"
+                    && sparse.BridgePort >= 1024 && !string.IsNullOrEmpty(sparse.BridgeToken));
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  旧配置迁移自检: " + ex.GetType().Name + " " + ex.Message);
+                fail++;
+            }
+
             var persistentConfig = Config.CreateDefault();
             var allowProperty = typeof(Config).GetProperty("TemporaryAllowUntilUtc");
             var lockSinceProperty = typeof(Config).GetProperty("EmergencyLockSinceUtc");
@@ -5579,23 +5636,30 @@ namespace SoftwareGuard
                     }
                     catch (WebException) { badTokenFailed = true; }
                     var afterBad = server.LastSuccessUtcTicks;
+                    var countBeforeGood = server.SuccessCount;
                     var policyBody = request("GET", "/sg/v2/policy", null);
                     var afterPolicy = server.LastSuccessUtcTicks;
+                    var afterPolicyCount = server.SuccessCount;
                     var statusBody = request("GET", "/sg/status", null);
-                    var afterStatus = server.LastSuccessUtcTicks;
+                    var afterStatusCount = server.SuccessCount;
                     var addBody = request("POST", "/sg/add", "{\"ms\":1000,\"source\":\"web\"}");
-                    var afterAdd = server.LastSuccessUtcTicks;
+                    var afterAddCount = server.SuccessCount;
                     var intervalBody = request("POST", "/sg/v2/intervals",
                         "{\"eventId\":\"e1\",\"sessionId\":\"s1\",\"startUtc\":\"2030-01-01T00:00:00Z\","
                         + "\"endUtc\":\"2030-01-01T00:00:10Z\",\"source\":\"web\",\"target\":\"game.example\"}");
-                    var afterInterval = server.LastSuccessUtcTicks;
+                    var afterIntervalCount = server.SuccessCount;
                     check("桥接仅在成功应答后记录最近连接时间",
                         beforeAny == 0 && badTokenFailed && afterBad == 0 && afterPolicy > 0
                         && policyBody.Contains("schemaVersion")
                         && BridgeConnectionText.Describe(true, true, freePort, afterPolicy).Contains("浏览器最近连接"));
-                    // 四个成功路径（policy/status/add/interval）必须都打点：漏任一处则对应 after 不前进。
-                    check("桥接四个成功路径都更新最近连接时间（policy/status/add/interval）",
-                        afterStatus > afterPolicy && afterAdd > afterStatus && afterInterval > afterAdd
+                    // 用单调计数器判定：四个成功路径各打一次点，漏任一处 count 就少 1。
+                    // （不能用时间戳比较——同一毫秒内的多次请求 ticks 相同，会产生假失败。）
+                    check("桥接四个成功路径都各打一次点（policy/status/add/interval，计数 "
+                        + countBeforeGood + "→" + afterIntervalCount + "）",
+                        afterPolicyCount == countBeforeGood + 1
+                        && afterStatusCount == countBeforeGood + 2
+                        && afterAddCount == countBeforeGood + 3
+                        && afterIntervalCount == countBeforeGood + 4
                         && statusBody.Contains("ok") && addBody.Contains("ok") && intervalBody.Contains("ok"));
                 }
                 finally { server.Stop(); }

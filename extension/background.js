@@ -4,7 +4,7 @@ importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
   "lib/store.js", "lib/probe.js", "lib/records.js", "lib/session-tracker.js",
-  "lib/shared-client.js", "lib/policy-cache.js", "lib/offline-queue.js",
+  "lib/shared-client.js", "lib/policy-cache.js", "lib/offline-queue.js", "lib/migrate.js",
 );
 
 const TICK_ALARM = "sg-tick";
@@ -939,7 +939,21 @@ async function tickOnce() {
   }
 }
 
+/** Task 14：首次启动时把 1.8.4 旧数据迁移到统一 schema（幂等） */
+async function migrateIfNeeded() {
+  try {
+    const data = await chrome.storage.local.get(null);
+    if (Number(data["sg.schemaVersion"] || 0) >= SG.MIGRATE.TARGET_SCHEMA) return false;
+    const migrated = SG.MIGRATE.migrateStorage(data, Date.now());
+    await chrome.storage.local.set(migrated);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 async function boot() {
+  await migrateIfNeeded();
   await SG.STORE.ensureDefaults();
   await loadTracker();
   await loadSyncState();
