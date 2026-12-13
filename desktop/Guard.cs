@@ -246,10 +246,18 @@ namespace SoftwareGuard
             return ScanTargetProcesses(names, folders, null, diagnose);
         }
 
-        internal static bool TryReportScanDiagnostic(bool processExited, string key, string message,
+        internal enum ProcessExitStatus { Running, Exited, Unknown }
+
+        internal static ProcessExitStatus GetProcessExitStatus(Func<bool> hasExited)
+        {
+            try { return hasExited() ? ProcessExitStatus.Exited : ProcessExitStatus.Running; }
+            catch { return ProcessExitStatus.Unknown; }
+        }
+
+        internal static bool TryReportScanDiagnostic(ProcessExitStatus exitStatus, string key, string message,
             Action<string> diagnose, DateTime nowUtc, IDictionary<string, DateTime> state)
         {
-            if (processExited)
+            if (exitStatus != ProcessExitStatus.Running)
             {
                 Trace.WriteLine(message);
                 return false;
@@ -315,10 +323,9 @@ namespace SoftwareGuard
                         if (!isTarget) continue;
                         TargetProcess snapshot;
                         Action<string> report = message => {
-                            var exited = false;
-                            try { exited = process.HasExited; } catch { }
+                            var exitStatus = GetProcessExitStatus(() => process.HasExited);
                             var key = DiagnosticKey(processId, processName, DiagnosticFailureKind(message), TryReadStartTimeTicks(process));
-                            TryReportScanDiagnostic(exited, key, message, diagnose, DateTime.UtcNow, DiagnosticState);
+                            TryReportScanDiagnostic(exitStatus, key, message, diagnose, DateTime.UtcNow, DiagnosticState);
                         };
                         var captured = TryCreateTargetSnapshot(processId, processName,
                             () => process.StartTime.ToUniversalTime().Ticks,
@@ -328,13 +335,12 @@ namespace SoftwareGuard
                 }
                 catch (Exception ex)
                 {
-                    var exited = false;
-                    try { exited = process.HasExited; } catch { }
-                    if (exited) Trace.WriteLine("Target process exited during scan; skip snapshot.");
+                    var exitStatus = GetProcessExitStatus(() => process.HasExited);
                     var failureMessage = "目标进程快照扫描失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name;
+                    // StartTime unreadable 时按 PID/name/failure 限频；该身份只能 best-effort，PID 复用可能在最多 60s 内共享节流槽。
                     var key = DiagnosticKey(processId, processName, "snapshot", TryReadStartTimeTicks(process));
-                    if (exited || isTarget)
-                        TryReportScanDiagnostic(exited, key, failureMessage, diagnose, DateTime.UtcNow, DiagnosticState);
+                    if (isTarget || exitStatus != ProcessExitStatus.Running)
+                        TryReportScanDiagnostic(exitStatus, key, failureMessage, diagnose, DateTime.UtcNow, DiagnosticState);
                 }
             }
             return result;
@@ -4570,11 +4576,34 @@ namespace SoftwareGuard
                 DiagnosticRateLimiter.ShouldReport(diagnosticKey, diagnosticStart.AddSeconds(61), TimeSpan.FromSeconds(60), diagnosticState) &&
                 DiagnosticRateLimiter.ShouldReport("pid=778|target.exe|identity|start=100", diagnosticStart.AddSeconds(10), TimeSpan.FromSeconds(60), diagnosticState);
             check("进程诊断限频：同生命周期同类 60 秒最多一次，不同进程独立报告", diagnosticRateAssertions);
+            var wrapperState = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            int wrapperCallbacks = 0;
+            Action<string> wrapperDiagnose = message => wrapperCallbacks++;
+            var wrapperKey = "pid=779|target.exe|window|start=200";
+            var wrapperFirst = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Running, wrapperKey, "first", wrapperDiagnose, diagnosticStart, wrapperState);
+            var wrapperSuppressed = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Running, wrapperKey, "suppressed", wrapperDiagnose, diagnosticStart.AddSeconds(10), wrapperState);
+            var wrapperReopened = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Running, wrapperKey, "after interval", wrapperDiagnose, diagnosticStart.AddSeconds(61), wrapperState);
+            var wrapperDifferentKey = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Running, wrapperKey + "|other", "independent", wrapperDiagnose, diagnosticStart.AddSeconds(10), wrapperState);
+            check("进程诊断包装器：同 key 在 t0/t+10/t+61 回调两次，不同 key 独立触发",
+                  wrapperFirst && !wrapperSuppressed && wrapperReopened && wrapperDifferentKey && wrapperCallbacks == 3);
+            var unknownExitStatus = ProcessAccounting.GetProcessExitStatus(delegate { throw new InvalidOperationException("process disappeared during HasExited query"); });
+            check("HasExited 查询异常被归类为 Unknown", unknownExitStatus == ProcessAccounting.ProcessExitStatus.Unknown);
             int exitedRaceCallbacks = 0;
-            var exitedRaceReported = ProcessAccounting.TryReportScanDiagnostic(true, diagnosticKey,
+            var exitedRaceReported = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Exited, diagnosticKey,
                 "injected exited-process race", message => exitedRaceCallbacks++, diagnosticStart, diagnosticState);
-            check("预期退出竞态只走 Trace 且不调用用户可见诊断回调",
-                  !exitedRaceReported && exitedRaceCallbacks == 0);
+            var unknownExitReported = ProcessAccounting.TryReportScanDiagnostic(ProcessAccounting.ProcessExitStatus.Unknown, diagnosticKey,
+                "injected unknown exit status", message => exitedRaceCallbacks++, diagnosticStart, diagnosticState);
+            check("退出或退出状态未知时只走 Trace，不调用用户可见诊断回调",
+                  !exitedRaceReported && !unknownExitReported && exitedRaceCallbacks == 0);
+            var boundedState = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            for (var diagnosticIndex = 0; diagnosticIndex < 1100; diagnosticIndex++)
+                DiagnosticRateLimiter.ShouldReport("bounded-" + diagnosticIndex.ToString(CultureInfo.InvariantCulture), diagnosticStart, TimeSpan.FromSeconds(60), boundedState);
+            check("进程诊断限频状态最多保留 1024 个 key", boundedState.Count <= 1024);
+            var staleState = new Dictionary<string, DateTime>(StringComparer.Ordinal) {
+                { "stale", diagnosticStart.AddMinutes(-11) }
+            };
+            DiagnosticRateLimiter.ShouldReport("fresh", diagnosticStart, TimeSpan.FromSeconds(60), staleState);
+            check("进程诊断限频清理超过 10 分钟的旧状态", staleState.Count == 1 && staleState.ContainsKey("fresh"));
             int scanDiagnostics = 0;
             string scanDiagnostic = "";
             ProcessAccounting.TargetProcess rejectedSnapshot;
