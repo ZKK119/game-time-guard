@@ -1836,8 +1836,149 @@ namespace SoftwareGuard
         }
     }
 
+    // ---------------- 概览只读快照：不保留 Config 或任何可写业务对象 ----------------
+    public sealed class OverviewSnapshot
+    {
+        public string ConfigSummary { get; private set; }
+        public bool WeeklyMode { get; private set; }
+        public double UsedMs { get; private set; }
+        public double RemainingMs { get; private set; }
+        public IList<string> ProcessSummaries { get; private set; }
+        public string BridgeStatus { get; private set; }
+        public string PermissionStatus { get; private set; }
+        public string StatusText { get; private set; }
+
+        public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
+            IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText)
+        {
+            ConfigSummary = configSummary ?? "";
+            WeeklyMode = weeklyMode;
+            UsedMs = Math.Max(0, usedMs);
+            RemainingMs = Math.Max(0, remainingMs);
+            ProcessSummaries = Array.AsReadOnly((processSummaries ?? Enumerable.Empty<string>()).ToArray());
+            BridgeStatus = bridgeStatus ?? "未知";
+            PermissionStatus = permissionStatus ?? "未知";
+            StatusText = statusText ?? "";
+        }
+    }
+
+    // ---------------- 家庭控制台骨架 ----------------
+    public class OverviewForm : Form
+    {
+        private readonly Action _openSettings;
+        private readonly Label _configValue;
+        private readonly Label _usageValue;
+        private readonly Label _bridgeValue;
+        private readonly Label _permissionValue;
+        private readonly Label _processValue;
+        private readonly Label _statusValue;
+
+        public Panel SidebarRegion { get; private set; }
+        public Panel HeaderRegion { get; private set; }
+        public Panel ContentRegion { get; private set; }
+        public Panel StatusRegion { get; private set; }
+        public Button OverviewNavigationButton { get; private set; }
+        public Button SettingsNavigationButton { get; private set; }
+        public Control ScrollContent { get; private set; }
+
+        public OverviewForm(OverviewSnapshot snapshot, Action openSettings)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+            _openSettings = openSettings ?? delegate { };
+            Text = "软件时长守护 · 家庭控制台";
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MinimizeBox = true;
+            MaximizeBox = true;
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            MinimumSize = new Size(940, 640);
+            ClientSize = new Size(1080, 720);
+            KeyPreview = true;
+
+            HeaderRegion = new Panel { Name = "OverviewHeader", Dock = DockStyle.Top, Height = 68, BackColor = Theme.Card, TabStop = false };
+            var title = new Label { Text = "家庭控制台", AutoSize = true, Left = 22, Top = 20, Font = Theme.Bold(15f), ForeColor = Theme.Ink };
+            var subtitle = new Label { Text = "家庭使用概况", AutoSize = true, Left = 150, Top = 26, ForeColor = Theme.Muted };
+            HeaderRegion.Controls.AddRange(new Control[] { title, subtitle });
+            HeaderRegion.Controls.Add(new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Theme.Line });
+
+            SidebarRegion = new Panel { Name = "OverviewSidebar", Dock = DockStyle.Left, Width = 210, BackColor = Theme.Bg, TabStop = false };
+            OverviewNavigationButton = MakeNavButton("概览", 14);
+            OverviewNavigationButton.AccessibleName = "概览导航";
+            OverviewNavigationButton.TabIndex = 0;
+            OverviewNavigationButton.Click += (s, e) => { };
+            SettingsNavigationButton = MakeNavButton("设置…", 62);
+            SettingsNavigationButton.AccessibleName = "打开设置";
+            SettingsNavigationButton.TabIndex = 1;
+            SettingsNavigationButton.Click += (s, e) => _openSettings();
+            SidebarRegion.Controls.AddRange(new Control[] { OverviewNavigationButton, SettingsNavigationButton });
+
+            StatusRegion = new Panel { Name = "OverviewStatus", Dock = DockStyle.Bottom, Height = 44, BackColor = Theme.Bg, TabStop = false };
+            StatusRegion.Controls.Add(new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Line });
+            _statusValue = new Label { AutoEllipsis = true, Dock = DockStyle.Fill, Padding = new Padding(20, 0, 12, 0), TextAlign = ContentAlignment.MiddleLeft, ForeColor = Theme.Muted };
+            StatusRegion.Controls.Add(_statusValue);
+
+            ContentRegion = new Panel { Name = "OverviewContent", Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(22, 18, 22, 18), TabStop = false };
+            var scroll = new Panel { Name = "OverviewScrollContent", Dock = DockStyle.Fill, AutoScroll = true, TabStop = true };
+            ScrollContent = scroll;
+            var stack = new Panel { Name = "OverviewCards", Dock = DockStyle.Top, Height = 550, TabStop = false };
+            _configValue = AddReadOnlyCard(stack, "规则摘要", 0, 82);
+            _usageValue = AddReadOnlyCard(stack, "时长用量", 94, 82);
+            _processValue = AddReadOnlyCard(stack, "正在计时的程序", 188, 82);
+            _bridgeValue = AddReadOnlyCard(stack, "浏览器桥接", 282, 54);
+            _permissionValue = AddReadOnlyCard(stack, "运行权限", 346, 54);
+            scroll.Controls.Add(stack);
+            ContentRegion.Controls.Add(scroll);
+
+            Controls.Add(ContentRegion);
+            Controls.Add(SidebarRegion);
+            Controls.Add(HeaderRegion);
+            Controls.Add(StatusRegion);
+            RefreshSnapshot(snapshot);
+        }
+
+        private Button MakeNavButton(string text, int top)
+        {
+            var button = new Button {
+                Text = text, Left = 12, Top = top, Width = 184, Height = 42,
+                TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(16, 0, 0, 0),
+                FlatStyle = FlatStyle.Flat, BackColor = Theme.Bg, ForeColor = Theme.Ink,
+                Font = Theme.Ui(9.5f), Cursor = Cursors.Hand, TabStop = true,
+            };
+            button.FlatAppearance.BorderSize = 0;
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(236, 241, 249);
+            return button;
+        }
+
+        private static Label AddReadOnlyCard(Panel parent, string title, int top, int height)
+        {
+            var card = new Panel { Left = 0, Top = top, Width = 700, Height = height, BackColor = Color.FromArgb(247, 249, 252), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var heading = new Label { Text = title, Left = 14, Top = 10, Width = 660, Height = 22, ForeColor = Theme.Muted, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var value = new Label { Name = "OverviewValue", Left = 14, Top = 34, Width = 660, Height = height - 40, AutoEllipsis = true, ForeColor = Theme.Ink, Font = Theme.Bold(10f), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            card.Controls.AddRange(new Control[] { heading, value });
+            parent.Controls.Add(card);
+            return value;
+        }
+
+        public void RefreshSnapshot(OverviewSnapshot snapshot)
+        {
+            if (snapshot == null) throw new ArgumentNullException("snapshot");
+            _configValue.Text = snapshot.ConfigSummary;
+            var period = snapshot.WeeklyMode ? "本周" : "今日";
+            _usageValue.Text = period + "已用 " + Math.Round(snapshot.UsedMs / 60000.0, 1) + " 分钟；剩余 "
+                + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟";
+            _processValue.Text = snapshot.ProcessSummaries.Count == 0 ? "当前没有检测到被管控程序"
+                : string.Join(Environment.NewLine, snapshot.ProcessSummaries.ToArray());
+            _bridgeValue.Text = snapshot.BridgeStatus;
+            _permissionValue.Text = snapshot.PermissionStatus;
+            _statusValue.Text = snapshot.StatusText;
+        }
+    }
+
     public class GuardApp : ApplicationContext
     {
+
         private readonly string _dir;
         private readonly string _cfgPath;
         private readonly string _usagePath;
@@ -1867,6 +2008,8 @@ namespace SoftwareGuard
         private readonly HashSet<string> _emergencyHandledSessions = new HashSet<string>(StringComparer.Ordinal);
         private List<string> _childCache = new List<string>();
         private DateTime _childCacheAt = DateTime.MinValue;
+        private List<string> _overviewProcessSummaries = new List<string>();
+        private OverviewForm _overview;
 
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
@@ -1886,7 +2029,8 @@ namespace SoftwareGuard
 
             _authPath = Path.Combine(_dir, "guard.auth");
             _auth = LoadAuth();
-            if (_auth == null && !SetInitialPassword())
+            var initialPasswordSet = _auth == null;
+            if (initialPasswordSet && !SetInitialPassword())
             {
                 // 首次设置口令时取消/关闭 → 直接退出，不能留下一个没有窗口也没有托盘的僵尸进程
                 Environment.Exit(0);
@@ -1903,6 +2047,7 @@ namespace SoftwareGuard
                 Visible = true,
             };
             var menu = new ContextMenuStrip();
+            menu.Items.Add("概览", null, (s, e) => OpenOverview());
             menu.Items.Add("设置…", null, (s, e) => OpenSettings());
             menu.Items.Add("今日用量", null, (s, e) => ShowUsage());
             menu.Items.Add("临时放行 1 小时", null, (s, e) => PauseOneHour());
@@ -1922,7 +2067,7 @@ namespace SoftwareGuard
                 }
                 catch { }
             }
-            _tray.DoubleClick += (s, e) => OpenSettings();
+            _tray.DoubleClick += (s, e) => OpenOverview();
 
             // 固定 1 秒：计时用时间戳差值，轮询快一点不增加误差，到点反应更及时
             _timer = new Timer { Interval = 1000 };
@@ -1947,6 +2092,8 @@ namespace SoftwareGuard
                 _tray.ShowBalloonTip(8000, "软件时长守护", "还没有添加要管控的程序。右键托盘图标 → 设置 → 添加程序。",
                     ToolTipIcon.Info);
             }
+            // 只有首次完成口令初始化时弹出家庭控制台；既有安装/开机启动继续保持 tray-only。
+            if (initialPasswordSet) OpenOverview(false);
         }
 
         // ---------- 口令 ----------
@@ -2524,6 +2671,9 @@ namespace SoftwareGuard
             // 运行口径按匹配进程存活；窗口/前台信息只用于另外两档和提示。
             var processSnapshot = ProcessAccounting.ScanTargetProcesses(targets, folders,
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
+            _overviewProcessSummaries = processSnapshot.Select(p => p.Name + " · PID " + p.ProcessId
+                + (p.HasVisibleWindow ? " · 有窗口" : " · 后台运行")).ToList();
+            if (_overview != null && !_overview.IsDisposed) _overview.RefreshSnapshot(BuildOverviewSnapshot());
             var emergencyLocked = _cfg.EmergencyLocked;
             if (!emergencyLocked) _emergencyHandledSessions.Clear();
             var presentSessions = new HashSet<string>(processSnapshot.Select(AccessPolicy.SessionKey), StringComparer.Ordinal);
@@ -3064,6 +3214,44 @@ namespace SoftwareGuard
             MessageBox.Show(sb.ToString(), "今日用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
+        private OverviewSnapshot BuildOverviewSnapshot()
+        {
+            var weekly = _cfg.QuotaMode == "weekly";
+            var mode = weekly ? "每周额度 " + _cfg.WeeklyMinutes + " 分钟" : "每日额度 " + _cfg.DailyMinutes + " 分钟";
+            var summary = mode + "；管控程序 " + _cfg.Targets.Count + " 项；计时口径 " + _cfg.TimerMode;
+            var bridge = !_cfg.BridgeEnabled ? "未启用（浏览器插件独立计时）"
+                : _bridge != null ? "已启动 · 127.0.0.1:" + _cfg.BridgePort : "已启用但当前未连接";
+            var permission = Elevated ? "管理员权限" : "普通权限（无法处置管理员权限程序）";
+            var status = _cfg.EmergencyLocked ? "紧急锁定已启用" : "监控运行中 · " + DateTime.Now.ToString("HH:mm:ss");
+            return new OverviewSnapshot(summary, weekly, UsedForQuotaMs(), RemainingMs(),
+                _overviewProcessSummaries, bridge, permission, status);
+        }
+
+        private void OpenOverview()
+        {
+            OpenOverview(true);
+        }
+
+        private void OpenOverview(bool requirePassword)
+        {
+            if (requirePassword && !AskPassword("进入家庭控制台")) return;
+            if (_overview != null && !_overview.IsDisposed)
+            {
+                _overview.RefreshSnapshot(BuildOverviewSnapshot());
+                _overview.Activate();
+                return;
+            }
+            _overview = new OverviewForm(BuildOverviewSnapshot(), () => OpenSettings());
+            _overview.FormClosed += (s, e) => { if (ReferenceEquals(_overview, s)) _overview = null; };
+            _overview.Show();
+        }
+
+        private void RefreshOverview()
+        {
+            if (_overview != null && !_overview.IsDisposed)
+                _overview.RefreshSnapshot(BuildOverviewSnapshot());
+        }
+
         private void OpenSettings()
         {
             if (!AskPassword("进入设置")) return;
@@ -3088,6 +3276,7 @@ namespace SoftwareGuard
                     if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
                     UpdateTooltip();
                     AppendLog("设置已保存");
+                    RefreshOverview();
                 }
             }
         }
@@ -3150,6 +3339,7 @@ namespace SoftwareGuard
             StopBridge();
             _timer.Stop();
             if (_hud != null) { try { _hud.Hide(); _hud.Dispose(); } catch { } _hud = null; }
+            if (_overview != null) { try { _overview.Close(); _overview.Dispose(); } catch { } _overview = null; }
             _tray.Visible = false;
             _tray.Dispose();
             ExitThread();
@@ -5130,7 +5320,77 @@ namespace SoftwareGuard
             norm.Normalize();
             check("非法例外日期被丢弃", norm.Exceptions.Count == 1 && norm.Exceptions.ContainsKey("2026-02-17"));
 
-            // 设置窗口能构造出来（布局不炸），并且有 4 个页签
+            // Overview 独立窗口的真实布局自检；两种 client 尺寸是 100%/150% DPI 等效尺寸，不改变系统 DPI。
+            try
+            {
+                var assembly = typeof(Config).Assembly;
+                var overviewType = assembly.GetType("SoftwareGuard.OverviewForm");
+                var snapshotType = assembly.GetType("SoftwareGuard.OverviewSnapshot");
+                var isolatedConfig = Config.CreateDefault();
+                var configBefore = json.Serialize(isolatedConfig);
+                var snapshotCtor = snapshotType == null ? null : snapshotType.GetConstructors()
+                    .FirstOrDefault(c => c.GetParameters().Length == 8);
+                check("概览窗口骨架存在且可独立构造", overviewType != null && snapshotType != null && snapshotCtor != null);
+                if (overviewType != null && snapshotType != null && snapshotCtor != null)
+                {
+                    var snapshotObject = snapshotCtor.Invoke(new object[] {
+                        "测试配置摘要", false, 1200000.0, 2400000.0,
+                        new[] { "game.exe · 运行中" }, "本机接口已启用", "管理员", "运行正常"
+                    });
+                    var settingsCalls = 0;
+                    var formCtor = overviewType.GetConstructors().FirstOrDefault(c => c.GetParameters().Length == 2);
+                    check("概览窗口仅依赖只读快照与设置回调", formCtor != null
+                        && snapshotType.GetProperties().All(p => p.PropertyType != typeof(Config))
+                        && Throws<NotSupportedException>(() => ((IList<string>)snapshotType.GetProperty("ProcessSummaries").GetValue(snapshotObject, null)).Add("mutate.exe")));
+                    if (formCtor != null)
+                    {
+                        using (var f = (Form)formCtor.Invoke(new object[] { snapshotObject, (Action)(() => settingsCalls++) }))
+                        {
+                            Func<string, Control> region = name => {
+                                var p = overviewType.GetProperty(name);
+                                return p == null ? null : p.GetValue(f, null) as Control;
+                            };
+                            Func<bool> inBounds = () => {
+                                f.PerformLayout();
+                                var names = new[] { "SidebarRegion", "HeaderRegion", "ContentRegion", "StatusRegion" };
+                                return names.All(name => {
+                                    var c = region(name);
+                                    return c != null && c.Left >= 0 && c.Top >= 0 && c.Right <= f.ClientSize.Width && c.Bottom <= f.ClientSize.Height;
+                                });
+                            };
+                            Func<string, Button> button = name => region(name) as Button;
+                            f.ClientSize = f.MinimumSize;
+                            check("最小尺寸下侧栏/顶栏/内容/状态栏均在client bounds", inBounds());
+                            var navButton = button("OverviewNavigationButton");
+                            var settingsButton = button("SettingsNavigationButton");
+                            var scroll = region("ScrollContent") as Panel;
+                            check("概览与设置入口可通过Tab键访问且内容区可滚动", navButton != null && settingsButton != null
+                                && navButton.TabStop && settingsButton.TabStop && scroll != null && scroll.AutoScroll
+                                && f.AutoScaleMode == AutoScaleMode.Dpi);
+                            f.ClientSize = new Size(Math.Max(1280, f.MinimumSize.Width), Math.Max(900, f.MinimumSize.Height));
+                            check("150% DPI等效加大尺寸下各区域仍在client bounds", inBounds());
+                            f.ClientSize = new Size(1080, 720);
+                            check("resize后各区域仍在client bounds", inBounds());
+                            f.Show();
+                            Application.DoEvents();
+                            var tabMoved = navButton != null && settingsButton != null && navButton.Focus()
+                                && f.SelectNextControl(navButton, true, true, true, true);
+                            Application.DoEvents();
+                            if (settingsButton != null) settingsButton.PerformClick();
+                            check("Tab导航到设置入口并仅触发一次回调，Config未变化（调用=" + settingsCalls + ")",
+                                tabMoved && settingsButton != null && settingsButton.Focused && settingsCalls == 1
+                                && json.Serialize(isolatedConfig) == configBefore);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  概览窗口布局自检: " + ex.GetType().Name + " " + ex.Message);
+                fail++;
+            }
+
+            // 设置窗口能构造出来（布局不炸），并且有 7 个页签
             try
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
@@ -5344,6 +5604,28 @@ namespace SoftwareGuard
 
     internal static class LayoutDump
     {
+        private static void AppendOverviewBounds(StringBuilder sb, OverviewForm form, string scaleName)
+        {
+            form.PerformLayout();
+            sb.AppendLine("== 家庭控制台 " + scaleName + " == AutoScaleMode=" + form.AutoScaleMode
+                + " client=" + form.ClientSize + " minOuter=" + form.MinimumSize);
+            var areas = new[] {
+                new KeyValuePair<string, Control>("Sidebar", form.SidebarRegion),
+                new KeyValuePair<string, Control>("Header", form.HeaderRegion),
+                new KeyValuePair<string, Control>("Content", form.ContentRegion),
+                new KeyValuePair<string, Control>("Status", form.StatusRegion),
+                new KeyValuePair<string, Control>("ScrollContent", form.ScrollContent),
+            };
+            foreach (var area in areas)
+            {
+                var bounds = area.Value.Parent == form ? area.Value.Bounds
+                    : form.ContentRegion.Bounds;
+                if (area.Value.Parent != form)
+                    bounds = new Rectangle(bounds.Left + area.Value.Left, bounds.Top + area.Value.Top, area.Value.Width, area.Value.Height);
+                sb.AppendLine(area.Key + "=" + bounds + " insideClient=" + form.ClientRectangle.Contains(bounds));
+            }
+        }
+
         public static void Run(string path)
         {
             var sb = new StringBuilder();
@@ -5365,6 +5647,14 @@ namespace SoftwareGuard
                         }
                     }
                 }
+            }
+            using (var overview = new OverviewForm(new OverviewSnapshot("规则摘要", false, 600000, 3000000,
+                new[] { "game.exe · 运行中" }, "桥接已启动", "管理员", "运行中"), delegate { }))
+            {
+                overview.ClientSize = overview.MinimumSize;
+                AppendOverviewBounds(sb, overview, "最小尺寸 / DPI等效100%");
+                overview.ClientSize = new Size(Math.Max(1280, overview.MinimumSize.Width), Math.Max(900, overview.MinimumSize.Height));
+                AppendOverviewBounds(sb, overview, "加大尺寸 / DPI等效150%");
             }
             using (var d = new PasswordDialog(PasswordDialog.Mode.Set))
             {
