@@ -513,6 +513,103 @@ async function it(name, fn) {
     assert.deepStrictEqual(ids, [22], `只应剩标签 22，实得 ${ids}`);
   });
 
+  await it("桌面 V2 策略优先：桌面说时段关闭 → 即使本地默认放行也拦", async () => {
+    const nowMs = new Date(2026, 11, 5, 10, 0).getTime();   // 周六 10:00（本地规则通常放行）
+    const v2 = {
+      schemaVersion: 2, revision: 21, mode: "daily", quotaMinutes: 60,
+      usedMs: 0, remainingMs: 3600000,
+      windows: { mon: null, tue: null, wed: null, thu: null, fri: null,
+                 sat: { start: 1200, end: 1300 }, sun: null },
+      overrides: {}, timerMode: "running", emergencyLocked: false,
+      temporaryAllowUntilUtc: null, extensionEnabled: true,
+    };
+    const env = makeEnv({
+      now: nowMs,
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async (url) => {
+        if (String(url).includes("/sg/v2/policy")) {
+          return { ok: true, json: async () => v2 };
+        }
+        return { ok: true, json: async () => ({ ok: true, remainingMs: 3600000, extensionEnabled: true }) };
+      },
+    });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "桌面策略说时段关闭，必须拦");
+    assert.ok(env.calls.update[0].url.includes("outside-window"), env.calls.update[0].url);
+  });
+
+  await it("桌面策略紧急锁定 → 拦并标注 emergency-lock", async () => {
+    const nowMs = new Date(2026, 11, 5, 10, 0).getTime();
+    const v2 = {
+      schemaVersion: 2, revision: 22, mode: "daily", quotaMinutes: 60,
+      usedMs: 0, remainingMs: 3600000,
+      windows: { mon: null, tue: null, wed: null, thu: null, fri: null,
+                 sat: { start: 0, end: 1440 }, sun: null },
+      overrides: {}, timerMode: "running", emergencyLocked: true,
+      temporaryAllowUntilUtc: null, extensionEnabled: true,
+    };
+    const env = makeEnv({
+      now: nowMs,
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async (url) => String(url).includes("/sg/v2/policy")
+        ? { ok: true, json: async () => v2 }
+        : { ok: true, json: async () => ({ ok: true, remainingMs: 3600000, extensionEnabled: true }) },
+    });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 1, "紧急锁定必须拦");
+    assert.ok(env.calls.update[0].url.includes("emergency-lock"), env.calls.update[0].url);
+  });
+
+  await it("桌面在线时把快照缓存下来（重启后离线也能用）", async () => {
+    const nowMs = new Date(2026, 11, 5, 10, 0).getTime();
+    const v2 = {
+      schemaVersion: 2, revision: 31, mode: "weekly", quotaMinutes: 300,
+      usedMs: 1000, remainingMs: 1000000,
+      windows: { mon: null, tue: null, wed: null, thu: null, fri: null,
+                 sat: { start: 0, end: 1440 }, sun: null },
+      overrides: {}, timerMode: "running", emergencyLocked: false,
+      temporaryAllowUntilUtc: null, extensionEnabled: true,
+    };
+    const env = makeEnv({
+      now: nowMs,
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async (url) => String(url).includes("/sg/v2/policy")
+        ? { ok: true, json: async () => v2 }
+        : { ok: true, json: async () => ({ ok: true, remainingMs: 1000000, extensionEnabled: true }) },
+    });
+    await flush();
+    const cached = env.store["sg.policyCache"];
+    assert.ok(cached && cached.snapshot, "应缓存桌面快照");
+    assert.strictEqual(cached.snapshot.revision, 31);
+    const text = JSON.stringify(cached);
+    assert.ok(!text.includes('"T"'), "缓存不得写入配对码");
+  });
+
+  await it("桌面离线 → 用量进入持久队列而不是丢弃", async () => {
+    const nowMs = new Date(2026, 11, 5, 10, 0).getTime();
+    const env = makeEnv({
+      now: nowMs,
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    await flush();
+    env.setNow(nowMs + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const ob = env.store["sg.outbox"];
+    assert.ok(ob && Array.isArray(ob.events) && ob.events.length >= 1,
+      `离线期间应入队，实得 ${JSON.stringify(ob)}`);
+    const ev = ob.events[0];
+    assert.ok(ev.eventId && ev.startUtc && ev.endUtc, "事件字段不完整");
+    assert.ok(Date.parse(ev.endUtc) > Date.parse(ev.startUtc), "区间必须 end > start");
+    assert.ok(!JSON.stringify(ob).includes('"T"'), "队列不得写入配对码");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

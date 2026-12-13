@@ -4,6 +4,7 @@ importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
   "lib/store.js", "lib/probe.js", "lib/records.js", "lib/session-tracker.js",
+  "lib/shared-client.js", "lib/policy-cache.js", "lib/offline-queue.js",
 );
 
 const TICK_ALARM = "sg-tick";
@@ -13,6 +14,133 @@ const probeCache = new Map();      // tabId -> { url, at, features }
 // Task 9：多标签会话追踪。存在即计时，多标签按 UTC 区间并集结算。
 let tracker = SG.SESSIONS.create();
 let activeTabId = null;
+// Task 10：桌面策略缓存 + 离线用量队列
+let policyCache = SG.POLICY_CACHE.create();
+let outbox = SG.OUTBOX.create();
+
+async function saveSyncState() {
+  try {
+    await chrome.storage.local.set({
+      "sg.policyCache": SG.POLICY_CACHE.serialize(policyCache),
+      "sg.outbox": SG.OUTBOX.serialize(outbox),
+    });
+  } catch (_) {}
+}
+
+async function loadSyncState() {
+  try {
+    const data = await chrome.storage.local.get(["sg.policyCache", "sg.outbox"]);
+    if (data && data["sg.policyCache"]) policyCache = SG.POLICY_CACHE.deserialize(data["sg.policyCache"]);
+    if (data && data["sg.outbox"]) outbox = SG.OUTBOX.deserialize(data["sg.outbox"]);
+  } catch (_) {}
+}
+
+/** 拉桌面权威策略；失败返回 null（调用方按离线处理） */
+async function fetchPolicy(cfg) {
+  if (!cfg) return null;
+  const raw = await bridgeFetch(cfg, "/sg/v2/policy");
+  if (!raw) return null;
+  const validated = SG.SHARED_CLIENT.validateSnapshot(raw);
+  if (!validated.ok) return { error: validated.error };
+  return { snapshot: validated.snapshot };
+}
+
+/** 重连后把队列里的区间补交给桌面端（幂等 eventId） */
+async function flushOutbox(cfg, now) {
+  if (!cfg) return { sent: 0, failed: 0 };
+  const ready = SG.OUTBOX.pending(outbox, now);
+  let sent = 0;
+  let failed = 0;
+  for (const ev of ready) {
+    let res = null;
+    try {
+      res = await bridgeFetch(cfg, "/sg/v2/intervals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(ev),
+      });
+    } catch (_) { res = null; }
+    if (res) {
+      outbox = SG.OUTBOX.ack(outbox, ev.eventId).queue;
+      sent += 1;
+    } else {
+      outbox = SG.OUTBOX.fail(outbox, ev.eventId, now, { error: "desktop-unavailable" }).queue;
+      failed += 1;
+    }
+  }
+  if (sent || failed) await saveSyncState();
+  return { sent, failed };
+}
+
+/**
+ * 用桌面权威策略覆盖本地判定。
+ * 优先级：紧急锁定 > 临时放行 > 时段窗口 > 额度。
+ * 离线/无快照时不动本地判定，只把"仅本浏览器"标出来。
+ */
+function applyDesktopPolicy(decision, effective, now) {
+  if (!effective || !effective.snapshot) {
+    decision.offlineOnly = Boolean(effective && effective.offline);
+    decision.policySource = effective ? effective.source : "local";
+    decision.policyNote = effective ? effective.note : "";
+    return;  // 没有桌面策略：沿用本地规则，但已标记仅本浏览器
+  }
+  const snap = effective.snapshot;
+  decision.policySource = effective.source;
+  decision.policyNote = effective.note;
+  decision.offlineOnly = Boolean(effective.offline);
+  decision.desktopRevision = snap.revision;
+
+  if (snap.emergencyLocked) {
+    decision.decision = "BLOCK";
+    decision.reason = "emergency-lock";
+    return;
+  }
+  const allowUntil = snap.temporaryAllowUntilUtc ? Date.parse(snap.temporaryAllowUntilUtc) : NaN;
+  if (Number.isFinite(allowUntil) && allowUntil > now) {
+    decision.decision = "ALLOW";
+    decision.reason = "temporary-allow";
+    return;
+  }
+  const dayKey = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][new Date(now).getDay()];
+  const today = new Date(now).toISOString().slice(0, 10);
+  let window = snap.overrides && snap.overrides[today] !== undefined
+    ? snap.overrides[today]
+    : (snap.windows ? snap.windows[dayKey] : null);
+  if (window === null || window === undefined) {
+    decision.decision = "BLOCK";
+    decision.reason = "outside-window";
+    return;
+  }
+  const d = new Date(now);
+  const minutes = d.getHours() * 60 + d.getMinutes();
+  if (minutes < window.start || minutes >= window.end) {
+    decision.decision = "BLOCK";
+    decision.reason = "outside-window";
+    return;
+  }
+  if (Number(snap.remainingMs) <= 0) {
+    decision.decision = "BLOCK";
+    decision.reason = "quota-exhausted";
+    return;
+  }
+  decision.decision = "ALLOW";
+  decision.reason = decision.reason === "quota-exhausted" ? "desktop-allowed" : decision.reason;
+  decision.remainingMs = Number(snap.remainingMs);
+}
+
+let lastConflictKey = "";
+function appendPolicyConflict(error, revision) {
+  const key = `${error}|${revision}`;
+  if (key === lastConflictKey) return;
+  lastConflictKey = key;
+  try {
+    chrome.storage.local.get(["sg.policyConflicts"], (data) => {
+      const list = Array.isArray(data && data["sg.policyConflicts"]) ? data["sg.policyConflicts"] : [];
+      list.push({ at: Date.now(), error: String(error), revision: revision === null ? null : Number(revision) });
+      chrome.storage.local.set({ "sg.policyConflicts": list.slice(-20) });
+    });
+  } catch (_) {}
+}
 
 async function saveTracker() {
   try { await chrome.storage.local.set({ "sg.workSessions": SG.SESSIONS.serialize(tracker) }); } catch (_) {}
@@ -570,6 +698,29 @@ async function tickOnce() {
 
   const bridgeCfg = await bridgeConfig();
   const shared = bridgeCfg ? await bridgeStatus(bridgeCfg) : null;
+
+  // Task 10：拉取桌面权威策略快照，成功才更新缓存（失败一律保留旧快照，不回退本地规则）
+  let desktopPolicy = null;
+  if (bridgeCfg) {
+    const fetched = await fetchPolicy(bridgeCfg);
+    if (fetched && fetched.snapshot) {
+      const saved = SG.POLICY_CACHE.save(policyCache, fetched.snapshot, now);
+      if (saved.ok) {
+        policyCache = saved.cache;
+        desktopPolicy = fetched.snapshot;
+      } else {
+        // revision 冲突/回退：不静默覆盖，留痕并继续用缓存
+        appendPolicyConflict(saved.error, fetched.snapshot.revision);
+        desktopPolicy = policyCache.snapshot;
+      }
+      await saveSyncState();
+    } else if (fetched && fetched.error) {
+      appendPolicyConflict(fetched.error, null);
+    }
+    // 在线就把离线队列补交掉（幂等 eventId，重复提交不会重复计）
+    if (shared) await flushOutbox(bridgeCfg, now);
+  }
+  const effective = SG.POLICY_CACHE.effective(policyCache, desktopPolicy);
   // 家长在桌面端关掉插件 → 不拦、不计时（把当前会话收掉）
   if (shared && shared.extensionEnabled === false) {
     const leftovers = SG.SESSIONS.closeAll(tracker, now);
@@ -654,6 +805,9 @@ async function tickOnce() {
   }
 
   const decision = SG.POLICY.evaluate({ now, rules, state: st, domain: verdict.host });
+  // Task 10/11：桌面端是在线策略唯一权威。有快照时用桌面口径覆盖本地判定，
+  // 缓存/离线时明确标注"仅本浏览器"，绝不能反过来修改桌面规则。
+  applyDesktopPolicy(decision, effective, now);
   // 共享账本有额度时以它为准（桌面端和插件共用一个时间池）
   if (shared && decision.decision === "ALLOW" && Number(shared.remainingMs) <= 0) {
     decision.decision = "BLOCK";
@@ -691,6 +845,19 @@ async function tickOnce() {
       const added = await bridgeAdd(bridgeCfg, res.delta, "浏览器插件");
       const src = added || shared;
       leftMs = Math.max(0, Number(src.remainingMs) || 0);
+    } else if (res.delta > 0) {
+      // 桌面端离线：不丢用量，把这段实际区间持久排队，重连后幂等补交。
+      // eventId 用会话 id + 区间端点，同一段不会重复入队。
+      const seg = {
+        eventId: `web-${st.current && st.current.id ? st.current.id : "anon"}-${Math.round(now - res.delta)}-${Math.round(now)}`,
+        sessionId: (st.current && st.current.id) ? String(st.current.id) : `anon-${Math.round(now)}`,
+        startUtc: new Date(now - res.delta).toISOString(),
+        endUtc: new Date(now).toISOString(),
+        source: "web",
+        target: verdict.host || "",
+      };
+      const queued = SG.OUTBOX.enqueue(outbox, seg, now);
+      if (queued.ok) { outbox = queued.queue; await saveSyncState(); }
     }
     if (!activeIsGame) {
       // 别的标签在玩、当前在看正常页面：只更新角标，不跳转
@@ -772,6 +939,7 @@ async function tickOnce() {
 async function boot() {
   await SG.STORE.ensureDefaults();
   await loadTracker();
+  await loadSyncState();
   ensureAlarm();
   tick();
 }
