@@ -623,24 +623,75 @@
   $("g-go").addEventListener("click", login);
   $("g-pass").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 
-  // ---------- Tab 切换 ----------
+  // ---------- Tab 切换（Task 13：概览/网页识别/网页显示/记录与诊断/安全） ----------
+  async function switchView(name) {
+    document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("on", t.dataset.tab === name));
+    document.querySelectorAll(".view").forEach((v) => (v.hidden = true));
+    const target = $("view-" + name);
+    if (target) target.hidden = false;
+    if (name === "overview" || name === "records") await reload();
+    if (name === "overview") await refreshSharedHeader();
+    if (name === "security") {
+      if ($("pw-code-box")) $("pw-code-box").hidden = true;
+      setMsg($("pw-msg"), "");
+    }
+  }
+
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", async () => {
       if (tab.dataset.tab === "logout") {
         await closeSession();
         return showGate();
       }
-      document.querySelectorAll(".tab").forEach((t) => t.classList.remove("on"));
-      tab.classList.add("on");
-      document.querySelectorAll(".view").forEach((v) => (v.hidden = true));
-      $("view-" + tab.dataset.tab).hidden = false;
-      if (tab.dataset.tab === "today" || tab.dataset.tab === "records") await reload();
-      if (tab.dataset.tab === "security") {
-        $("pw-code-box").hidden = true;
-        setMsg($("pw-msg"), "");
-      }
+      await switchView(tab.dataset.tab);
     });
   });
+
+  /** 概览顶部：策略来源、桌面 revision、同步时间、离线队列（全部只读） */
+  async function refreshSharedHeader() {
+    try {
+      const data = await chrome.storage.local.get(
+        ["sg.policyCache", "sg.outbox", "sg.desktopLastOkAt"]);
+      const policyCache = SG.POLICY_CACHE.deserialize(data["sg.policyCache"]);
+      const outbox = data["sg.outbox"];
+      const queueCount = outbox && Array.isArray(outbox.events) ? outbox.events.length : 0;
+      const now = Date.now();
+      const lastOkAt = Number(data["sg.desktopLastOkAt"] || 0);
+      const online = Boolean(policyCache.snapshot) && queueCount === 0
+        && lastOkAt > 0 && (now - lastOkAt) <= 90000;
+      const state = online ? "connected" : (policyCache.snapshot ? "offline" : "unpaired");
+      const M = SG.DASHBOARD_MODEL;
+      const info = M.overviewInfo({
+        state, snapshot: policyCache.snapshot, now,
+        savedAt: policyCache.savedAt, queueCount,
+      });
+      const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
+      set("ov-source", info.source);
+      set("ov-revision", info.revisionText);
+      set("ov-sync-age", info.syncAge);
+      set("ov-queue", info.queueText);
+      const terms = M.quotaTerms({ mode: policyCache.snapshot ? policyCache.snapshot.mode : "daily" });
+      set("ov-quota-term", terms.quotaLabel);
+      set("ov-reset", terms.resetLabel);
+      const perms = M.fieldPermissions({ state, snapshot: policyCache.snapshot });
+      const scopeNote = $("ov-scope-note");
+      if (scopeNote) {
+        const ro = perms.dailyMinutes === "readonly";
+        scopeNote.textContent = ro
+          ? "在线：额度与开放时段由桌面端统一决定，这里只读；网页识别/显示设置仍可在左侧修改。"
+          : "离线/未配对：这里的额度与时段仅对本浏览器生效，桌面端不受影响。";
+      }
+      const lockScope = $("lock-scope");
+      if (lockScope) {
+        lockScope.textContent = M.localEmergencyAttempt({ state, snapshot: policyCache.snapshot }).message;
+      }
+      const diag = $("ov-diagnose");
+      if (diag) {
+        diag.hidden = true;
+        diag.textContent = "";
+      }
+    } catch (_) {}
+  }
 
   boot();
 })();

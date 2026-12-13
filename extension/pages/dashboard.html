@@ -41,38 +41,71 @@
   <!-- 面板 -->
   <main id="panel" hidden>
     <nav class="tabs">
-      <button class="tab on" data-tab="rules">时间规则</button>
-      <button class="tab" data-tab="today">今日与紧急</button>
-      <button class="tab" data-tab="lists">名单</button>
-      <button class="tab" data-tab="records">记录</button>
-      <button class="tab" data-tab="texts">文案</button>
-      <button class="tab" data-tab="security">口令</button>
-      <button class="tab" data-tab="shared">共享</button>
+      <button class="tab on" data-tab="overview">概要</button>
+      <button class="tab" data-tab="identify">网页识别</button>
+      <button class="tab" data-tab="display">网页显示</button>
+      <button class="tab" data-tab="records">记录与诊断</button>
+      <button class="tab" data-tab="security">安全</button>
       <button class="tab" data-tab="logout">退出</button>
     </nav>
 
-    <section class="card view" id="view-rules">
-      <h2>每周开放时段</h2>
-      <p class="sub">勾选表示当天开放。时间段左闭右开（21:00 结束即 21:00 起禁止）。</p>
-      <div id="days" class="days"></div>
-
-      <h2>额度与识别</h2>
-      <div class="grid">
-        <label>每日游戏额度（分钟）
-          <input id="f-daily" type="number" min="0" max="1440" step="5">
-          <small>0 = 全天禁止，只能在这里追加</small>
-        </label>
-        <label>识别阈值（越低越严）
-          <input id="f-threshold" type="number" min="0" max="200" step="5">
-          <small>默认 40；漏判调低，误判调高</small>
-        </label>
+    <section class="card view" id="view-overview">
+      <h2>概览</h2>
+      <p class="source" id="ov-source">正在读取策略来源…</p>
+      <div class="kv">
+        <div><span class="k">桌面策略版本</span><span class="v" id="ov-revision">—</span></div>
+        <div><span class="k">同步状态</span><span class="v" id="ov-sync-age">—</span></div>
+        <div><span class="k">离线队列</span><span class="v" id="ov-queue">—</span></div>
+        <div><span class="k">额度口径</span><span class="v" id="ov-quota-term">—</span></div>
+        <div><span class="k">已用 / 额度</span><span class="v" id="ov-usage">—</span></div>
+        <div><span class="k">剩余</span><span class="v" id="ov-left">—</span></div>
+        <div><span class="k">重置</span><span class="v" id="ov-reset">—</span></div>
+        <div><span class="k">当前状态</span><span class="v" id="ov-status">—</span></div>
       </div>
-      <button id="save-rules" type="button">保存规则</button>
-      <button id="reset-rules" class="ghost" type="button">恢复默认规则</button>
-      <p class="msg" id="rules-msg" role="status"></p>
+      <p class="sub" id="ov-diagnose" hidden></p>
+
+      <h2>桌面策略（在线时只读）</h2>
+      <p class="sub" id="ov-scope-note">额度与开放时段由桌面端统一决定。</p>
+      <details id="desktop-policy-slot">
+        <summary>展开查看/编辑开放时段与额度</summary>
+        <h2>每周开放时段</h2>
+        <p class="sub">勾选表示当天开放。时间段左闭右开（21:00 结束即 21:00 起禁止）。</p>
+        <div id="days" class="days"></div>
+
+        <h2>额度与识别</h2>
+        <div class="grid">
+          <label>每日游戏额度（分钟）
+            <input id="f-daily" type="number" min="0" max="1440" step="5">
+            <small>0 = 全天禁止，只能在这里追加</small>
+          </label>
+          <label>识别阈值（越低越严）
+            <input id="f-threshold" type="number" min="0" max="200" step="5">
+            <small>默认 40；漏判调低，误判调高</small>
+          </label>
+        </div>
+        <button id="save-rules" type="button">保存规则</button>
+        <button id="reset-rules" class="ghost" type="button">恢复默认规则</button>
+        <p class="msg" id="rules-msg" role="status"></p>
+      </details>
+
+      <h2>今日与紧急</h2>
+      <div class="grid">
+        <div><span class="k">已用</span><span class="v" id="t-used">—</span></div>
+        <div><span class="k">额度</span><span class="v" id="t-quota">—</span></div>
+        <div><span class="k">剩余</span><span class="v" id="t-left">—</span></div>
+      </div>
+      <div class="row">
+        <button id="add15" type="button">追加 15 分钟</button>
+        <button id="add30" type="button">追加 30 分钟</button>
+        <button id="reset" class="ghost" type="button">清空今日</button>
+      </div>
+      <h2>紧急锁定</h2>
+      <p class="sub" id="lock-scope">紧急锁定由桌面端统一管理。</p>
+      <button id="pause" type="button">立即锁定所有游戏</button>
+      <p class="msg" id="today-msg" role="status"></p>
     </section>
 
-    <section class="card view" id="view-today" hidden>
+    <section class="card view" id="view-today" hidden data-legacy="1">
       <h2>今日</h2>
       <div class="stats">
         <div><span class="k">已用</span><span class="v" id="t-used">—</span></div>
@@ -90,7 +123,7 @@
       <p class="msg" id="today-msg" role="status"></p>
     </section>
 
-    <section class="card view" id="view-texts" hidden>
+    <section class="card view" id="view-display" hidden>
       <h2>开场提示</h2>
       <p class="sub">孩子看到的所有文字都在这里改，保存后立即生效；<b>留空 = 这一行不显示</b>，想恢复就点「恢复默认文案」。占位符：<code>{used}</code> <code>{left}</code> <code>{quota}</code> <code>{host}</code> <code>{next}</code> <code>{percent}</code></p>
       <label class="sub" for="t-notice-title">标题</label>
@@ -152,7 +185,7 @@
       </div>
     </section>
 
-    <section class="card view" id="view-shared" hidden>
+    <section class="card view" id="view-shared" hidden data-legacy="1">
       <h2>与桌面端共享时间</h2>
       <p class="sub">桌面端「软件时长守护」会开一个本机接口当账本。填上它的地址和配对码后，
         网页游戏和桌面软件就共用同一份剩余额度（谁先到点谁先拦）。</p>
@@ -230,7 +263,7 @@
       <p class="msg" id="rec-msg" role="status"></p>
     </section>
 
-    <section class="card view" id="view-lists" hidden>
+    <section class="card view" id="view-identify" hidden>
       <h2>游戏名单</h2>
       <p class="sub">一行一个域名，子域名自动包含（写 foo.com 也拦 www.foo.com）。</p>
       <textarea id="f-games" rows="8" spellcheck="false"></textarea>
@@ -250,6 +283,9 @@
 <script src="../lib/auth.js"></script>
 <script src="../lib/store.js"></script>
 <script src="../lib/records.js"></script>
+<script src="../lib/shared-client.js"></script>
+<script src="../lib/policy-cache.js"></script>
+<script src="dashboard-model.js"></script>
 <script src="dashboard.js"></script>
 </body>
 </html>
