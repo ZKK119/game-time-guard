@@ -594,6 +594,23 @@ namespace SoftwareGuard
             return normalAllowed ? AccessDecision.AllowedBySchedule : AccessDecision.BlockedBySchedule;
         }
 
+        public static string SessionKey(ProcessAccounting.TargetProcess target)
+        {
+            if (target == null) throw new ArgumentNullException("target");
+            return target.StartTimeUtcTicks > 0 ? target.SessionId : "unknown-pid:" + target.ProcessId.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static List<ProcessAccounting.TargetProcess> SelectGraceTargets(
+            IEnumerable<ProcessAccounting.TargetProcess> targets,
+            IEnumerable<ProcessAccounting.TargetProcess> immediateTargets, ISet<string> handledSessions)
+        {
+            var immediateKeys = new HashSet<string>((immediateTargets ?? Enumerable.Empty<ProcessAccounting.TargetProcess>()).Select(AccessPolicy.SessionKey), StringComparer.Ordinal);
+            return (targets ?? Enumerable.Empty<ProcessAccounting.TargetProcess>())
+                .Where(target => !immediateKeys.Contains(AccessPolicy.SessionKey(target)) &&
+                    (handledSessions == null || !handledSessions.Contains(AccessPolicy.SessionKey(target))))
+                .ToList();
+        }
+
         public static bool ShouldResetViolationState(bool fullEnforcement)
         {
             return fullEnforcement;
@@ -1842,6 +1859,7 @@ namespace SoftwareGuard
         private bool _alertLogged;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
+        private readonly HashSet<string> _emergencyHandledSessions = new HashSet<string>(StringComparer.Ordinal);
         private List<string> _childCache = new List<string>();
         private DateTime _childCacheAt = DateTime.MinValue;
 
@@ -2501,24 +2519,43 @@ namespace SoftwareGuard
             // 运行口径按匹配进程存活；窗口/前台信息只用于另外两档和提示。
             var processSnapshot = ProcessAccounting.ScanTargetProcesses(targets, folders,
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
-            var immediateTargets = AccessPolicy.SelectImmediateTargets(processSnapshot, _cfg.EmergencyLocked,
+            var emergencyLocked = _cfg.EmergencyLocked;
+            if (!emergencyLocked) _emergencyHandledSessions.Clear();
+            var presentSessions = new HashSet<string>(processSnapshot.Select(AccessPolicy.SessionKey), StringComparer.Ordinal);
+            _emergencyHandledSessions.RemoveWhere(key => !presentSessions.Contains(key));
+            var immediateCandidates = AccessPolicy.SelectImmediateTargets(processSnapshot, emergencyLocked,
                 ConfigUtc.Parse(_cfg.EmergencyLockSinceUtc));
-            var useSubsetEnforcement = AccessPolicy.ShouldUseSubsetEnforcement(_cfg.EmergencyLocked, immediateTargets.Count);
-            IEnumerable<ProcessAccounting.TargetProcess> graceTargets = processSnapshot;
+            var immediateTargets = new List<ProcessAccounting.TargetProcess>();
+            if (emergencyLocked)
+            {
+                foreach (var candidate in immediateCandidates)
+                {
+                    var key = AccessPolicy.SessionKey(candidate);
+                    if (!_emergencyHandledSessions.Contains(key) || candidate.HasVisibleWindow) immediateTargets.Add(candidate);
+                }
+                foreach (var handled in processSnapshot)
+                {
+                    var key = AccessPolicy.SessionKey(handled);
+                    if (_emergencyHandledSessions.Contains(key) && handled.HasVisibleWindow &&
+                        !immediateTargets.Any(target => AccessPolicy.SessionKey(target) == key)) immediateTargets.Add(handled);
+                }
+            }
             if (immediateTargets.Count > 0)
             {
                 AppendLog("紧急锁定：检测到锁定后启动或身份未知的目标程序，立即执行限制");
-                Enforce(immediateTargets);
-                var deferredTargets = processSnapshot.Where(target => !immediateTargets.Any(immediate =>
-                    immediate.ProcessId == target.ProcessId && immediate.StartTimeUtcTicks == target.StartTimeUtcTicks)).ToList();
-                if (deferredTargets.Count == 0)
-                {
-                    _violationSince = DateTime.MinValue;
-                    _alertLogged = false;
-                    HideAlert();
-                    return;
-                }
-                graceTargets = deferredTargets;
+                Enforce(immediateTargets, false);   // 新目标立即处理，不能重置旧目标的 grace timer
+                foreach (var target in immediateTargets) _emergencyHandledSessions.Add(AccessPolicy.SessionKey(target));
+            }
+
+            var graceTargets = emergencyLocked
+                ? AccessPolicy.SelectGraceTargets(processSnapshot, immediateTargets, _emergencyHandledSessions)
+                : processSnapshot;
+            if (emergencyLocked && graceTargets.Count == 0)
+            {
+                _violationSince = DateTime.MinValue;
+                _alertLogged = false;
+                HideAlert();
+                return;
             }
             var foregroundTarget = isPlaying;
             var visibleTarget = processSnapshot.Any(p => p.HasVisibleWindow);
@@ -2575,7 +2612,11 @@ namespace SoftwareGuard
                 ShowAlert(reason, late);
                 if (late >= _cfg.WarnSeconds + _cfg.GraceSeconds)
                 {
-                    if (useSubsetEnforcement) Enforce(graceTargets);
+                    if (emergencyLocked)
+                    {
+                        Enforce(graceTargets, true);   // 旧目标完成 grace 后重置该轮状态
+                        foreach (var target in graceTargets) _emergencyHandledSessions.Add(AccessPolicy.SessionKey(target));
+                    }
                     else Enforce();
                 }
             }
@@ -2872,10 +2913,15 @@ namespace SoftwareGuard
 
         private void Enforce()
         {
-            Enforce(null);
+            Enforce(null, true);
         }
 
         private void Enforce(IEnumerable<ProcessAccounting.TargetProcess> onlyTargets)
+        {
+            Enforce(onlyTargets, onlyTargets == null);
+        }
+
+        private void Enforce(IEnumerable<ProcessAccounting.TargetProcess> onlyTargets, bool resetViolationState)
         {
             var selected = onlyTargets == null ? null : onlyTargets.ToDictionary(target => target.ProcessId);
             var targets = ActiveNames();
@@ -2947,7 +2993,7 @@ namespace SoftwareGuard
             if (done.Count > 0) line += "：" + string.Join("、", done.ToArray());
             if (failed.Count > 0) line += "；失败 " + failed.Count + " 个：" + string.Join("、", failed.ToArray());
             AppendLog("执行限制：" + line);
-            if (AccessPolicy.ShouldResetViolationState(onlyTargets == null))
+            if (AccessPolicy.ShouldResetViolationState(resetViolationState))
             {
                 _violationSince = DateTime.MinValue;
                 _alertLogged = false;
@@ -4526,6 +4572,16 @@ namespace SoftwareGuard
             var oldTargetsOnlyDispatch = subsetDispatchMethod != null && !(bool)subsetDispatchMethod.Invoke(null, new object[] { true, 0 });
             check("紧急锁定分流：仅混有新目标时旧目标用 subset，其余宽限结束走 full reset",
                   normalDispatch && mixedLockDispatch && oldTargetsOnlyDispatch);
+            var graceSelector = typeof(AccessPolicy).GetMethod("SelectGraceTargets");
+            var noHandledSessions = new HashSet<string>(StringComparer.Ordinal);
+            var graceWithOld = graceSelector == null ? null : graceSelector.Invoke(null, new object[] {
+                new[] { oldTargetProcess, newTargetProcess }, new[] { newTargetProcess }, noHandledSessions }) as IEnumerable<ProcessAccounting.TargetProcess>;
+            var handledSelector = new HashSet<string>(new[] { AccessPolicy.SessionKey(oldTargetProcess) }, StringComparer.Ordinal);
+            var graceAfterOldHandled = graceSelector == null ? null : graceSelector.Invoke(null, new object[] {
+                new[] { oldTargetProcess, newTargetProcess }, new[] { newTargetProcess }, handledSelector }) as IEnumerable<ProcessAccounting.TargetProcess>;
+            check("混合锁定目标：新目标立即处理，旧目标先走一次宽限，处理后不重复弹警告",
+                  graceWithOld != null && graceWithOld.Count() == 1 && graceWithOld.First().ProcessId == oldTargetProcess.ProcessId &&
+                  graceAfterOldHandled != null && !graceAfterOldHandled.Any());
             var selectedWithUnknown = selectImmediateMethod == null ? null :
                 selectImmediateMethod.Invoke(null, new object[] { new[] { oldTargetProcess, newTargetProcess, unknownTargetProcess }, true, (DateTime?)epoch });
             var unknownPids = selectedWithUnknown as IEnumerable<ProcessAccounting.TargetProcess>;
