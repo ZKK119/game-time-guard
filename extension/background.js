@@ -99,6 +99,8 @@ function applyDesktopPolicy(decision, effective, now) {
   if (Number.isFinite(allowUntil) && allowUntil > now) {
     decision.decision = "ALLOW";
     decision.reason = "temporary-allow";
+    decision.remainingMs = allowUntil - now; // 临时放行仍计时，但不受额度限制，最长至 UTC 截止点
+    decision.desktopWindowEndAt = allowUntil;
     return;
   }
   const dayKey = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][new Date(now).getDay()];
@@ -123,6 +125,10 @@ function applyDesktopPolicy(decision, effective, now) {
     decision.reason = "quota-exhausted";
     return;
   }
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  const endAt = start.getTime() + window.end * 60000;
+  decision.desktopWindowEndAt = endAt;
   decision.decision = "ALLOW";
   decision.reason = decision.reason === "quota-exhausted" ? "desktop-allowed" : decision.reason;
   decision.remainingMs = Number(snap.remainingMs);
@@ -812,12 +818,15 @@ async function tickOnce() {
   // 缓存/离线时明确标注"仅本浏览器"，绝不能反过来修改桌面规则。
   applyDesktopPolicy(decision, effective, now);
   // 共享账本有额度时以它为准（桌面端和插件共用一个时间池）
-  if (shared && decision.decision === "ALLOW" && Number(shared.remainingMs) <= 0) {
+  // 旧版 /sg/status 额度兼容仅用于没有 V2 策略快照的桌面端；
+  // 一旦拿到 V2，桌面快照已经包含 authoritative remainingMs，不能再被旧状态覆盖，
+  // 否则临时放行绕额度会被 legacy 分支反向推翻。
+  if (!effective.snapshot && shared && decision.decision === "ALLOW" && Number(shared.remainingMs) <= 0) {
     decision.decision = "BLOCK";
     decision.reason = "quota-exhausted";
   }
   // 反过来：本地额度算完了，但共享账本还有时间 → 以账本为准放行
-  if (shared && decision.decision === "BLOCK" && decision.reason === "quota-exhausted"
+  if (!effective.snapshot && shared && decision.decision === "BLOCK" && decision.reason === "quota-exhausted"
       && Number(shared.remainingMs) > 0) {
     decision.decision = "ALLOW";
     decision.reason = "shared-quota";
@@ -827,8 +836,11 @@ async function tickOnce() {
   if (decision.decision === "ALLOW") {
     // 计时口径：只要还有游戏标签（含后台/最小化），墙钟就在走。
     // 多个标签同时开着也只按墙钟走一份，天然就是并集，不会倍增。
-    const win = SG.POLICY.windowFor(rules, now);
-    const windowEndAt = win ? SG.POLICY.atTime(now, win.end) : null;
+    const localWin = SG.POLICY.windowFor(rules, now);
+    const localWindowEndAt = localWin ? SG.POLICY.atTime(now, localWin.end) : null;
+    const windowEndAt = typeof decision.desktopWindowEndAt === "number"
+      ? decision.desktopWindowEndAt
+      : localWindowEndAt;
     const wasPlaying = Boolean(st.current && st.current.domain);
     const res = SG.TIMER.accrue(
       st, now,
@@ -847,7 +859,11 @@ async function tickOnce() {
     if (shared) {
       const added = await bridgeAdd(bridgeCfg, res.delta, "浏览器插件");
       const src = added || shared;
-      leftMs = Math.max(0, Number(src.remainingMs) || 0);
+      // 临时放行由桌面 V2 快照明确授权并绕过 quota；旧 /sg/status 的 remainingMs=0
+      // 不能在 UI 的第二次额度检查里重新拦截它。
+      leftMs = decision.reason === "temporary-allow"
+        ? Math.max(0, Number(decision.remainingMs || 0) - Number(res.delta || 0))
+        : Math.max(0, Number(src.remainingMs) || 0);
     } else if (res.delta > 0) {
       // 桌面端离线：不丢用量，把这段实际区间持久排队，重连后幂等补交。
       // eventId 用会话 id + 区间端点，同一段不会重复入队。

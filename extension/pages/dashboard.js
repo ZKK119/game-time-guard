@@ -107,6 +107,7 @@
     renderLists();
     renderTexts();
     await renderRecords();
+    await refreshSharedHeader();
   }
 
   // ---------- 规则渲染/保存 ----------
@@ -150,6 +151,11 @@
   }
 
   $("save-rules").addEventListener("click", async () => {
+    const access = await getControlAccess();
+    if (access.desktopPolicyDisabled) {
+      setMsg($("rules-msg"), "桌面端在线：开放时段和额度只在桌面端修改。", "err");
+      return;
+    }
     setMsg($("rules-msg"), "保存中…");
     const result = await SG.STORE.saveRules(collectRules());
     rules = result.rules;
@@ -162,6 +168,11 @@
   });
 
   $("reset-rules").addEventListener("click", async () => {
+    const access = await getControlAccess();
+    if (access.desktopPolicyDisabled) {
+      setMsg($("rules-msg"), "桌面端在线：不能从浏览器重置桌面规则。", "err");
+      return;
+    }
     if (!confirm("恢复成出厂默认（时段/额度/名单/显示全部重置）？口令不变。")) return;
     const result = await SG.STORE.saveRules(SG.SCHEMA.defaultRules());
     rules = result.rules;
@@ -177,11 +188,16 @@
     $("t-used").textContent = fmt(usedMs / 1000);
     $("t-quota").textContent = fmt(quotaMs / 1000);
     $("t-left").textContent = fmt((quotaMs - usedMs) / 1000);
-    $("pause").textContent = state.emergencyPaused
-      ? "解除紧急暂停" : "立即暂停所有游戏";
+    const label = state.emergencyPaused ? "解除本地紧急锁定" : "立即锁定本浏览器游戏";
+    ["pause", "legacy-pause"].forEach((id) => { const el = $(id); if (el) el.textContent = label; });
   }
 
   async function addBonus(minutes) {
+    const access = await getControlAccess();
+    if (access.localQuotaActionsDisabled) {
+      setMsg($("today-msg"), "桌面端在线：追加额度请在桌面端操作。", "err");
+      return;
+    }
     state.bonusMs = Number(state.bonusMs || 0) + minutes * 60000;
     await SG.STORE.saveState(state);
     renderToday();
@@ -192,6 +208,11 @@
   $("add30").addEventListener("click", () => addBonus(30));
 
   $("reset").addEventListener("click", async () => {
+    const access = await getControlAccess();
+    if (access.localQuotaActionsDisabled) {
+      setMsg($("today-msg"), "桌面端在线：不能从浏览器清空桌面用量。", "err");
+      return;
+    }
     state.usedMs = 0;
     state.bonusMs = 0;
     await SG.STORE.saveState(state);
@@ -200,11 +221,18 @@
   });
 
   $("pause").addEventListener("click", async () => {
+    const access = await getControlAccess();
+    if (access.localEmergencyDisabled) {
+      setMsg($("today-msg"), "紧急锁定由桌面端统一管理，请到桌面端操作。", "err");
+      return;
+    }
     state.emergencyPaused = !state.emergencyPaused;
     await SG.STORE.saveState(state);
     renderToday();
-    setMsg($("today-msg"),
-      state.emergencyPaused ? "已暂停所有游戏。" : "已解除紧急暂停。", "ok");
+    const msg = state.emergencyPaused
+      ? "已在本浏览器启用紧急锁定；仅本浏览器生效，桌面端不受影响。"
+      : "已解除本浏览器紧急锁定。";
+    setMsg($("today-msg"), msg, "ok");
   });
 
   // ---------- 名单 ----------
@@ -647,22 +675,38 @@
     });
   });
 
+  /** 在线状态只决定控件可写性；所有写入 handler 还会再检查一次，不能只靠 disabled 属性。 */
+  async function getSharedContext() {
+    const data = await chrome.storage.local.get(["sg.policyCache", "sg.outbox", "sg.desktopLastOkAt"]);
+    const policyCache = SG.POLICY_CACHE.deserialize(data["sg.policyCache"]);
+    const outbox = data["sg.outbox"];
+    const queueCount = outbox && Array.isArray(outbox.events) ? outbox.events.length : 0;
+    const now = Date.now();
+    const lastOkAt = Number(data["sg.desktopLastOkAt"] || 0);
+    const online = Boolean(policyCache.snapshot) && queueCount === 0
+      && lastOkAt > 0 && (now - lastOkAt) <= 90000;
+    const stateName = online ? "connected" : (policyCache.snapshot ? "offline" : "unpaired");
+    return { data, policyCache, queueCount, now, online, stateName };
+  }
+
+  async function getControlAccess() {
+    const c = await getSharedContext();
+    return SG.DASHBOARD_MODEL.controlAccess({ state: c.stateName, snapshot: c.policyCache.snapshot });
+  }
+
   /** 概览顶部：策略来源、桌面 revision、同步时间、离线队列（全部只读） */
   async function refreshSharedHeader() {
     try {
-      const data = await chrome.storage.local.get(
-        ["sg.policyCache", "sg.outbox", "sg.desktopLastOkAt"]);
-      const policyCache = SG.POLICY_CACHE.deserialize(data["sg.policyCache"]);
-      const outbox = data["sg.outbox"];
-      const queueCount = outbox && Array.isArray(outbox.events) ? outbox.events.length : 0;
-      const now = Date.now();
-      const lastOkAt = Number(data["sg.desktopLastOkAt"] || 0);
-      const online = Boolean(policyCache.snapshot) && queueCount === 0
-        && lastOkAt > 0 && (now - lastOkAt) <= 90000;
-      const state = online ? "connected" : (policyCache.snapshot ? "offline" : "unpaired");
+      const context = await getSharedContext();
+      const data = context.data;
+      const policyCache = context.policyCache;
+      const queueCount = context.queueCount;
+      const now = context.now;
+      const online = context.online;
+      const connectionState = context.stateName;
       const M = SG.DASHBOARD_MODEL;
       const info = M.overviewInfo({
-        state, snapshot: policyCache.snapshot, now,
+        state: connectionState, snapshot: policyCache.snapshot, now,
         savedAt: policyCache.savedAt, queueCount,
       });
       const set = (id, text) => { const el = $(id); if (el) el.textContent = text; };
@@ -672,8 +716,45 @@
       set("ov-queue", info.queueText);
       const terms = M.quotaTerms({ mode: policyCache.snapshot ? policyCache.snapshot.mode : "daily" });
       set("ov-quota-term", terms.quotaLabel);
-      set("ov-reset", terms.resetLabel);
-      const perms = M.fieldPermissions({ state, snapshot: policyCache.snapshot });
+      const snapshot = policyCache.snapshot;
+      const weekly = snapshot ? snapshot.mode === "weekly" : rules.quotaMode === "weekly";
+      const usedMs = snapshot ? Number(snapshot.usedMs || 0) : Number(state.usedMs || 0);
+      const quotaMs = snapshot ? Number(snapshot.quotaMinutes || 0) * 60000
+        : Number((weekly ? rules.weeklyMinutes : rules.dailyMinutes) || 0) * 60000;
+      const remainingMs = snapshot ? Number(snapshot.remainingMs || 0) : Math.max(0, quotaMs - usedMs);
+      set("ov-usage", fmt(usedMs / 1000) + " / " + fmt(quotaMs / 1000));
+      set("ov-left", fmt(remainingMs / 1000));
+      const resetAt = new Date(now);
+      resetAt.setHours(0, 0, 0, 0);
+      if (weekly) {
+        resetAt.setDate(resetAt.getDate() + ((8 - resetAt.getDay()) % 7 || 7));
+      } else resetAt.setDate(resetAt.getDate() + 1);
+      set("ov-reset", resetAt.toLocaleString("zh-CN", { hour12: false }));
+      let overviewStatus = "正常";
+      if (snapshot && snapshot.emergencyLocked) overviewStatus = "紧急锁定（桌面端）";
+      else if (snapshot && snapshot.temporaryAllowUntilUtc && Date.parse(snapshot.temporaryAllowUntilUtc) > now)
+        overviewStatus = "临时放行中（仍计时）";
+      else if (state.current && state.current.domain) overviewStatus = "正在计时 · " + state.current.domain;
+      else if (remainingMs <= 0) overviewStatus = "额度用完";
+      else overviewStatus = "当前未检测到游戏标签";
+      set("ov-status", overviewStatus);
+
+      const perms = M.fieldPermissions({ state: connectionState, snapshot: policyCache.snapshot });
+      const access = M.controlAccess({ state: connectionState, snapshot: policyCache.snapshot });
+      const policySlot = $("desktop-policy-slot");
+      if (policySlot) {
+        policySlot.classList.toggle("readonly", access.desktopPolicyDisabled);
+        policySlot.setAttribute("aria-disabled", access.desktopPolicyDisabled ? "true" : "false");
+        policySlot.querySelectorAll("input,button,select,textarea").forEach((el) => {
+          el.disabled = access.desktopPolicyDisabled;
+        });
+      }
+      document.querySelectorAll(".quota-action").forEach((el) => {
+        el.disabled = access.localQuotaActionsDisabled;
+      });
+      document.querySelectorAll(".local-emergency").forEach((el) => {
+        el.disabled = access.localEmergencyDisabled;
+      });
       const scopeNote = $("ov-scope-note");
       if (scopeNote) {
         const ro = perms.dailyMinutes === "readonly";

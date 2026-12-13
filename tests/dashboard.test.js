@@ -75,6 +75,52 @@ it("网页识别分组保留名单编辑入口", () => {
   assert.ok(/名单|域名/.test(m[1]), "识别视图应保留名单编辑");
 });
 
+const SNAP = {
+  schemaVersion: 2, revision: 42, mode: "weekly", quotaMinutes: 300,
+  usedMs: 3600000, remainingMs: 14400000,
+  windows: { mon: null, tue: null, wed: null, thu: null, fri: null, sat: null, sun: null },
+  overrides: {}, timerMode: "running", emergencyLocked: false,
+  temporaryAllowUntilUtc: null, extensionEnabled: true,
+};
+
+it("dashboard HTML 中所有 id 唯一，概要状态节点都有真实绑定", () => {
+  const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+  const duplicates = ids.filter((id, i) => ids.indexOf(id) !== i);
+  assert.deepStrictEqual(duplicates, [], `重复 ID：${duplicates.join(", ")}`);
+  const js = fs.readFileSync(path.join(ROOT, "pages", "dashboard.js"), "utf8");
+  for (const id of ["ov-usage", "ov-left", "ov-status"]) {
+    assert.ok(js.includes(`"${id}"`), `dashboard.js 没有给 #${id} 赋值`);
+  }
+  assert.ok(js.includes('set("ov-usage"'), "用量字段必须绑定到概览");
+  assert.ok(js.includes('set("ov-left"'), "剩余字段必须绑定到概览");
+  assert.ok(js.includes('set("ov-status"'), "当前状态必须绑定到概览");
+});
+
+it("在线时策略字段、临时额度和紧急锁定操作控件均不可写", () => {
+  const M = loadDashboardModel();
+  const access = M.controlAccess({ state: "connected", snapshot: SNAP });
+  assert.strictEqual(access.desktopPolicyDisabled, true);
+  assert.strictEqual(access.localQuotaActionsDisabled, true);
+  assert.strictEqual(access.localEmergencyDisabled, true);
+  const offline = M.controlAccess({ state: "offline", snapshot: SNAP });
+  assert.strictEqual(offline.desktopPolicyDisabled, false);
+  assert.strictEqual(offline.localQuotaActionsDisabled, false);
+  assert.strictEqual(offline.localEmergencyDisabled, false);
+  const js = fs.readFileSync(path.join(ROOT, "pages", "dashboard.js"), "utf8");
+  assert.ok(js.includes("el.disabled = access.desktopPolicyDisabled"), "策略控件 disabled 状态没有绑定到在线权限");
+  assert.ok(js.includes("el.disabled = access.localQuotaActionsDisabled"), "额度操作 disabled 状态没有绑定到在线权限");
+  assert.ok(js.includes("el.disabled = access.localEmergencyDisabled"), "紧急锁定 disabled 状态没有绑定到在线权限");
+  assert.ok(js.includes("if (access.desktopPolicyDisabled)"), "规则保存 handler 必须防止在线写本地策略");
+  assert.ok(js.includes("if (access.localEmergencyDisabled)"), "锁定 handler 必须防止在线本地锁定");
+});
+
+it("记录页深色主题文字和图表使用可读的高对比颜色", () => {
+  const css = fs.readFileSync(path.join(ROOT, "pages", "dashboard.css"), "utf8");
+  assert.ok(/\.bar-row \.track[^}]*background:\s*#[0-9a-f]{3,6}/i.test(css), "缺少图表轨道深色覆盖");
+  assert.ok(/\.bar-row \.ms[^}]*color:\s*var\\(--muted\\)|\.bar-row \.ms[^}]*color:\s*#[0-9a-f]{3,6}/i.test(css), "记录数字颜色未适配深色背景");
+  assert.ok(/\.log-row \.t[^}]*color:\s*var\\(--muted\\)|\.log-row \.t[^}]*color:\s*#[0-9a-f]{3,6}/i.test(css), "日志时间颜色未适配深色背景");
+});
+
 // ---------- 行为（用真实 dashboard.js 的纯函数） ----------
 function loadDashboardModel() {
   const ctx = {
@@ -91,13 +137,7 @@ function loadDashboardModel() {
   return ctx.SG.DASHBOARD_MODEL;
 }
 
-const SNAP = {
-  schemaVersion: 2, revision: 42, mode: "weekly", quotaMinutes: 300,
-  usedMs: 3600000, remainingMs: 14400000,
-  windows: { mon: null, tue: null, wed: null, thu: null, fri: null, sat: null, sun: null },
-  overrides: {}, timerMode: "running", emergencyLocked: false,
-  temporaryAllowUntilUtc: null, extensionEnabled: true,
-};
+
 
 it("三种连接状态的策略来源说明互不相同且不冒充已同步", () => {
   const M = loadDashboardModel();

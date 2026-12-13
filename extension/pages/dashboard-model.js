@@ -48,6 +48,16 @@
     };
   }
 
+  function controlAccess({ state }) {
+    const connected = state === "connected";
+    return {
+      desktopPolicyDisabled: connected,
+      localQuotaActionsDisabled: connected,
+      localEmergencyDisabled: connected,
+      scope: connected ? "desktop" : "local-scope",
+    };
+  }
+
   function fieldPermissions({ state, snapshot }) {
     const perms = {};
     const online = state === "connected";
@@ -127,7 +137,7 @@
 
   SG.DASHBOARD_MODEL = {
     GROUPS, DESKTOP_FIELDS, WEB_FIELDS,
-    sourceInfo, fieldPermissions, localEmergencyAttempt,
+    sourceInfo, fieldPermissions, controlAccess, localEmergencyAttempt,
     overviewInfo, quotaTerms, diagnose, syncAgeText,
   };
 })();

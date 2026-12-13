@@ -95,32 +95,31 @@
         <div><span class="k">剩余</span><span class="v" id="t-left">—</span></div>
       </div>
       <div class="row">
-        <button id="add15" type="button">追加 15 分钟</button>
-        <button id="add30" type="button">追加 30 分钟</button>
-        <button id="reset" class="ghost" type="button">清空今日</button>
+        <button class="quota-action" id="add15" type="button">追加 15 分钟</button>
+        <button class="quota-action" id="add30" type="button">追加 30 分钟</button>
+        <button class="quota-action ghost" id="reset" type="button">清空今日</button>
       </div>
       <h2>紧急锁定</h2>
       <p class="sub" id="lock-scope">紧急锁定由桌面端统一管理。</p>
-      <button id="pause" type="button">立即锁定所有游戏</button>
+      <button class="local-emergency" id="pause" type="button">立即锁定所有游戏</button>
       <p class="msg" id="today-msg" role="status"></p>
     </section>
 
     <section class="card view" id="view-today" hidden data-legacy="1">
-      <h2>今日</h2>
+      <h2>今日（旧版隐藏视图）</h2>
       <div class="stats">
-        <div><span class="k">已用</span><span class="v" id="t-used">—</span></div>
-        <div><span class="k">额度</span><span class="v" id="t-quota">—</span></div>
-        <div><span class="k">剩余</span><span class="v" id="t-left">—</span></div>
+        <div><span class="k">已用</span><span class="v" id="legacy-t-used">—</span></div>
+        <div><span class="k">额度</span><span class="v" id="legacy-t-quota">—</span></div>
+        <div><span class="k">剩余</span><span class="v" id="legacy-t-left">—</span></div>
       </div>
       <div class="row">
-        <button id="add15" type="button">追加 15 分钟</button>
-        <button id="add30" type="button">追加 30 分钟</button>
-        <button id="reset" class="ghost" type="button">清空今日</button>
+        <button class="quota-action" id="legacy-add15" type="button">追加 15 分钟</button>
+        <button class="quota-action" id="legacy-add30" type="button">追加 30 分钟</button>
+        <button class="quota-action ghost" id="legacy-reset" type="button">清空今日</button>
       </div>
-      <h2>紧急暂停</h2>
-      <p class="sub">暂停后所有游戏立即禁止，且优先于任何时段与额度。</p>
-      <button id="pause" type="button">立即暂停所有游戏</button>
-      <p class="msg" id="today-msg" role="status"></p>
+      <h2>紧急锁定</h2>
+      <button class="local-emergency" id="legacy-pause" type="button">立即锁定所有游戏</button>
+      <p class="msg" id="legacy-today-msg" role="status"></p>
     </section>
 
     <section class="card view" id="view-display" hidden>

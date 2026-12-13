@@ -610,6 +610,68 @@ async function it(name, fn) {
     assert.ok(!JSON.stringify(ob).includes('"T"'), "队列不得写入配对码");
   });
 
+  await it("V2 临时放行优先于旧共享 remaining=0，仍计时", async () => {
+    const nowMs = new Date(2026, 11, 5, 10, 0).getTime();
+    const until = new Date(nowMs + 60000).toISOString();
+    const v2 = {
+      schemaVersion: 2, revision: 23, mode: "daily", quotaMinutes: 60,
+      usedMs: 3600000, remainingMs: 0,
+      windows: {}, overrides: {}, timerMode: "running", emergencyLocked: false,
+      temporaryAllowUntilUtc: until, extensionEnabled: true,
+    };
+    const env = makeEnv({
+      now: nowMs,
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      fetchImpl: async (url) => String(url).includes("/sg/v2/policy")
+        ? { ok: true, json: async () => v2 }
+        : { ok: true, json: async () => ({ ok: true, remainingMs: 0, extensionEnabled: true }) },
+    });
+    await flush();
+    env.calls.update.length = 0;
+    env.listeners.updated[0](1, { status: "complete", url: "https://www.4399.com/" });
+    await flush();
+    assert.strictEqual(env.calls.update.length, 0, `临时放行期间不能被 legacy remaining=0 反向拦截：${JSON.stringify({ updates: env.calls.update, cache: env.store["sg.policyCache"] })}`);
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain, "临时放行期间应启动计时会话");
+  });
+
+  await it("桌面开放时段终点控制计时边界，不能被本地规则提前截断", async () => {
+    const env = makeEnv();
+    const now = new Date(2026, 11, 5, 9, 30).getTime();
+    const decision = { decision: "BLOCK", reason: "quota-exhausted", remainingMs: 0 };
+    env.ctx.applyDesktopPolicy(decision, {
+      source: "desktop", offline: false,
+      snapshot: {
+        revision: 3, mode: "daily", quotaMinutes: 60, usedMs: 60000, remainingMs: 300000,
+        windows: { mon: null, tue: null, wed: null, thu: null, fri: null,
+          sat: { start: 540, end: 600 }, sun: null },
+        overrides: {}, emergencyLocked: false, temporaryAllowUntilUtc: null,
+      },
+    }, now);
+    const expectedEnd = new Date(2026, 11, 5, 10, 0).getTime();
+    assert.strictEqual(decision.decision, "ALLOW");
+    assert.strictEqual(decision.desktopWindowEndAt, expectedEnd,
+      "应使用桌面端 10:00 终点，而不是本地配置的更早终点");
+  });
+
+  await it("桌面临时放行在额度已耗尽时仍计时，且截止点为 UTC 放行截止", async () => {
+    const env = makeEnv();
+    const now = Date.UTC(2026, 11, 5, 9, 0, 0);
+    const until = new Date(now + 30000).toISOString();
+    const decision = { decision: "BLOCK", reason: "quota-exhausted", remainingMs: 0 };
+    env.ctx.applyDesktopPolicy(decision, {
+      source: "desktop", offline: false,
+      snapshot: {
+        revision: 4, mode: "daily", quotaMinutes: 60, usedMs: 3600000, remainingMs: 0,
+        windows: {}, overrides: {}, emergencyLocked: false, temporaryAllowUntilUtc: until,
+      },
+    }, now);
+    assert.strictEqual(decision.decision, "ALLOW");
+    assert.strictEqual(decision.reason, "temporary-allow");
+    assert.strictEqual(decision.remainingMs, 30000, "放行期间仍计时但不受额度耗尽阻断");
+    assert.strictEqual(decision.desktopWindowEndAt, now + 30000);
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

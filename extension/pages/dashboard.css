@@ -116,6 +116,37 @@ button.ghost { background: transparent; color: var(--muted); }
 
 #view-texts .sub b { color: #c0392b; font-weight: 600; }
 
+/* 深色设置页的共享概览与记录页对比度 */
+.kv { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 18px; margin: 10px 0 16px; }
+.kv > div { display: flex; justify-content: space-between; gap: 10px; padding: 8px 10px; background: #080d13; border: 1px solid var(--line); }
+.kv .k { color: var(--muted); }
+.kv .v { color: var(--ink); text-align: right; overflow-wrap: anywhere; }
+.source { padding: 9px 11px; border-left: 3px solid #4a9eff; background: #101b28; color: #cfe4ff; }
+#ov-source { overflow-wrap: anywhere; }
+#desktop-policy-slot { border: 1px solid var(--line2); padding: 10px 12px; margin: 8px 0 16px; }
+#desktop-policy-slot summary { cursor: pointer; color: #b8d8ff; font-weight: 600; }
+#desktop-policy-slot.readonly { border-color: #6b5526; background: #17140e; }
+#desktop-policy-slot input:disabled, #desktop-policy-slot button:disabled,
+.quota-action:disabled, .local-emergency:disabled { opacity: .52; cursor: not-allowed; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible {
+  outline: 2px solid #69adff; outline-offset: 2px;
+}
+#view-records .bar-row .track { background: #263444; }
+#view-records .bar-row .track i { background: #4b9bff; }
+#view-records .bar-row .ms { color: #d1dbe7; }
+#view-records .log { border-color: var(--line2); }
+#view-records .log-row { border-color: var(--line); color: var(--ink); }
+#view-records .log-row .t { color: #aab7c7; }
+#view-records .log-row .h { color: #e1e9f2; }
+#view-records .log-row.open .h::after { color: #75b7ff; }
+@media (max-width: 720px) {
+  .wrap { padding-left: 12px; padding-right: 12px; }
+  .tabs { flex-wrap: wrap; }
+  .tab { flex: 1 1 auto; }
+  .kv { grid-template-columns: 1fr; }
+  .day { grid-template-columns: 52px 32px minmax(70px, 1fr) minmax(70px, 1fr); gap: 6px; }
+}
+
 /* 口令页 */
 #view-security input[type=password] { width: 100%; }
 #view-security label.sub { display: block; margin: 10px 0 3px; }
