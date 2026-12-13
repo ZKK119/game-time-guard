@@ -81,6 +81,8 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(policy.status, 200, `policy endpoint missing (HTTP ${policy.status})`);
     assert.strictEqual(policy.json.schemaVersion, 2);
     assert.strictEqual(policy.json.revision, 17, "isolated host config revision is stable");
+    assert.strictEqual(policy.json.mode, "weekly", "policy mode should reflect desktop config");
+    assert.strictEqual(policy.json.quotaMinutes, 300, "weekly quota should be reported in minutes/week");
     assert.strictEqual(policy.json.emergencyLocked, true, "policy must reflect the test config's emergency lock state");
     assert.strictEqual(sharedClient.validateSnapshot(policy.json).ok, true, "desktop policy must satisfy shared client validator");
     for (const value of Object.values(policy.json.windows)) {
@@ -98,20 +100,38 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(repeatedPolicy.json.revision, policy.json.revision, "read must not change revision");
     assert.strictEqual(repeatedPolicy.json.usedMs, policy.json.usedMs, "read must not mutate the usage ledger");
 
-    const intervalStart = new Date(Date.now() + 5000).toISOString();
-    const intervalEnd = new Date(Date.parse(intervalStart) + 10000).toISOString();
+    const intervalStart = "2030-01-01T00:01:00.000Z";
+    const intervalEnd = "2030-01-01T00:01:10.000Z";
     const event = { eventId: "contract-event-1", sessionId: "contract-session-1", startUtc: intervalStart, endUtc: intervalEnd, source: "browser", target: "example.test" };
     const first = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(event));
     assert.strictEqual(first.status, 200, first.text);
     assert.strictEqual(first.json.ok, true);
     const afterInterval = await request(port, "GET", "/sg/v2/policy");
-    assert.strictEqual(afterInterval.json.usedMs, policy.json.usedMs + 10000, "interval callback must commit to isolated UsagePersistence");
+    assert.strictEqual(afterInterval.json.usedMs, policy.json.usedMs + 10000, "interval callback must commit to isolated UsagePersistence: " + JSON.stringify({ first: first.json, before: policy.json, after: afterInterval.json, persisted: JSON.parse(fs.readFileSync(usagePath, "utf8")) }));
     const persistedUsage = JSON.parse(fs.readFileSync(usagePath, "utf8"));
     assert.ok(persistedUsage.Sessions.some((session) => session.Target === "example.test"), "V2 target must be persisted on a Usage session");
+    assert.ok(persistedUsage.Sessions.some((session) => session.SessionId === "contract-session-1"), "V2 sessionId must persist in Usage");
+    const overlapping = { ...event, eventId: "contract-event-2", sessionId: "contract-session-2", target: "second.test" };
+    const secondSource = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(overlapping));
+    assert.strictEqual(secondSource.status, 200);
+    const afterOverlap = await request(port, "GET", "/sg/v2/policy");
+    assert.strictEqual(afterOverlap.json.usedMs, policy.json.usedMs + 10000, "overlapping distinct events must be unioned only once");
+    const attributedUsage = JSON.parse(fs.readFileSync(usagePath, "utf8"));
+    assert.ok(attributedUsage.Sessions.some((session) => session.SessionId === "contract-session-1" && session.Target === "example.test"));
+    assert.ok(attributedUsage.Sessions.some((session) => session.SessionId === "contract-session-2" && session.Target === "second.test"));
+    const partialBeforeCutover = { eventId: "cutover-partial", sessionId: "cutover-session-partial", startUtc: "2029-12-31T23:59:55.000Z", endUtc: "2030-01-01T00:00:05.000Z", source: "browser", target: "partial.test" };
+    const partialResult = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(partialBeforeCutover));
+    assert.strictEqual(partialResult.status, 200);
+    assert.strictEqual(partialResult.json.added, 5000, "only post-cutover duration is confirmed");
+    const whollyBeforeCutover = { eventId: "cutover-old", sessionId: "cutover-session-old", startUtc: "2029-12-31T23:59:40.000Z", endUtc: "2029-12-31T23:59:50.000Z", source: "browser", target: "old.test" };
+    const oldResult = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(whollyBeforeCutover));
+    assert.strictEqual(oldResult.status, 200);
+    assert.strictEqual(oldResult.json.added, 0, "wholly pre-cutover interval must confirm zero");
+    const usedBeforeReplay = (await request(port, "GET", "/sg/v2/policy")).json.usedMs;
     const replay = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(event));
     assert.strictEqual(replay.status, 200);
     assert.deepStrictEqual(replay.json, first.json, "same event ID must return its original confirmation");
-    assert.strictEqual((await request(port, "GET", "/sg/v2/policy")).json.usedMs, afterInterval.json.usedMs, "replay must not add usage twice");
+    assert.strictEqual((await request(port, "GET", "/sg/v2/policy")).json.usedMs, usedBeforeReplay, "replay must not add usage twice");
     const conflict = await request(port, "POST", "/sg/v2/intervals", JSON.stringify({ ...event, target: "other.test" }));
     assert.strictEqual(conflict.status, 409, "same event ID with a different payload must be rejected");
 
@@ -120,10 +140,9 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual((await request(port, "POST", "/sg/v2/intervals", JSON.stringify({ ...event, extra: true }))).status, 400, "unknown interval fields must be rejected");
     assert.strictEqual((await request(port, "POST", "/sg/v2/intervals", JSON.stringify({ ...event, startUtc: "2026-12-12T10:00:00+05:00" }))).status, 400, "non-UTC offset must be rejected");
     assert.strictEqual((await request(port, "POST", "/sg/v2/intervals", JSON.stringify({ ...event, startUtc: "2026-12-12T10:00:00-05:00" }))).status, 400, "non-UTC offset must be rejected");
-    const oversizedBody = Buffer.alloc(65537, 0x20);
-    const oversizedResponse = await rawRequest(port,
-      `POST /sg/v2/intervals HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: ${oversizedBody.length}\r\nConnection: close\r\n\r\n` + oversizedBody.toString("latin1"));
-    assert.match(oversizedResponse, /400 Bad Request/, "actual oversized body must be rejected");
+    const oversizedBodyResponse = await rawRequest(port,
+      `POST /sg/v2/intervals HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 65537\r\nConnection: close\r\n\r\n`);
+    assert.match(oversizedBodyResponse, /400 Bad Request/, "oversized declared body length must be rejected before allocation");
     const missingLength = await rawRequest(port, `POST /sg/v2/intervals HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}`);
     assert.match(missingLength, /400 Bad Request/, "missing Content-Length must be rejected");
     const incomplete = await rawRequest(port, `POST /sg/v2/intervals HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{}`);
@@ -135,7 +154,7 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(preflight.status, 204);
     assert.strictEqual(preflight.headers.get("content-length"), "0", "204 response must advertise no body");
     assert.ok(preflight.headers.get("access-control-allow-origin"));
-    const usedBeforePersistenceFailure = afterInterval.json.usedMs;
+    const usedBeforePersistenceFailure = (await request(port, "GET", "/sg/v2/policy")).json.usedMs;
     fs.writeFileSync(`${usagePath}.fail-next-save`, "once");
     const failedEvent = { ...event, eventId: "contract-event-fail-save", sessionId: "contract-session-fail-save" };
     const persistenceFailure = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(failedEvent));

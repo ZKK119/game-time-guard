@@ -388,6 +388,7 @@ namespace SoftwareGuard
         public double Milliseconds { get; set; }
         public string Source { get; set; }
         public string Target { get; set; }
+        public string SessionId { get; set; }
 
         public UsageSession()
         {
@@ -397,6 +398,7 @@ namespace SoftwareGuard
             LocalDate = "";
             Source = "";
             Target = "";
+            SessionId = "";
         }
     }
 
@@ -524,6 +526,12 @@ namespace SoftwareGuard
         public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
             DateTime startUtc, DateTime endUtc, string source, string target, TimeZoneInfo zone, Action<string> log, string payloadFingerprint)
         {
+            return AddEventAndSave(path, current, eventId, "", startUtc, endUtc, source, target, zone, log, payloadFingerprint);
+        }
+
+        public static AddEventResult AddEventAndSave(string path, Usage current, string eventId, string sessionId,
+            DateTime startUtc, DateTime endUtc, string source, string target, TimeZoneInfo zone, Action<string> log, string payloadFingerprint)
+        {
             if (current == null) throw new ArgumentNullException("current");
             double ignored;
             string previousFingerprint;
@@ -533,7 +541,7 @@ namespace SoftwareGuard
                 throw new InvalidOperationException("eventId payload conflict");
             var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
             if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
-            var acknowledged = AddEvent(candidate, eventId, startUtc, endUtc, source, target, zone);
+            var acknowledged = AddEvent(candidate, eventId, sessionId, startUtc, endUtc, source, target, zone);
             if (payloadFingerprint != null) candidate.EventPayloads[eventId] = payloadFingerprint;
             RebuildDailySummary(candidate);
             Save(path, candidate, log);
@@ -547,6 +555,12 @@ namespace SoftwareGuard
         }
 
         public static double AddEvent(Usage usage, string eventId, DateTime startUtc, DateTime endUtc,
+                                      string source, string target, TimeZoneInfo zone)
+        {
+            return AddEvent(usage, eventId, "", startUtc, endUtc, source, target, zone);
+        }
+
+        public static double AddEvent(Usage usage, string eventId, string sessionId, DateTime startUtc, DateTime endUtc,
                                       string source, string target, TimeZoneInfo zone)
         {
             if (usage == null) throw new ArgumentNullException("usage");
@@ -576,7 +590,7 @@ namespace SoftwareGuard
                     EventId = eventId, StartUtc = cursor.ToString("o", CultureInfo.InvariantCulture),
                     EndUtc = segmentEnd.ToString("o", CultureInfo.InvariantCulture),
                     LocalDate = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Milliseconds = millis,
-                    Source = source ?? "", Target = target ?? ""
+                    Source = source ?? "", Target = target ?? "", SessionId = sessionId ?? ""
                 });
                 cursor = segmentEnd;
             }
@@ -675,6 +689,7 @@ namespace SoftwareGuard
                 if (string.IsNullOrEmpty(pair.Key) || !ValidAmount(pair.Value)) throw new InvalidDataException("Invalid event ID confirmation.");
             foreach (var session in usage.Sessions)
             {
+                if (session != null && session.SessionId == null) session.SessionId = "";
                 DateTime start, end;
                 if (session == null || string.IsNullOrEmpty(session.EventId) || !usage.EventIds.ContainsKey(session.EventId) ||
                     session.Source == null || session.Source.Length > 128 || session.Target == null || session.Target.Length > 253 ||
@@ -703,6 +718,44 @@ namespace SoftwareGuard
             try { if (log != null) log(message); }
             catch { }
             Trace.TraceError(message);
+        }
+    }
+
+    internal static class DesktopBridgeContract
+    {
+        public static Dictionary<string, object> BuildPolicySnapshot(Config config, Usage usage, DateTime now, DateTime pausedUntil)
+        {
+            if (config == null) throw new ArgumentNullException("config");
+            if (usage == null) throw new ArgumentNullException("usage");
+            UsagePersistence.RebuildDailySummary(usage);
+            var quotaMinutes = config.QuotaMode == "weekly" ? config.WeeklyMinutes : config.DailyMinutes;
+            var usedMs = config.QuotaMode == "weekly" ? Quota.WeekUsed(usage, now) : usage.UsedMs;
+            var snapshot = new SharedPolicySnapshotV2 {
+                revision = config.Revision,
+                mode = config.QuotaMode,
+                quotaMinutes = quotaMinutes,
+                usedMs = Math.Round(usedMs),
+                remainingMs = Math.Round(Math.Max(0, quotaMinutes * 60000.0 - usedMs)),
+                windows = PolicyWindowContract.Map(config.Days),
+                overrides = PolicyWindowContract.Map(config.Exceptions),
+                timerMode = config.TimerMode,
+                emergencyLocked = config.EmergencyLocked,
+                temporaryAllowUntilUtc = now < pausedUntil ? pausedUntil.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null,
+                extensionEnabled = config.ExtensionEnabled
+            };
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                new JavaScriptSerializer().Serialize(snapshot));
+        }
+
+        public static UsagePersistence.AddEventResult CommitInterval(string path, Usage current,
+            Dictionary<string, object> interval, TimeZoneInfo zone, Action<string> log)
+        {
+            if (interval == null) throw new ArgumentNullException("interval");
+            var start = BridgeServer.ParseUtcTimestamp((string)interval["startUtc"]);
+            var end = BridgeServer.ParseUtcTimestamp((string)interval["endUtc"]);
+            return UsagePersistence.AddEventAndSave(path, current, (string)interval["eventId"],
+                (string)interval["sessionId"], start, end, (string)interval["source"], (string)interval["target"],
+                zone, log, BridgeServer.IntervalFingerprint(interval));
         }
     }
 
@@ -1199,17 +1252,38 @@ namespace SoftwareGuard
             return data;
         }
 
+        internal static DateTime ParseUtcTimestamp(string value)
+        {
+            DateTime utc;
+            if (!ParseUtc(value, out utc)) throw new InvalidOperationException("invalid UTC timestamp");
+            return utc;
+        }
+
         private static bool ParseUtc(string value, out DateTime utc)
         {
-            var startSuffix = value.EndsWith("Z", StringComparison.Ordinal);
-            var utcOffset = value.EndsWith("+00:00", StringComparison.Ordinal);
-            if (!startSuffix && !utcOffset) { utc = DateTime.MinValue; return false; }
-            var formats = new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" };
-            DateTime parsed;
-            if (!DateTime.TryParseExact(value, formats, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
-            { utc = DateTime.MinValue; return false; }
-            utc = parsed.Kind == DateTimeKind.Utc ? parsed : parsed.ToUniversalTime();
-            return true;
+            if (string.IsNullOrEmpty(value)) { utc = DateTime.MinValue; return false; }
+            if (value.EndsWith("Z", StringComparison.Ordinal))
+            {
+                var localText = value.Substring(0, value.Length - 1);
+                var formats = new[] { "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF" };
+                DateTime parsed;
+                if (!DateTime.TryParseExact(localText, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+                { utc = DateTime.MinValue; return false; }
+                utc = DateTime.SpecifyKind(parsed, DateTimeKind.Utc); // Z is already UTC; never convert through host local zone
+                return true;
+            }
+            if (value.EndsWith("+00:00", StringComparison.Ordinal))
+            {
+                var formats = new[] { "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" };
+                DateTimeOffset parsed;
+                if (!DateTimeOffset.TryParseExact(value, formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed) ||
+                    parsed.Offset != TimeSpan.Zero)
+                { utc = DateTime.MinValue; return false; }
+                utc = parsed.UtcDateTime;
+                return true;
+            }
+            utc = DateTime.MinValue;
+            return false;
         }
 
         private static int IndexOf(byte[] data, string token)
@@ -2079,7 +2153,7 @@ namespace SoftwareGuard
                 _bridge = new BridgeServer(_cfg.BridgePort, _cfg.BridgeToken,
                     () => BridgeStatus(),
                     (ms, source) => BridgeAdd(ms, source),
-                    () => BridgePolicy(),
+                    () => DesktopBridgeContract.BuildPolicySnapshot(_cfg, _usage, DateTime.Now, _pausedUntil),
                     interval => BridgeInterval(interval));
                 _bridge.Start();
                 AppendLog("本机接口已启动：127.0.0.1:" + _cfg.BridgePort);
@@ -2100,42 +2174,16 @@ namespace SoftwareGuard
             }
         }
 
-        /// 插件可读取的权威桌面策略；读取不会修改或递增 Revision。
-        private Dictionary<string, object> BridgePolicy()
-        {
-            var windows = PolicyWindowContract.Map(_cfg.Days);
-            var overrides = PolicyWindowContract.Map(_cfg.Exceptions);
-            var snap = new SharedPolicySnapshotV2 {
-                revision = _cfg.Revision,
-                mode = _cfg.QuotaMode,
-                quotaMinutes = _cfg.QuotaMode == "weekly" ? _cfg.WeeklyMinutes : _cfg.DailyMinutes,
-                usedMs = Math.Round(UsedForQuotaMs()),
-                remainingMs = Math.Round(RemainingMs()),
-                windows = windows,
-                overrides = overrides,
-                timerMode = _cfg.TimerMode,
-                emergencyLocked = _cfg.EmergencyLocked,
-                temporaryAllowUntilUtc = DateTime.Now < _pausedUntil ? _pausedUntil.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null,
-                extensionEnabled = _cfg.ExtensionEnabled
-            };
-            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(new JavaScriptSerializer().Serialize(snap));
-        }
-
         private Dictionary<string, object> BridgeInterval(Dictionary<string, object> interval)
         {
-            var eventId = (string)interval["eventId"];
-            var start = DateTime.ParseExact((string)interval["startUtc"], new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" }, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
-            var end = DateTime.ParseExact((string)interval["endUtc"], new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" }, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
-            var fingerprint = BridgeServer.IntervalFingerprint(interval);
             UsagePersistence.AddEventResult committed = null;
             var action = new SendOrPostCallback(o => {
-                committed = UsagePersistence.AddEventAndSave(_usagePath, _usage, eventId, start, end,
-                    (string)interval["source"], (string)interval["target"], TimeZoneInfo.Local, AppendLog, fingerprint);
+                committed = DesktopBridgeContract.CommitInterval(_usagePath, _usage, interval, TimeZoneInfo.Local, AppendLog);
                 _usage = committed.Usage;
             });
             if (_sync == null) throw new InvalidOperationException("UI synchronization context is unavailable.");
             _sync.Send(action, null);
-            return new Dictionary<string, object> { { "ok", true }, { "eventId", eventId }, { "sessionId", interval["sessionId"] }, { "added", committed.AcknowledgedMilliseconds } };
+            return new Dictionary<string, object> { { "ok", true }, { "eventId", interval["eventId"] }, { "sessionId", interval["sessionId"] }, { "added", committed.AcknowledgedMilliseconds } };
         }
 
         /// 给插件看的账本状态
