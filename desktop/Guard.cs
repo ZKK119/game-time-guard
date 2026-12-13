@@ -124,8 +124,27 @@ namespace SoftwareGuard
         }
     }
 
+    public static class PolicyWindowContract
+    {
+        public static Dictionary<string, object> Map(Dictionary<string, DayRule> rules)
+        {
+            var result = new Dictionary<string, object>(StringComparer.Ordinal);
+            if (rules == null) return result;
+            foreach (var pair in rules)
+            {
+                var rule = pair.Value;
+                result[pair.Key] = rule == null || !rule.On ? null : (object)new Dictionary<string, object> {
+                    { "start", rule.Start }, { "end", rule.End }
+                };
+            }
+            return result;
+        }
+    }
+
     public class Config
     {
+        public int Revision { get; set; }
+        public bool EmergencyLocked { get; set; }
         public int DailyMinutes { get; set; }
         public int WarnSeconds { get; set; }
         public int GraceSeconds { get; set; }
@@ -164,6 +183,8 @@ namespace SoftwareGuard
         public Config()
         {
             DailyMinutes = 60;
+            Revision = 0;
+            EmergencyLocked = false;
             WarnSeconds = 30;
             GraceSeconds = 15;
             KillProcess = true;
@@ -250,6 +271,7 @@ namespace SoftwareGuard
             }
             Exceptions = cleanEx;
             if (Targets == null) Targets = new List<Target>();
+            Revision = Math.Max(0, Revision);
             DailyMinutes = Math.Max(0, Math.Min(720, DailyMinutes));
             WarnSeconds = Math.Max(5, Math.Min(300, WarnSeconds));
             GraceSeconds = Math.Max(0, Math.Min(300, GraceSeconds));
@@ -282,6 +304,14 @@ namespace SoftwareGuard
             AlertCountdown = AlertCountdown.Length > 60 ? AlertCountdown.Substring(0, 60) : AlertCountdown;
             AlertButton = AlertButton.Length > 12 ? AlertButton.Substring(0, 12) : AlertButton;
             return this;
+        }
+    }
+
+    internal static class ConfigRevision
+    {
+        public static int Next(int current, int edited)
+        {
+            return checked(Math.Max(Math.Max(0, current), Math.Max(0, edited)) + 1);
         }
     }
 
@@ -326,6 +356,7 @@ namespace SoftwareGuard
         public Dictionary<string, double> LegacyAdjustments { get; set; }
         public List<UsageSession> Sessions { get; set; }
         public Dictionary<string, double> EventIds { get; set; }
+        public Dictionary<string, string> EventPayloads { get; set; }
         public Dictionary<string, double> DailySummary { get; set; }
         public string Date { get; set; }
         public double UsedMs { get; set; }
@@ -340,6 +371,7 @@ namespace SoftwareGuard
             LegacyAdjustments = new Dictionary<string, double>();
             Sessions = new List<UsageSession>();
             EventIds = new Dictionary<string, double>(StringComparer.Ordinal);
+            EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             DailySummary = new Dictionary<string, double>();
             Date = "";
             ByTarget = new Dictionary<string, double>();
@@ -476,9 +508,23 @@ namespace SoftwareGuard
         public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
             DateTime startUtc, DateTime endUtc, string source, TimeZoneInfo zone, Action<string> log)
         {
+            return AddEventAndSave(path, current, eventId, startUtc, endUtc, source, zone, log, null);
+        }
+
+        public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
+            DateTime startUtc, DateTime endUtc, string source, TimeZoneInfo zone, Action<string> log, string payloadFingerprint)
+        {
             if (current == null) throw new ArgumentNullException("current");
+            double ignored;
+            string previousFingerprint;
+            if (current.EventPayloads == null) current.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (current.EventIds.TryGetValue(eventId, out ignored) && payloadFingerprint != null &&
+                (!current.EventPayloads.TryGetValue(eventId, out previousFingerprint) ||
+                 !string.Equals(previousFingerprint, payloadFingerprint, StringComparison.Ordinal)))
+                throw new InvalidOperationException("eventId payload conflict");
             var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
             var acknowledged = AddEvent(candidate, eventId, startUtc, endUtc, source, zone);
+            if (payloadFingerprint != null) candidate.EventPayloads[eventId] = payloadFingerprint;
             RebuildDailySummary(candidate);
             Save(path, candidate, log);
             return new AddEventResult(candidate, acknowledged);
@@ -602,6 +648,7 @@ namespace SoftwareGuard
             if (usage.LegacyAdjustments == null) usage.LegacyAdjustments = new Dictionary<string, double>();
             if (usage.Sessions == null) usage.Sessions = new List<UsageSession>();
             if (usage.EventIds == null) usage.EventIds = new Dictionary<string, double>(StringComparer.Ordinal);
+            if (usage.EventPayloads == null) usage.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             if (usage.DailySummary == null) usage.DailySummary = new Dictionary<string, double>();
             if (usage.History == null) usage.History = new Dictionary<string, double>();
             if (usage.ByTarget == null) usage.ByTarget = new Dictionary<string, double>();
@@ -912,15 +959,28 @@ namespace SoftwareGuard
         private readonly string _token;
         private readonly Func<Dictionary<string, object>> _status;
         private readonly Func<double, string, Dictionary<string, object>> _add;
+        private readonly Func<Dictionary<string, object>> _policy;
+        private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _interval;
         private volatile bool _running = true;
 
         public BridgeServer(int port, string token,
                             Func<Dictionary<string, object>> status,
                             Func<double, string, Dictionary<string, object>> add)
+            : this(port, token, status, add, null, null)
+        {
+        }
+
+        public BridgeServer(int port, string token,
+                            Func<Dictionary<string, object>> status,
+                            Func<double, string, Dictionary<string, object>> add,
+                            Func<Dictionary<string, object>> policy,
+                            Func<Dictionary<string, object>, Dictionary<string, object>> interval)
         {
             _token = token ?? "";
             _status = status;
             _add = add;
+            _policy = policy;
+            _interval = interval;
             _listener = new TcpListener(IPAddress.Loopback, port);
         }
 
@@ -961,12 +1021,14 @@ namespace SoftwareGuard
             // 读到请求头结束
             while (headerEnd < 0)
             {
-                var n = stream.Read(chunk, 0, chunk.Length);
+                var remaining = 65536 - (int)buf.Length;
+                if (remaining <= 0) return;
+                var n = stream.Read(chunk, 0, Math.Min(chunk.Length, remaining));
                 if (n <= 0) return;
                 buf.Write(chunk, 0, n);
                 var arr = buf.ToArray();
                 headerEnd = IndexOf(arr, "\r\n\r\n");
-                if (buf.Length > 65536) return;
+                if (headerEnd < 0 && buf.Length >= 65536) return;
             }
 
             var head = Encoding.UTF8.GetString(buf.ToArray(), 0, headerEnd);
@@ -982,7 +1044,13 @@ namespace SoftwareGuard
                 if (idx > 0) headers[lines[i].Substring(0, idx).Trim()] = lines[i].Substring(idx + 1).Trim();
             }
 
-            if (method == "OPTIONS") { Respond(stream, 204, "{}", ""); return; }
+            if (method == "OPTIONS")
+            {
+                var requested = headers.ContainsKey("Access-Control-Request-Method") ? headers["Access-Control-Request-Method"].ToUpperInvariant() : "";
+                var allowed = (path == "/sg/v2/policy" && requested == "GET") || (path == "/sg/v2/intervals" && requested == "POST");
+                Respond(stream, allowed ? 204 : 404, allowed ? "{}" : "{\"ok\":false,\"error\":\"not found\"}", "");
+                return;
+            }
 
             // 令牌校验（配对码）
             var tok = "";
@@ -990,6 +1058,43 @@ namespace SoftwareGuard
             if (!string.IsNullOrEmpty(_token) && !string.Equals(tok, _token, StringComparison.Ordinal))
             {
                 Respond(stream, 401, "{\"ok\":false,\"error\":\"bad token\"}", "");
+                return;
+            }
+
+            if (method == "GET" && path == "/sg/v2/policy")
+            {
+                if (_policy == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
+                Respond(stream, 200, new JavaScriptSerializer().Serialize(_policy()), "");
+                return;
+            }
+
+            if (method == "POST" && path == "/sg/v2/intervals")
+            {
+                if (_interval == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
+                try
+                {
+                    var body = ReadBody(stream, buf, headerEnd, headers);
+                    var payload = ParseInterval(body);
+                    if (payload.Count != 6) throw new InvalidOperationException("unknown field");
+                    Dictionary<string, object> response;
+                    try { response = _interval(payload); }
+                    catch (InvalidOperationException ex)
+                    {
+                        if (ex.Message == "eventId payload conflict")
+                        {
+                            Respond(stream, 409, "{\"ok\":false,\"error\":\"event-id-conflict\"}", "");
+                            return;
+                        }
+                        Respond(stream, 500, "{\"ok\":false,\"error\":\"persistence-failed\"}", "");
+                        return;
+                    }
+                    catch { Respond(stream, 500, "{\"ok\":false,\"error\":\"persistence-failed\"}", ""); return; }
+                    Respond(stream, 200, new JavaScriptSerializer().Serialize(response), "");
+                }
+                catch
+                {
+                    Respond(stream, 400, "{\"ok\":false,\"error\":\"invalid-request\"}", "");
+                }
                 return;
             }
 
@@ -1045,6 +1150,71 @@ namespace SoftwareGuard
             Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", "");
         }
 
+        internal static string IntervalFingerprint(Dictionary<string, object> interval)
+        {
+            var keys = new[] { "eventId", "sessionId", "startUtc", "endUtc", "source", "target" };
+            var canonical = new StringBuilder();
+            foreach (var key in keys)
+            {
+                var value = Convert.ToString(interval[key], CultureInfo.InvariantCulture);
+                canonical.Append(value.Length).Append(':').Append(value).Append('|');
+            }
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(canonical.ToString()))).Replace("-", "").ToLowerInvariant();
+        }
+
+        private static byte[] ReadBody(Stream stream, MemoryStream buffered, int headerEnd, Dictionary<string, string> headers)
+        {
+            int len;
+            if (!headers.ContainsKey("Content-Length") || !int.TryParse(headers["Content-Length"], out len) || len < 0 || len > 65536)
+                throw new InvalidOperationException("invalid body length");
+            var body = new byte[len];
+            var all = buffered.ToArray();
+            var already = Math.Max(0, all.Length - headerEnd - 4);
+            var copied = Math.Min(already, len);
+            if (copied > 0) Array.Copy(all, headerEnd + 4, body, 0, copied);
+            var read = copied;
+            while (read < len)
+            {
+                var n = stream.Read(body, read, len - read);
+                if (n <= 0) throw new InvalidOperationException("incomplete body");
+                read += n;
+            }
+            return body;
+        }
+
+        private static Dictionary<string, object> ParseInterval(byte[] bytes)
+        {
+            var text = new UTF8Encoding(false, true).GetString(bytes);
+            var serializer = new JavaScriptSerializer { MaxJsonLength = 65536 };
+            var data = serializer.Deserialize<Dictionary<string, object>>(text);
+            if (data == null) throw new InvalidOperationException("invalid JSON");
+            string[] required = { "eventId", "sessionId", "startUtc", "endUtc", "source", "target" };
+            foreach (var key in required) if (!data.ContainsKey(key) || !(data[key] is string)) throw new InvalidOperationException("missing field");
+            foreach (var key in required)
+            {
+                var value = (string)data[key];
+                if (string.IsNullOrWhiteSpace(value) || value.Length > (key == "target" ? 253 : 128)) throw new InvalidOperationException("invalid field");
+            }
+            DateTime start, end;
+            if (!ParseUtc((string)data["startUtc"], out start) || !ParseUtc((string)data["endUtc"], out end) || end <= start)
+                throw new InvalidOperationException("invalid UTC interval");
+            return data;
+        }
+
+        private static bool ParseUtc(string value, out DateTime utc)
+        {
+            var startSuffix = value.EndsWith("Z", StringComparison.Ordinal);
+            var utcOffset = value.EndsWith("+00:00", StringComparison.Ordinal);
+            if (!startSuffix && !utcOffset) { utc = DateTime.MinValue; return false; }
+            var formats = new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" };
+            DateTime parsed;
+            if (!DateTime.TryParseExact(value, formats, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out parsed))
+            { utc = DateTime.MinValue; return false; }
+            utc = parsed.Kind == DateTimeKind.Utc ? parsed : parsed.ToUniversalTime();
+            return true;
+        }
+
         private static int IndexOf(byte[] data, string token)
         {
             var pat = Encoding.ASCII.GetBytes(token);
@@ -1060,7 +1230,8 @@ namespace SoftwareGuard
         private static void Respond(Stream stream, int code, string json, string extra)
         {
             var body = Encoding.UTF8.GetBytes(json ?? "{}");
-            var head = "HTTP/1.1 " + code + " " + (code == 200 ? "OK" : code == 204 ? "No Content" : code == 401 ? "Unauthorized" : "Not Found") + "\r\n"
+            var reason = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : code == 409 ? "Conflict" : "Not Found";
+            var head = "HTTP/1.1 " + code + " " + reason + "\r\n"
                      + "Content-Type: application/json; charset=utf-8\r\n"
                      + "Content-Length: " + body.Length + "\r\n"
                      + "Access-Control-Allow-Origin: *\r\n"
@@ -1910,7 +2081,9 @@ namespace SoftwareGuard
             {
                 _bridge = new BridgeServer(_cfg.BridgePort, _cfg.BridgeToken,
                     () => BridgeStatus(),
-                    (ms, source) => BridgeAdd(ms, source));
+                    (ms, source) => BridgeAdd(ms, source),
+                    () => BridgePolicy(),
+                    interval => BridgeInterval(interval));
                 _bridge.Start();
                 AppendLog("本机接口已启动：127.0.0.1:" + _cfg.BridgePort);
             }
@@ -1928,6 +2101,44 @@ namespace SoftwareGuard
                 try { _bridge.Stop(); } catch { }
                 _bridge = null;
             }
+        }
+
+        /// 插件可读取的权威桌面策略；读取不会修改或递增 Revision。
+        private Dictionary<string, object> BridgePolicy()
+        {
+            var windows = PolicyWindowContract.Map(_cfg.Days);
+            var overrides = PolicyWindowContract.Map(_cfg.Exceptions);
+            var snap = new SharedPolicySnapshotV2 {
+                revision = _cfg.Revision,
+                mode = _cfg.QuotaMode,
+                quotaMinutes = _cfg.QuotaMode == "weekly" ? _cfg.WeeklyMinutes : _cfg.DailyMinutes,
+                usedMs = Math.Round(UsedForQuotaMs()),
+                remainingMs = Math.Round(RemainingMs()),
+                windows = windows,
+                overrides = overrides,
+                timerMode = _cfg.TimerMode,
+                emergencyLocked = _cfg.EmergencyLocked,
+                temporaryAllowUntilUtc = DateTime.Now < _pausedUntil ? _pausedUntil.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null,
+                extensionEnabled = _cfg.ExtensionEnabled
+            };
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(new JavaScriptSerializer().Serialize(snap));
+        }
+
+        private Dictionary<string, object> BridgeInterval(Dictionary<string, object> interval)
+        {
+            var eventId = (string)interval["eventId"];
+            var start = DateTime.ParseExact((string)interval["startUtc"], new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" }, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+            var end = DateTime.ParseExact((string)interval["endUtc"], new[] { "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz" }, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+            var fingerprint = BridgeServer.IntervalFingerprint(interval);
+            UsagePersistence.AddEventResult committed = null;
+            var action = new SendOrPostCallback(o => {
+                committed = UsagePersistence.AddEventAndSave(_usagePath, _usage, eventId, start, end,
+                    (string)interval["source"], TimeZoneInfo.Local, AppendLog, fingerprint);
+                _usage = committed.Usage;
+            });
+            if (_sync == null) throw new InvalidOperationException("UI synchronization context is unavailable.");
+            _sync.Send(action, null);
+            return new Dictionary<string, object> { { "ok", true }, { "eventId", eventId }, { "sessionId", interval["sessionId"] }, { "added", committed.AcknowledgedMilliseconds } };
         }
 
         /// 给插件看的账本状态
@@ -2271,8 +2482,10 @@ namespace SoftwareGuard
                         SaveAuth(_auth);
                         AppendLog("家长口令已修改");
                     }
-                    _cfg = f.Result.Normalize();
-                    SaveConfig(_cfg);
+                    var next = f.Result.Normalize();
+                    next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+                    SaveConfig(next);
+                    _cfg = next;
                     _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
                     SyncAutoStart();
                     StartBridge();
@@ -3692,6 +3905,14 @@ namespace SoftwareGuard
     // ---------------- 自检（--selftest）：只验证口令与配置加密，不碰界面 ----------------
     internal static class SelfTest
     {
+        private static bool Throws<T>(Action action) where T : Exception
+        {
+            try { action(); }
+            catch (T) { return true; }
+            catch { return false; }
+            return false;
+        }
+
         public static void Run(string path)
         {
             var sb = new StringBuilder();
@@ -3937,6 +4158,8 @@ namespace SoftwareGuard
 
             var cfg = Config.CreateDefault();
             cfg.DailyMinutes = 45;
+            cfg.Revision = 8;
+            cfg.EmergencyLocked = true;
             var payload = Encoding.UTF8.GetBytes(json.Serialize(cfg));
             var macKey = Auth.Derive("mac:" + Convert.ToBase64String(Auth.FromB64(auth.macSalt)),
                 Auth.FromB64(auth.salt), Math.Min(auth.iter, 50000), 32);
@@ -3946,6 +4169,19 @@ namespace SoftwareGuard
 
             var back = json.Deserialize<Config>(Encoding.UTF8.GetString(Auth.FromB64(box.payload)));
             check("配置能解密还原", back != null && back.DailyMinutes == 45);
+            check("EmergencyLocked 与 Revision 配置往返", back != null && back.EmergencyLocked && back.Revision == 8);
+            var oldConfig = json.Deserialize<Config>("{\"DailyMinutes\":45}").Normalize();
+            check("旧配置缺少 Revision 和 EmergencyLocked 时默认为 0/false", oldConfig.Revision == 0 && !oldConfig.EmergencyLocked);
+            check("配置修订号递增并在溢出时 checked 失败",
+                  ConfigRevision.Next(4, 3) == 5 && Throws<OverflowException>(() => ConfigRevision.Next(int.MaxValue, 0)));
+            var windowConfig = Config.CreateDefault();
+            windowConfig.Days["sat"] = new DayRule { On = true, Start = 540, End = 1260 };
+            windowConfig.Days["mon"] = new DayRule { On = false, Start = 600, End = 1200 };
+            var mappedWindows = PolicyWindowContract.Map(windowConfig.Days);
+            var satWindow = mappedWindows["sat"] as Dictionary<string, object>;
+            check("策略窗口映射严格符合 shared-client contract", mappedWindows["mon"] == null &&
+                  satWindow != null && satWindow.Count == 2 && Convert.ToInt32(satWindow["start"]) == 540 &&
+                  Convert.ToInt32(satWindow["end"]) == 1260);
 
             var snapshot = new SharedPolicySnapshotV2
             {
