@@ -14,6 +14,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
   const calls = { update: [], badge: [], remove: [], inject: [] };
   const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [], message: [] };
   let activeTab = tab;
+  let allTabs = [];   // 多标签场景：显式设置，缺省时退化为只有 activeTab
 
   const chrome = {
     runtime: {
@@ -37,7 +38,12 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
       },
     },
     tabs: {
-      query: async () => [activeTab],
+      query: async (q) => {
+        const o = q || {};
+        // 活动标签查询 vs 全量标签查询（Task 9 多标签扫描）
+        if (o.active === true) return activeTab ? [activeTab] : [];
+        return allTabs.length ? allTabs : (activeTab ? [activeTab] : []);
+      },
       update: (id, o) => calls.update.push({ id, ...o }),
       remove: (id) => calls.remove.push(id),
       onActivated: { addListener: (f) => listeners.activated.push(f) },
@@ -94,6 +100,7 @@ function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
   return {
     ctx, store, calls, listeners,
     setActive(t) { activeTab = t; },
+    setTabs(list) { allTabs = list; },
     setNow(t) { nowMs = t; },
     get nowMs() { return nowMs; },
   };
@@ -468,6 +475,42 @@ async function it(name, fn) {
     await flush();
     const st = env.store["sg.state"];
     assert.ok(st.current && st.current.domain === "www.4399.com", "应该仍然正常计时");
+  });
+
+  await it("两个游戏标签同时开着：都计时且重叠只算一份", async () => {
+    const base = new Date(2026, 11, 5, 10, 0).getTime();
+    const g1 = { id: 11, url: "https://www.4399.com/", title: "4399小游戏" };
+    const g2 = { id: 12, url: "https://www.7k7k.com/", title: "7k7k小游戏" };
+    const env = makeEnv({ now: base, tab: g1 });
+    await flush();
+    // 第二个游戏标签出现（仍在同一前台窗口里）
+    env.setTabs([g1, g2]);
+    env.setNow(base + 20000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const ws = env.store["sg.workSessions"];
+    assert.ok(ws && ws.sessions, "应有多标签会话状态");
+    const tabIds = Object.keys(ws.sessions).map(Number).sort((a, b) => a - b);
+    assert.deepStrictEqual(tabIds, [11, 12], `两个游戏标签都应被跟踪，实得 ${tabIds}`);
+  });
+
+  await it("只有一个游戏标签时另一个关闭不影响计时", async () => {
+    const base = new Date(2026, 11, 5, 10, 0).getTime();
+    const g1 = { id: 21, url: "https://www.4399.com/", title: "4399小游戏" };
+    const g2 = { id: 22, url: "https://www.7k7k.com/", title: "7k7k小游戏" };
+    const env = makeEnv({ now: base, tab: g1 });
+    await flush();
+    env.setTabs([g1, g2]);
+    env.setNow(base + 20000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    // 关掉第一个，只剩第二个
+    env.setTabs([g2]);
+    env.setActive(g2);
+    env.listeners.removed[0](21);
+    env.setNow(base + 40000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const ws = env.store["sg.workSessions"];
+    const ids = Object.keys(ws.sessions).map(Number);
+    assert.deepStrictEqual(ids, [22], `只应剩标签 22，实得 ${ids}`);
   });
 
   let failed = 0;

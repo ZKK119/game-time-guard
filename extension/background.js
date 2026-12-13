@@ -3,13 +3,45 @@ try { chrome.storage.local.set({ swStartedAt: Date.now() }); } catch (_) {}
 importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
-  "lib/store.js", "lib/probe.js", "lib/records.js",
+  "lib/store.js", "lib/probe.js", "lib/records.js", "lib/session-tracker.js",
 );
 
 const TICK_ALARM = "sg-tick";
 const PROBE_TTL_MS = 300000;   // 同一页面 5 分钟内不重复采样（省 CPU）
 const BLOCK_PAGE = "pages/block.html";
 const probeCache = new Map();      // tabId -> { url, at, features }
+// Task 9：多标签会话追踪。存在即计时，多标签按 UTC 区间并集结算。
+let tracker = SG.SESSIONS.create();
+let activeTabId = null;
+
+async function saveTracker() {
+  try { await chrome.storage.local.set({ "sg.workSessions": SG.SESSIONS.serialize(tracker) }); } catch (_) {}
+}
+
+async function loadTracker() {
+  try {
+    const data = await chrome.storage.local.get(["sg.workSessions"]);
+    if (data && data["sg.workSessions"]) tracker = SG.SESSIONS.deserialize(data["sg.workSessions"]);
+  } catch (_) {}
+}
+
+/** 把已关闭的区间归档进当日记录（沿用原 records 结构，字段名做映射） */
+function appendWorkSessions(st, closed, now) {
+  if (!st || !Array.isArray(closed) || !closed.length) return;
+  if (!Array.isArray(st.sessions)) st.sessions = [];
+  for (const s of closed) {
+    const ms = Math.max(0, Number(s.endUtcMs) - Number(s.startUtcMs));
+    if (ms <= 0) continue;
+    st.sessions.push({
+      id: s.sessionId,
+      domain: s.target,
+      startAt: s.startUtcMs,
+      endAt: s.endUtcMs,
+      usedMs: ms,
+      status: "normal",
+    });
+  }
+}
 
 function ensureAlarm() {
   try {
@@ -24,6 +56,16 @@ async function activeTab() {
     return tab;
   } catch (_) {
     return null;
+  }
+}
+
+/** 判断某个 tab 是否当前活动标签（多标签扫描时用来决定是否值得采样） */
+async function activeTabish(tab) {
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return Boolean(active && tab && active.id === tab.id);
+  } catch (_) {
+    return false;
   }
 }
 
@@ -491,6 +533,28 @@ async function logJudgement(verdict, decision, features) {
   } catch (_) {}
 }
 
+async function gameTabsNow(rules) {
+  // 重新查存活标签：单标签时代的 activeTab 只能看到一个，多游戏标签会被漏计。
+  let tabs = [];
+  try { tabs = await chrome.tabs.query({}); } catch (_) { tabs = []; }
+  const out = [];
+  for (const tab of tabs) {
+    if (!tab || !tab.url || !/^https?:/.test(tab.url)) continue;
+    // 先用 URL/标题判：命中名单或关键词就不用往页面里注入脚本（省 CPU）
+    let verdict = SG.JUDGE.prejudge({ url: tab.url, title: tab.title, rules });
+    if (!verdict || !verdict.game) {
+      // 仅对「当前活动标签」做特征采样：后台标签采样既不必要也费 CPU。
+      // 采样结果进 probeCache，30 秒后的 tick 复用，不会重复注入。
+      const isActive = await activeTabish(tab);
+      if (!isActive) continue;
+      const features = await probe(tab);
+      verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
+    }
+    if (verdict && verdict.game) out.push({ tab, verdict });
+  }
+  return { tabs, gameTabs: out };
+}
+
 async function tickOnce() {
   const now = Date.now();
   // 心跳只用于诊断，最多 2 分钟写一次（每次写盘都是一次磁盘 IO）
@@ -508,6 +572,8 @@ async function tickOnce() {
   const shared = bridgeCfg ? await bridgeStatus(bridgeCfg) : null;
   // 家长在桌面端关掉插件 → 不拦、不计时（把当前会话收掉）
   if (shared && shared.extensionEnabled === false) {
+    const leftovers = SG.SESSIONS.closeAll(tracker, now);
+    appendWorkSessions(st, leftovers, now);
     SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
     await flushSessions(st, now);
@@ -516,37 +582,75 @@ async function tickOnce() {
     return;
   }
 
-  const tab = await activeTab();
-  if (!tab) {
-    const closed = SG.TIMER.closeSession(st, now, "leave");
-    st.lastTickAt = now;
-    if (closed || rolled) {
-      await flushSessions(st, now);
-      await SG.STORE.saveState(st);
+  const scan = await gameTabsNow(rules);
+
+  // ---- 维护多标签会话：存活标签延续/新开，离开的关闭 ----
+  const liveIds = scan.tabs.map((t) => t.id);
+  const gameIds = new Set(scan.gameTabs.map((g) => g.tab.id));
+  const closedByEvent = [];
+  for (const { tab, verdict } of scan.gameTabs) {
+    const res = SG.SESSIONS.touch(tracker, { tabId: tab.id, host: verdict.host, now, source: "web" });
+    if (res.closed) closedByEvent.push(res.closed);
+    // 当前正在看的那个游戏标签：供拦截/角标使用
+    if (!activeTabId || activeTabId === tab.id) activeTabId = tab.id;
+  }
+  // 已不再判定为游戏的标签（导航走了）→ 关会话
+  for (const key of Object.keys(tracker.sessions)) {
+    if (!gameIds.has(Number(key))) {
+      const closed = SG.SESSIONS.leave(tracker, Number(key), now);
+      if (closed) closedByEvent.push(closed);
     }
-    return;
+  }
+  // 幽灵会话（标签已不存在）与断档
+  const swept = SG.SESSIONS.sweep(tracker, now, { liveTabIds: liveIds });
+  const closedAll = closedByEvent.concat(swept);
+  if (closedAll.length) appendWorkSessions(st, closedAll, now);
+
+  const anyGame = SG.SESSIONS.activeCount(tracker) > 0;
+
+  // 当前 tab：优先用真正活动的那一个；它若不再是游戏，就退回任一存活游戏标签
+  let tab = null;
+  let verdict = null;
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (active && active.id != null) {
+      const hit = scan.gameTabs.find((g) => g.tab.id === active.id);
+      if (hit) { tab = hit.tab; verdict = hit.verdict; }
+    }
+  } catch (_) {}
+  if (!tab && scan.gameTabs.length) {
+    tab = scan.gameTabs[0].tab;
+    verdict = scan.gameTabs[0].verdict;
   }
 
-  // 先用 URL/标题判：命中名单或关键词就不用往页面里注入脚本（省 CPU）
-  let features = null;
-  let verdict = SG.JUDGE.prejudge({ url: tab.url, title: tab.title, rules });
-  if (!verdict) {
-    features = await probe(tab);
-    verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
-  }
-
-  if (!verdict.game) {
-    await logJudgement(verdict, null, features);
-    const closed = SG.TIMER.closeSession(st, now, "leave");
+  if (!anyGame || !tab || !verdict) {
+    SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
-    // 只在这几种情况下写盘：刚关掉一个会话 / 跨天 / 状态本身过期
-    // 普通浏览（文档、新闻）时既不注入脚本也不写存储
-    if (closed || rolled) {
+    if (rolled || closedAll.length) {
       await flushSessions(st, now);
       await SG.STORE.saveState(st);
     }
     setBadge(SG.POLICY.totalQuotaMs(rules, st) - (st.usedMs || 0));
+    // 普通浏览（无游戏标签、无会话变化）不写盘：每次 tick 都落盘会产生无意义的磁盘 IO。
+    if (closedAll.length || rolled) await saveTracker();
     return;
+  }
+
+  // 当前活动标签不是游戏，但别的标签还在玩 → 不打开新页面拦截（否则会打断正常浏览），
+  // 只结算已存在的游戏区间并更新角标。
+  let activeIsGame = false;
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    activeIsGame = Boolean(active && active.id === tab.id);
+  } catch (_) { activeIsGame = true; }
+
+  let features = null;
+  if (activeIsGame && !verdict.game) {
+    features = await probe(tab);
+    verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
+  }
+  if (activeIsGame && !verdict.game) {
+    await logJudgement(verdict, null, features);
   }
 
   const decision = SG.POLICY.evaluate({ now, rules, state: st, domain: verdict.host });
@@ -561,29 +665,37 @@ async function tickOnce() {
     decision.decision = "ALLOW";
     decision.reason = "shared-quota";
   }
-  await logJudgement(verdict, decision, features);
+  if (activeIsGame) await logJudgement(verdict, decision, features);
 
   if (decision.decision === "ALLOW") {
+    // 计时口径：只要还有游戏标签（含后台/最小化），墙钟就在走。
+    // 多个标签同时开着也只按墙钟走一份，天然就是并集，不会倍增。
     const win = SG.POLICY.windowFor(rules, now);
     const windowEndAt = win ? SG.POLICY.atTime(now, win.end) : null;
     const wasPlaying = Boolean(st.current && st.current.domain);
-    const focused = (await windowFocused()) && (await idleActive());
     const res = SG.TIMER.accrue(
       st, now,
-      { domain: verdict.host, anyGame: true, focused, idle: true },
+      { domain: verdict.host, anyGame: true, focused: true, idle: true },
       { remainingMs: decision.remainingMs, windowEndAt },
     );
     st = res.state;
     if (st.current) st.current.title = String(tab.title || "").slice(0, 160);
     const startedNow = !wasPlaying && Boolean(st.current);
+    st.lastTickAt = now;
     await flushSessions(st, now);
     await SG.STORE.saveState(st);
+    await saveTracker();
 
     let leftMs = SG.TIMER.remainingMs(st, rules);
     if (shared) {
       const added = await bridgeAdd(bridgeCfg, res.delta, "浏览器插件");
       const src = added || shared;
       leftMs = Math.max(0, Number(src.remainingMs) || 0);
+    }
+    if (!activeIsGame) {
+      // 别的标签在玩、当前在看正常页面：只更新角标，不跳转
+      setBadge(leftMs);
+      return;
     }
     if (leftMs <= 0) {
       // 刚好吃满额度 → 立刻拦截
@@ -644,16 +756,22 @@ async function tickOnce() {
     return;
   }
 
-  // BLOCK / PAUSE：不计时，直接跳拦截页
+  // BLOCK / PAUSE：不计时
   st.lastTickAt = now;
   await flushSessions(st, now);
   await SG.STORE.saveState(st);
-  await redirect(tab, verdict, decision, st, rules);
-  setBadge(0);
+  await saveTracker();
+  if (activeIsGame) {
+    await redirect(tab, verdict, decision, st, rules);
+    setBadge(0);
+  } else {
+    setBadge(0);
+  }
 }
 
 async function boot() {
   await SG.STORE.ensureDefaults();
+  await loadTracker();
   ensureAlarm();
   tick();
 }
