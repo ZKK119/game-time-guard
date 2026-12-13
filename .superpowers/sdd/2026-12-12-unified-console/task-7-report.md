@@ -32,3 +32,14 @@
 - 布局：`C:\tmp\sg-task7\run-dump.ps1`。
 - 浏览器桥接与后台：`C:\tmp\sg-task7\run-node-tests.ps1`。
 - 本任务仍是控制台布局骨架，不实现 Task8 菜单动作或填满概览数据卡片。
+
+## 审查修复：最小化还原与窗口所有者
+
+独立审查指出，初始 bounds 自检把 `MinimumSize` 赋给了 `ClientSize`，并未验证实际最小外框；从托盘再次打开已最小化的 Overview 也只 `Activate()`，未显式恢复窗口。
+
+- SelfTest 改为设置 `Form.Size = Form.MinimumSize`，再检查实际 Client bounds；也覆盖放大后返回最小外框。
+- `OverviewForm.RestoreForActivation()` 先显示隐藏窗口，再将 Minimized 还原为 Normal，最后 Activate。托盘重用 Overview 实例改调该方法。
+- 从 Overview 打开设置时将 Overview 设为 dialog owner；没有 Overview 时保持原无 owner `ShowDialog()`。口令验证和 OK/Cancel 保存条件未变。
+- SelfTest 新增两个最小化+隐藏恢复检查；Tab 焦点移动在执行按钮 callback 前单独断言，callback 次数和 Config 不变另行断言。
+
+复验前的真实 SelfTest 为 **100 passed, 3 failed**，失败分别暴露窗口还原与焦点断言耦合。实现后隔离编译 `CSC_EXIT=0`；隔离 SelfTest `SELFTEST_EXIT=0`，**104 passed, 0 failed**；bridge contract PASS，background 27/27，`git diff --check` 通过。复审报告对实际最小外框、Restore 行为与 owner 路径检查为 PASS。真实系统 DPI 仍未切换测试，继续仅声明 DPI 等效尺寸验证。

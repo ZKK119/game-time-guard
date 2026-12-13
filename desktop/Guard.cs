@@ -1974,6 +1974,14 @@ namespace SoftwareGuard
             _permissionValue.Text = snapshot.PermissionStatus;
             _statusValue.Text = snapshot.StatusText;
         }
+
+        /// 从托盘/导航重新打开时调用：最小化要先还原，隐藏要先显示，再激活。
+        public void RestoreForActivation()
+        {
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
     }
 
     public class GuardApp : ApplicationContext
@@ -3238,7 +3246,7 @@ namespace SoftwareGuard
             if (_overview != null && !_overview.IsDisposed)
             {
                 _overview.RefreshSnapshot(BuildOverviewSnapshot());
-                _overview.Activate();
+                _overview.RestoreForActivation();
                 return;
             }
             _overview = new OverviewForm(BuildOverviewSnapshot(), () => OpenSettings());
@@ -3257,7 +3265,10 @@ namespace SoftwareGuard
             if (!AskPassword("进入设置")) return;
             using (var f = new SettingsForm(_cfg, _dir, _auth))
             {
-                if (f.ShowDialog() == DialogResult.OK && f.Result != null)
+                var dialogResult = _overview != null && !_overview.IsDisposed && _overview.Visible
+                    ? f.ShowDialog(_overview)
+                    : f.ShowDialog();
+                if (dialogResult == DialogResult.OK && f.Result != null)
                 {
                     if (f.ResultAuth != null)
                     {
@@ -5359,27 +5370,59 @@ namespace SoftwareGuard
                                 });
                             };
                             Func<string, Button> button = name => region(name) as Button;
-                            f.ClientSize = f.MinimumSize;
-                            check("最小尺寸下侧栏/顶栏/内容/状态栏均在client bounds", inBounds());
+                            // MinimumSize 约束的是窗口外框（Size），不是 ClientSize；
+                            // 只有把 Size 收到 MinimumSize 才能真正验证最小外框下的布局。
+                            f.Show();
+                            Application.DoEvents();
+                            f.Size = f.MinimumSize;
+                            Application.DoEvents();
+                            check("最小外框尺寸实际应用且区域均在client bounds", f.Size == f.MinimumSize && inBounds());
                             var navButton = button("OverviewNavigationButton");
                             var settingsButton = button("SettingsNavigationButton");
                             var scroll = region("ScrollContent") as Panel;
                             check("概览与设置入口可通过Tab键访问且内容区可滚动", navButton != null && settingsButton != null
                                 && navButton.TabStop && settingsButton.TabStop && scroll != null && scroll.AutoScroll
                                 && f.AutoScaleMode == AutoScaleMode.Dpi);
-                            f.ClientSize = new Size(Math.Max(1280, f.MinimumSize.Width), Math.Max(900, f.MinimumSize.Height));
-                            check("150% DPI等效加大尺寸下各区域仍在client bounds", inBounds());
-                            f.ClientSize = new Size(1080, 720);
-                            check("resize后各区域仍在client bounds", inBounds());
-                            f.Show();
+                            f.Size = new Size(Math.Max(1280, f.MinimumSize.Width), Math.Max(900, f.MinimumSize.Height));
                             Application.DoEvents();
+                            check("150% DPI等效加大尺寸下各区域仍在client bounds", inBounds());
+                            f.Size = f.MinimumSize;
+                            Application.DoEvents();
+                            check("resize后各区域仍在client bounds", inBounds());
+                            f.WindowState = FormWindowState.Minimized;
+                            f.Hide();
+                            Application.DoEvents();
+                            var restoreForActivation = overviewType.GetMethod("RestoreForActivation", Type.EmptyTypes);
+                            if (restoreForActivation != null) restoreForActivation.Invoke(f, null);
+                            Application.DoEvents();
+                            check("概览最小化且隐藏后恢复为Normal并可见",
+                                restoreForActivation != null && f.WindowState == FormWindowState.Normal && f.Visible);
+                            // 独立窗体验证 RestoreForActivation：最小化 + 隐藏后必须回到 Normal 且可见
+                            using (var restoreForm = (Form)formCtor.Invoke(new object[] { snapshotObject, (Action)delegate { } }))
+                            {
+                                var restoreMethod = overviewType.GetMethod("RestoreForActivation", Type.EmptyTypes);
+                                restoreForm.Show();
+                                Application.DoEvents();
+                                restoreForm.WindowState = FormWindowState.Minimized;
+                                Application.DoEvents();
+                                var minimized = restoreForm.WindowState == FormWindowState.Minimized;
+                                restoreForm.Hide();
+                                Application.DoEvents();
+                                var hidden = !restoreForm.Visible;
+                                if (restoreMethod != null) restoreMethod.Invoke(restoreForm, null);
+                                Application.DoEvents();
+                                check("独立概览窗体最小化并隐藏后 RestoreForActivation 恢复Normal且可见",
+                                    minimized && hidden && restoreMethod != null
+                                    && restoreForm.WindowState == FormWindowState.Normal && restoreForm.Visible);
+                            }
                             var tabMoved = navButton != null && settingsButton != null && navButton.Focus()
                                 && f.SelectNextControl(navButton, true, true, true, true);
                             Application.DoEvents();
+                            var tabFocusCorrect = tabMoved && settingsButton != null && settingsButton.Focused;
+                            check("Tab键从概览导航移动到设置入口", tabFocusCorrect);
                             if (settingsButton != null) settingsButton.PerformClick();
-                            check("Tab导航到设置入口并仅触发一次回调，Config未变化（调用=" + settingsCalls + ")",
-                                tabMoved && settingsButton != null && settingsButton.Focused && settingsCalls == 1
-                                && json.Serialize(isolatedConfig) == configBefore);
+                            check("设置回调恰触发一次且导航不修改Config（调用=" + settingsCalls + ")",
+                                settingsButton != null && settingsCalls == 1 && json.Serialize(isolatedConfig) == configBefore);
                         }
                     }
                 }
