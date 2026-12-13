@@ -594,6 +594,16 @@ namespace SoftwareGuard
             return normalAllowed ? AccessDecision.AllowedBySchedule : AccessDecision.BlockedBySchedule;
         }
 
+        public static bool ShouldResetViolationState(bool fullEnforcement)
+        {
+            return fullEnforcement;
+        }
+
+        public static bool ShouldUseSubsetEnforcement(bool emergencyLocked, int immediateTargetCount)
+        {
+            return emergencyLocked && immediateTargetCount > 0;
+        }
+
         public static bool ShouldImmediatelyEnforce(bool emergencyLocked, DateTime emergencyLockSinceUtc,
             DateTime? processStartUtc)
         {
@@ -2493,11 +2503,22 @@ namespace SoftwareGuard
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
             var immediateTargets = AccessPolicy.SelectImmediateTargets(processSnapshot, _cfg.EmergencyLocked,
                 ConfigUtc.Parse(_cfg.EmergencyLockSinceUtc));
+            var useSubsetEnforcement = AccessPolicy.ShouldUseSubsetEnforcement(_cfg.EmergencyLocked, immediateTargets.Count);
+            IEnumerable<ProcessAccounting.TargetProcess> graceTargets = processSnapshot;
             if (immediateTargets.Count > 0)
             {
                 AppendLog("紧急锁定：检测到锁定后启动或身份未知的目标程序，立即执行限制");
                 Enforce(immediateTargets);
-                return;
+                var deferredTargets = processSnapshot.Where(target => !immediateTargets.Any(immediate =>
+                    immediate.ProcessId == target.ProcessId && immediate.StartTimeUtcTicks == target.StartTimeUtcTicks)).ToList();
+                if (deferredTargets.Count == 0)
+                {
+                    _violationSince = DateTime.MinValue;
+                    _alertLogged = false;
+                    HideAlert();
+                    return;
+                }
+                graceTargets = deferredTargets;
             }
             var foregroundTarget = isPlaying;
             var visibleTarget = processSnapshot.Any(p => p.HasVisibleWindow);
@@ -2547,12 +2568,16 @@ namespace SoftwareGuard
 
             // 关键：违规计时只看"目标进程是否还在运行"，不看它是否在前台。
             // 否则提示框弹出、防作弊覆盖层、Alt-Tab 都会把倒计时清零，永远到不了执行点。
-            if (!allowed && HasRunningTarget(targets, folders))
+            if (!allowed && graceTargets.Any())
             {
                 if (_violationSince == DateTime.MinValue) _violationSince = now;
                 var late = (now - _violationSince).TotalSeconds;
                 ShowAlert(reason, late);
-                if (late >= _cfg.WarnSeconds + _cfg.GraceSeconds) Enforce();
+                if (late >= _cfg.WarnSeconds + _cfg.GraceSeconds)
+                {
+                    if (useSubsetEnforcement) Enforce(graceTargets);
+                    else Enforce();
+                }
             }
             else if (!allowed)
             {
@@ -2922,8 +2947,12 @@ namespace SoftwareGuard
             if (done.Count > 0) line += "：" + string.Join("、", done.ToArray());
             if (failed.Count > 0) line += "；失败 " + failed.Count + " 个：" + string.Join("、", failed.ToArray());
             AppendLog("执行限制：" + line);
-            _violationSince = DateTime.MinValue;
-            HideAlert();
+            if (AccessPolicy.ShouldResetViolationState(onlyTargets == null))
+            {
+                _violationSince = DateTime.MinValue;
+                _alertLogged = false;
+                HideAlert();
+            }
         }
 
         // ---------- 菜单 ----------
@@ -4481,11 +4510,27 @@ namespace SoftwareGuard
             var newTargetProcess = new ProcessAccounting.TargetProcess { ProcessId = 72, Name = "new.exe", StartTimeUtcTicks = epoch.AddTicks(1).Ticks, SessionId = "process:72:" + epoch.AddTicks(1).Ticks.ToString(CultureInfo.InvariantCulture) };
             var unknownTargetProcess = new ProcessAccounting.TargetProcess { ProcessId = 73, Name = "unknown.exe", StartTimeUtcTicks = 0, SessionId = null };
             var selectedImmediate = selectImmediateMethod == null ? null :
-                selectImmediateMethod.Invoke(null, new object[] { new[] { oldTargetProcess, newTargetProcess, unknownTargetProcess }, true, (DateTime?)epoch });
+                selectImmediateMethod.Invoke(null, new object[] { new[] { oldTargetProcess, newTargetProcess }, true, (DateTime?)epoch });
             var selectedPids = selectedImmediate as IEnumerable<ProcessAccounting.TargetProcess>;
             var selectedPidList = selectedPids == null ? new List<int>() : selectedPids.Select(p => p.ProcessId).ToList();
-            check("紧急锁定目标隔离：锁定前进程只走宽限，锁定后及身份未知仅立即选择",
-                  selectImmediateMethod != null && selectedPidList.SequenceEqual(new[] { 72, 73 }));
+            check("紧急锁定目标隔离：旧进程 StartTime 等于锁定时间、新进程晚于锁定时间时只立即选择新进程",
+                  selectImmediateMethod != null && selectedPidList.SequenceEqual(new[] { 72 }));
+            var shouldResetMethod = policyType == null ? null : policyType.GetMethod("ShouldResetViolationState");
+            var subsetKeepsViolation = shouldResetMethod != null && !(bool)shouldResetMethod.Invoke(null, new object[] { false });
+            var fullResetsViolation = shouldResetMethod != null && (bool)shouldResetMethod.Invoke(null, new object[] { true });
+            check("紧急锁定处置状态矩阵：subset Enforce 保留全局违规/Alert 状态，full Enforce 重置",
+                  subsetKeepsViolation && fullResetsViolation);
+            var subsetDispatchMethod = policyType == null ? null : policyType.GetMethod("ShouldUseSubsetEnforcement");
+            var normalDispatch = subsetDispatchMethod != null && !(bool)subsetDispatchMethod.Invoke(null, new object[] { false, 0 });
+            var mixedLockDispatch = subsetDispatchMethod != null && (bool)subsetDispatchMethod.Invoke(null, new object[] { true, 1 });
+            var oldTargetsOnlyDispatch = subsetDispatchMethod != null && !(bool)subsetDispatchMethod.Invoke(null, new object[] { true, 0 });
+            check("紧急锁定分流：仅混有新目标时旧目标用 subset，其余宽限结束走 full reset",
+                  normalDispatch && mixedLockDispatch && oldTargetsOnlyDispatch);
+            var selectedWithUnknown = selectImmediateMethod == null ? null :
+                selectImmediateMethod.Invoke(null, new object[] { new[] { oldTargetProcess, newTargetProcess, unknownTargetProcess }, true, (DateTime?)epoch });
+            var unknownPids = selectedWithUnknown as IEnumerable<ProcessAccounting.TargetProcess>;
+            check("紧急锁定身份未知目标仍立即选择",
+                  selectImmediateMethod != null && unknownPids != null && unknownPids.Select(p => p.ProcessId).SequenceEqual(new[] { 72, 73 }));
             var configJson = new JavaScriptSerializer();
             var persistentConfig = Config.CreateDefault();
             var allowProperty = typeof(Config).GetProperty("TemporaryAllowUntilUtc");

@@ -84,6 +84,7 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(policy.json.mode, "weekly", "policy mode should reflect desktop config");
     assert.strictEqual(policy.json.quotaMinutes, 300, "weekly quota should be reported in minutes/week");
     assert.strictEqual(policy.json.emergencyLocked, true, "policy must reflect the test config's emergency lock state");
+    assert.strictEqual(policy.json.temporaryAllowUntilUtc, null, "bridge policy must retain the explicit no-temporary-allow state");
     assert.strictEqual(sharedClient.validateSnapshot(policy.json).ok, true, "desktop policy must satisfy shared client validator");
     for (const value of Object.values(policy.json.windows)) {
       assert.ok(value === null || (Object.keys(value).length === 2 && "start" in value && "end" in value), "window must be null or strict {start,end}");
