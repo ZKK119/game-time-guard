@@ -27,7 +27,7 @@
 
 - `DiagnosticRateLimiter` 以 PID、进程名、失败类别及可读 StartTime 生命周期组成 key；每个 key 60 秒最多产生一条用户日志。
 - 限频状态 10 分钟清理，硬上限 1024 条，达到上限淘汰最旧 key；状态读写使用锁保护。
-- 进程退出竞态或 HasExited 状态未知只进 Trace，不调用用户可见日志回调。
+- 扫描状态查询区分 `Running`、`Exited`、`Unknown`；只有 Running 进入用户可见限频日志。Exited/Unknown 仅 Trace，不触发用户可见回调；SelfTest 覆盖 `HasExited` 查询抛错的 Unknown 分支。
 - SelfTest 覆盖同 key t0/t+10/t+61、不同 key、过期清理、1024 上限、退出和未知退出状态。
 
 对于 StartTime 本身无法读取的进程，操作系统未提供可用的生命周期标识；此时限频 best-effort 使用 PID/name/failure key，PID 恰好被复用时新进程可能与旧 key 共享最多 60 秒节流窗口。该限制不影响计时归属：身份不可读仍不生成可计时 snapshot；紧急锁定路径对未知 StartTime 保守处理。
@@ -39,6 +39,8 @@
 - `node tests/bridge-contract.test.js`：PASS（真实 BridgeServer contract）。
 - `node tests/background.test.js`：27/27 passed。
 - `git diff --check`：通过。
+
+独立定向复审（`review-8f241dd..7293023.diff`）：未知/退出状态仅 Trace、Running 经过 rate limiter、SelfTest 转换和回调边界均 ADDRESSED；无新增 Important/Critical，结果 PASS。
 - 子进程集成、PID精确前台选择、多个目标重叠归因、保存失败事务、自检诊断限频均在 SelfTest 中断言。
 
 ## 已知边界
