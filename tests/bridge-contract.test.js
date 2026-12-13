@@ -106,6 +106,8 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(first.json.ok, true);
     const afterInterval = await request(port, "GET", "/sg/v2/policy");
     assert.strictEqual(afterInterval.json.usedMs, policy.json.usedMs + 10000, "interval callback must commit to isolated UsagePersistence");
+    const persistedUsage = JSON.parse(fs.readFileSync(usagePath, "utf8"));
+    assert.ok(persistedUsage.Sessions.some((session) => session.Target === "example.test"), "V2 target must be persisted on a Usage session");
     const replay = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(event));
     assert.strictEqual(replay.status, 200);
     assert.deepStrictEqual(replay.json, first.json, "same event ID must return its original confirmation");
@@ -131,12 +133,30 @@ async function request(port, method, route, body, token = TOKEN, headers = {}) {
     assert.strictEqual(oversizedHeaderResponse, "", "oversized request headers must be closed without response");
     const preflight = await request(port, "OPTIONS", "/sg/v2/intervals", undefined, null, { origin: "chrome-extension://test", "access-control-request-method": "POST" });
     assert.strictEqual(preflight.status, 204);
+    assert.strictEqual(preflight.headers.get("content-length"), "0", "204 response must advertise no body");
     assert.ok(preflight.headers.get("access-control-allow-origin"));
+    const usedBeforePersistenceFailure = afterInterval.json.usedMs;
+    fs.writeFileSync(`${usagePath}.fail-next-save`, "once");
+    const failedEvent = { ...event, eventId: "contract-event-fail-save", sessionId: "contract-session-fail-save" };
+    const persistenceFailure = await request(port, "POST", "/sg/v2/intervals", JSON.stringify(failedEvent));
+    assert.ok(persistenceFailure.status < 200 || persistenceFailure.status >= 300, "persistence failure must not be acknowledged as success");
+    assert.strictEqual(persistenceFailure.json.error, "persistence-failed");
+    assert.strictEqual((await request(port, "GET", "/sg/v2/policy")).json.usedMs, usedBeforePersistenceFailure, "failed persistence must not increase usedMs");
     assert.strictEqual((await request(port, "OPTIONS", "/sg/v2/unknown", undefined, null)).status, 404, "OPTIONS must only allow supported paths");
     assert.strictEqual((await request(port, "OPTIONS", "/sg/v2/policy", undefined, null, { "access-control-request-method": "POST" })).status, 404, "OPTIONS must reject unsupported method/path combinations");
     assert.strictEqual((await request(port, "GET", "/sg/status")).status, 200);
     assert.strictEqual((await request(port, "GET", "/sg/ping")).status, 200);
     assert.strictEqual((await request(port, "POST", "/sg/add", JSON.stringify({ ms: 1000, source: "legacy-test" }))).status, 200);
+    const legacyUsed = (await request(port, "GET", "/sg/v2/policy")).json.usedMs;
+    const oversizedLegacy = Buffer.alloc(65537, 0x20);
+    const oversizedLegacyResponse = await rawRequest(port,
+      `POST /sg/add HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Type: application/json\r\nContent-Length: ${oversizedLegacy.length}\r\nConnection: close\r\n\r\n` + oversizedLegacy.toString("latin1"));
+    assert.match(oversizedLegacyResponse, /400 Bad Request/, "oversized legacy body must be rejected");
+    const missingLegacyLength = await rawRequest(port, `POST /sg/add HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nConnection: close\r\n\r\n{}`);
+    assert.match(missingLegacyLength, /400 Bad Request/, "legacy request without Content-Length must be rejected");
+    const incompleteLegacy = await rawRequest(port, `POST /sg/add HTTP/1.1\r\nHost: 127.0.0.1\r\nX-SG-Token: ${TOKEN}\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{}`);
+    assert.match(incompleteLegacy, /400 Bad Request/, "incomplete legacy request must be rejected");
+    assert.strictEqual((await request(port, "GET", "/sg/v2/policy")).json.usedMs, legacyUsed, "invalid legacy requests must not call add callback");
     assert.strictEqual((await request(port, "GET", "/sg/v2/policy", undefined, null)).status, 401);
     console.log("PASS bridge contract: real BridgeServer HTTP endpoints");
   } finally {

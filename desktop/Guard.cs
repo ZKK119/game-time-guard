@@ -386,6 +386,8 @@ namespace SoftwareGuard
         public string EndUtc { get; set; }
         public string LocalDate { get; set; }
         public double Milliseconds { get; set; }
+        public string Source { get; set; }
+        public string Target { get; set; }
 
         public UsageSession()
         {
@@ -393,6 +395,8 @@ namespace SoftwareGuard
             StartUtc = "";
             EndUtc = "";
             LocalDate = "";
+            Source = "";
+            Target = "";
         }
     }
 
@@ -514,16 +518,22 @@ namespace SoftwareGuard
         public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
             DateTime startUtc, DateTime endUtc, string source, TimeZoneInfo zone, Action<string> log, string payloadFingerprint)
         {
+            return AddEventAndSave(path, current, eventId, startUtc, endUtc, source, "", zone, log, payloadFingerprint);
+        }
+
+        public static AddEventResult AddEventAndSave(string path, Usage current, string eventId,
+            DateTime startUtc, DateTime endUtc, string source, string target, TimeZoneInfo zone, Action<string> log, string payloadFingerprint)
+        {
             if (current == null) throw new ArgumentNullException("current");
             double ignored;
             string previousFingerprint;
-            if (current.EventPayloads == null) current.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             if (current.EventIds.TryGetValue(eventId, out ignored) && payloadFingerprint != null &&
-                (!current.EventPayloads.TryGetValue(eventId, out previousFingerprint) ||
+                (current.EventPayloads == null || !current.EventPayloads.TryGetValue(eventId, out previousFingerprint) ||
                  !string.Equals(previousFingerprint, payloadFingerprint, StringComparison.Ordinal)))
                 throw new InvalidOperationException("eventId payload conflict");
             var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
-            var acknowledged = AddEvent(candidate, eventId, startUtc, endUtc, source, zone);
+            if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
+            var acknowledged = AddEvent(candidate, eventId, startUtc, endUtc, source, target, zone);
             if (payloadFingerprint != null) candidate.EventPayloads[eventId] = payloadFingerprint;
             RebuildDailySummary(candidate);
             Save(path, candidate, log);
@@ -532,6 +542,12 @@ namespace SoftwareGuard
 
         public static double AddEvent(Usage usage, string eventId, DateTime startUtc, DateTime endUtc,
                                       string source, TimeZoneInfo zone)
+        {
+            return AddEvent(usage, eventId, startUtc, endUtc, source, "", zone);
+        }
+
+        public static double AddEvent(Usage usage, string eventId, DateTime startUtc, DateTime endUtc,
+                                      string source, string target, TimeZoneInfo zone)
         {
             if (usage == null) throw new ArgumentNullException("usage");
             if (string.IsNullOrWhiteSpace(eventId)) throw new ArgumentException("eventId is required.");
@@ -559,16 +575,17 @@ namespace SoftwareGuard
                 usage.Sessions.Add(new UsageSession {
                     EventId = eventId, StartUtc = cursor.ToString("o", CultureInfo.InvariantCulture),
                     EndUtc = segmentEnd.ToString("o", CultureInfo.InvariantCulture),
-                    LocalDate = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Milliseconds = millis
+                    LocalDate = day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), Milliseconds = millis,
+                    Source = source ?? "", Target = target ?? ""
                 });
                 cursor = segmentEnd;
             }
             confirmation = (endUtc - startUtc).TotalMilliseconds;
             usage.EventIds[eventId] = confirmation;
             RebuildDailySummary(usage);
-            var target = string.IsNullOrEmpty(source) ? "(unknown)" : source;
-            if (!usage.ByTarget.ContainsKey(target)) usage.ByTarget[target] = 0;
-            usage.ByTarget[target] += confirmation;
+            var targetKey = string.IsNullOrEmpty(source) ? "(unknown)" : source;
+            if (!usage.ByTarget.ContainsKey(targetKey)) usage.ByTarget[targetKey] = 0;
+            usage.ByTarget[targetKey] += confirmation;
             return confirmation;
         }
 
@@ -660,6 +677,7 @@ namespace SoftwareGuard
             {
                 DateTime start, end;
                 if (session == null || string.IsNullOrEmpty(session.EventId) || !usage.EventIds.ContainsKey(session.EventId) ||
+                    session.Source == null || session.Source.Length > 128 || session.Target == null || session.Target.Length > 253 ||
                     !DateUtil.IsValid(session.LocalDate) ||
                     !DateTime.TryParse(session.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out start) || start.Kind != DateTimeKind.Utc ||
                     !DateTime.TryParse(session.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out end) || end.Kind != DateTimeKind.Utc ||
@@ -1107,43 +1125,22 @@ namespace SoftwareGuard
 
             if (method == "POST" && path == "/sg/add")
             {
-                var len = 0;
-                if (headers.ContainsKey("Content-Length")) int.TryParse(headers["Content-Length"], out len);
-                var body = new byte[0];
-                if (len > 0)
-                {
-                    body = new byte[len];
-                    var read = 0;
-                    var all = buf.ToArray();
-                    var already = all.Length - headerEnd - 4;
-                    if (already > 0)
-                    {
-                        var take = Math.Min(already, len);
-                        Array.Copy(all, headerEnd + 4, body, 0, take);
-                        read = take;
-                    }
-                    while (read < len)
-                    {
-                        var n = stream.Read(body, read, len - read);
-                        if (n <= 0) break;
-                        read += n;
-                    }
-                }
-                var text = Encoding.UTF8.GetString(body);
-                var ms = 0.0;
-                var source = "web";
                 try
                 {
-                    var dict = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
-                    if (dict != null)
-                    {
-                        if (dict.ContainsKey("ms")) ms = Convert.ToDouble(dict["ms"]);
-                        if (dict.ContainsKey("source")) source = Convert.ToString(dict["source"]);
-                    }
+                    var body = ReadBody(stream, buf, headerEnd, headers);
+                    var text = new UTF8Encoding(false, true).GetString(body);
+                    var dict = new JavaScriptSerializer { MaxJsonLength = 65536 }
+                        .Deserialize<Dictionary<string, object>>(text);
+                    if (dict == null || !dict.ContainsKey("ms")) throw new InvalidOperationException("invalid legacy add body");
+                    var ms = Convert.ToDouble(dict["ms"]);
+                    var source = dict.ContainsKey("source") ? Convert.ToString(dict["source"]) : "web";
+                    var json = new JavaScriptSerializer().Serialize(_add(ms, source));
+                    Respond(stream, 200, json, "");
                 }
-                catch { }
-                var json = new JavaScriptSerializer().Serialize(_add(ms, source));
-                Respond(stream, 200, json, "");
+                catch
+                {
+                    Respond(stream, 400, "{\"ok\":false,\"error\":\"invalid-request\"}", "");
+                }
                 return;
             }
 
@@ -1229,11 +1226,11 @@ namespace SoftwareGuard
 
         private static void Respond(Stream stream, int code, string json, string extra)
         {
-            var body = Encoding.UTF8.GetBytes(json ?? "{}");
+            var body = code == 204 ? new byte[0] : Encoding.UTF8.GetBytes(json ?? "{}");
             var reason = code == 200 ? "OK" : code == 204 ? "No Content" : code == 400 ? "Bad Request" : code == 401 ? "Unauthorized" : code == 409 ? "Conflict" : "Not Found";
             var head = "HTTP/1.1 " + code + " " + reason + "\r\n"
                      + "Content-Type: application/json; charset=utf-8\r\n"
-                     + "Content-Length: " + body.Length + "\r\n"
+                     + "Content-Length: " + (code == 204 ? 0 : body.Length) + "\r\n"
                      + "Access-Control-Allow-Origin: *\r\n"
                      + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                      + "Access-Control-Allow-Headers: content-type, x-sg-token\r\n"
@@ -2133,7 +2130,7 @@ namespace SoftwareGuard
             UsagePersistence.AddEventResult committed = null;
             var action = new SendOrPostCallback(o => {
                 committed = UsagePersistence.AddEventAndSave(_usagePath, _usage, eventId, start, end,
-                    (string)interval["source"], TimeZoneInfo.Local, AppendLog, fingerprint);
+                    (string)interval["source"], (string)interval["target"], TimeZoneInfo.Local, AppendLog, fingerprint);
                 _usage = committed.Usage;
             });
             if (_sync == null) throw new InvalidOperationException("UI synchronization context is unavailable.");

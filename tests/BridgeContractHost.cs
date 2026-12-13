@@ -42,13 +42,24 @@ internal static class BridgeContractHost
     {
         var start = DateTime.Parse((string)interval["startUtc"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
         var end = DateTime.Parse((string)interval["endUtc"], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
-        var result = UsagePersistence.AddEventAndSave(usagePath, usage, (string)interval["eventId"], start, end,
-            (string)interval["source"], TimeZoneInfo.Utc, null, BridgeServer.IntervalFingerprint(interval));
-        usage = result.Usage;
-        return new Dictionary<string, object> {
-            { "ok", true }, { "eventId", interval["eventId"] },
-            { "sessionId", interval["sessionId"] }, { "added", result.AcknowledgedMilliseconds }
-        };
+        var oldReplace = UsagePersistence.ReplaceFile;
+        var failMarker = usagePath + ".fail-next-save";
+        var injectFailure = System.IO.File.Exists(failMarker);
+        if (injectFailure) System.IO.File.Delete(failMarker);
+        try
+        {
+            if (injectFailure)
+                UsagePersistence.ReplaceFile = delegate(string sourcePath, string destinationPath)
+                { throw new System.IO.IOException("injected bridge persistence failure"); };
+            var result = UsagePersistence.AddEventAndSave(usagePath, usage, (string)interval["eventId"], start, end,
+                (string)interval["source"], (string)interval["target"], TimeZoneInfo.Utc, null, BridgeServer.IntervalFingerprint(interval));
+            usage = result.Usage;
+            return new Dictionary<string, object> {
+                { "ok", true }, { "eventId", interval["eventId"] },
+                { "sessionId", interval["sessionId"] }, { "added", result.AcknowledgedMilliseconds }
+            };
+        }
+        finally { UsagePersistence.ReplaceFile = oldReplace; }
     }
 
     private static void Main(string[] args)
