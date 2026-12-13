@@ -141,6 +141,38 @@ namespace SoftwareGuard
                    startTimeUtcTicks.ToString(CultureInfo.InvariantCulture);
         }
 
+        public static TargetProcess SelectForegroundTarget(IEnumerable<TargetProcess> targets, int foregroundProcessId)
+        {
+            if (targets == null || foregroundProcessId <= 0) return null;
+            return targets.FirstOrDefault(target => target.ProcessId == foregroundProcessId);
+        }
+
+        internal static bool TryCreateTargetSnapshot(int processId, string processName, Func<long> readStartTimeUtcTicks,
+            Func<bool> readVisibleWindow, Action<string> diagnose, out TargetProcess snapshot)
+        {
+            snapshot = null;
+            long startTicks;
+            try { startTicks = readStartTimeUtcTicks(); }
+            catch (Exception ex)
+            {
+                try { if (diagnose != null) diagnose("目标进程身份读取失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
+                return false;
+            }
+            snapshot = new TargetProcess {
+                ProcessId = processId,
+                Name = processName,
+                StartTimeUtcTicks = startTicks,
+                SessionId = SessionId(processId, startTicks),
+                HasVisibleWindow = false
+            };
+            try { snapshot.HasVisibleWindow = readVisibleWindow(); }
+            catch (Exception ex)
+            {
+                try { if (diagnose != null) diagnose("目标进程窗口状态读取失败，visible 按不可见处理：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
+            }
+            return true;
+        }
+
         public static bool ShouldCount(string timerMode, bool foregroundTarget, bool anyTarget, bool visibleTarget)
         {
             if (timerMode == "running") return anyTarget;
@@ -189,48 +221,56 @@ namespace SoftwareGuard
             if (folders == null) throw new ArgumentNullException("folders");
             foreach (var process in Process.GetProcesses())
             {
+                var processId = 0;
+                var processName = "";
+                var isTarget = false;
                 try
                 {
                     using (process)
                     {
-                        var processName = process.ProcessName.ToLowerInvariant() + ".exe";
+                        processId = process.Id;
+                        try { processName = process.ProcessName.ToLowerInvariant() + ".exe"; }
+                        catch { Trace.WriteLine("Process exited or became inaccessible before name query; skip snapshot."); continue; }
                         var path = "";
                         if (folders.Count > 0)
                         {
-                            if (processPaths != null) processPaths.TryGetValue(process.Id, out path);
+                            if (processPaths != null) processPaths.TryGetValue(processId, out path);
                             else
                             {
                                 try { if (process.MainModule != null) path = process.MainModule.FileName ?? ""; }
                                 catch { }
                             }
                         }
-                        var matched = names.Contains(processName);
-                        if (!matched && path.Length > 0)
+                        isTarget = names.Contains(processName);
+                        if (!isTarget && !string.IsNullOrEmpty(path))
                         {
                             var lowerPath = path.ToLowerInvariant();
-                            matched = folders.Any(folder => lowerPath.StartsWith(folder, StringComparison.Ordinal));
+                            isTarget = folders.Any(folder => lowerPath.StartsWith(folder, StringComparison.Ordinal));
                         }
-                        if (!matched) continue;
-                        long startTicks;
-                        try { startTicks = process.StartTime.ToUniversalTime().Ticks; }
-                        catch (Exception ex)
-                        {
-                            try { if (diagnose != null) diagnose("目标进程身份不可读，本 tick 跳过计时：" + processName + " PID=" + process.Id + " " + ex.GetType().Name); } catch { }
-                            continue;
-                        }
-                        var snapshot = new TargetProcess {
-                            ProcessId = process.Id,
-                            Name = processName,
-                            StartTimeUtcTicks = startTicks,
-                            SessionId = SessionId(process.Id, startTicks),
-                            HasVisibleWindow = false
+                        if (!isTarget) continue;
+                        TargetProcess snapshot;
+                        Action<string> report = message => {
+                            var exited = false;
+                            try { exited = process.HasExited; } catch { }
+                            if (exited) Trace.WriteLine(message);
+                            else try { if (diagnose != null) diagnose(message); } catch { }
                         };
-                        foreach (var window in Native.WindowsOf(process.Id))
-                            if (!Native.IsIconic(window)) { snapshot.HasVisibleWindow = true; break; }
-                        result.Add(snapshot);
+                        var captured = TryCreateTargetSnapshot(processId, processName,
+                            () => process.StartTime.ToUniversalTime().Ticks,
+                            () => Native.WindowsOf(processId, error => { throw error; }).Any(window => !Native.IsIconic(window)), report, out snapshot);
+                        if (captured) result.Add(snapshot);
                     }
                 }
-                catch { /* 无法可靠读取进程 identity 时本 tick 不计该进程，避免 PID 复用误归因。 */ }
+                catch (Exception ex)
+                {
+                    var exited = false;
+                    try { exited = process.HasExited; } catch { }
+                    if (exited) Trace.WriteLine("Target process exited during scan; skip snapshot.");
+                    else if (isTarget)
+                    {
+                        try { if (diagnose != null) diagnose("目标进程快照扫描失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
+                    }
+                }
             }
             return result;
         }
@@ -493,6 +533,8 @@ namespace SoftwareGuard
         public string Date { get; set; }
         public double UsedMs { get; set; }
         public Dictionary<string, double> ByTarget { get; set; }
+        public Dictionary<string, double> LegacyByTarget { get; set; }
+        public int ByTargetAttributionVersion { get; set; }
         public Dictionary<string, double> History { get; set; }   // 本地日期 → 当天已用毫秒（用于周额度）
 
         public Usage()
@@ -507,6 +549,8 @@ namespace SoftwareGuard
             DailySummary = new Dictionary<string, double>();
             Date = "";
             ByTarget = new Dictionary<string, double>();
+            LegacyByTarget = new Dictionary<string, double>();
+            ByTargetAttributionVersion = 0;
             History = new Dictionary<string, double>();
         }
     }
@@ -576,7 +620,7 @@ namespace SoftwareGuard
                     var migrated = NewUsage(localNow, utcNow);
                     migrated.Date = usage.Date;
                     migrated.UsedMs = usage.UsedMs;
-                    migrated.ByTarget = usage.ByTarget ?? new Dictionary<string, double>();
+                    migrated.LegacyByTarget = usage.ByTarget ?? new Dictionary<string, double>();
                     migrated.History = usage.History ?? new Dictionary<string, double>();
                     foreach (var pair in migrated.History) migrated.LegacyAdjustments[pair.Key] = pair.Value;
                     migrated.LegacyAdjustments[migrated.Date] = migrated.UsedMs;
@@ -603,6 +647,7 @@ namespace SoftwareGuard
             usage.Date = localNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             usage.MigrationCutoverUtc = utcNow.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
             usage.MigrationComplete = true;
+            usage.ByTargetAttributionVersion = 1;
             return usage;
         }
 
@@ -750,9 +795,6 @@ namespace SoftwareGuard
             confirmation = (endUtc - startUtc).TotalMilliseconds;
             usage.EventIds[eventId] = confirmation;
             RebuildDailySummary(usage);
-            var targetKey = string.IsNullOrEmpty(source) ? "(unknown)" : source;
-            if (!usage.ByTarget.ContainsKey(targetKey)) usage.ByTarget[targetKey] = 0;
-            usage.ByTarget[targetKey] += confirmation;
             return confirmation;
         }
 
@@ -786,6 +828,12 @@ namespace SoftwareGuard
             return boundaryUtc;
         }
 
+        public static string AttributionKey(string source, string target)
+        {
+            return (string.IsNullOrEmpty(source) ? "(unknown)" : source) + " -> " +
+                   (string.IsNullOrEmpty(target) ? "(unknown)" : target);
+        }
+
         public static void RebuildDailySummary(Usage usage)
         {
             var rebuilt = new Dictionary<string, double>();
@@ -806,6 +854,43 @@ namespace SoftwareGuard
             var currentSessions = rebuilt.ContainsKey(usage.Date) ? rebuilt[usage.Date] : 0;
             usage.UsedMs = currentAdjustment + currentSessions;
             usage.DailySummary = rebuilt;
+            EnsureByTargetAttributionVersion(usage);
+            RebuildByTargetAttribution(usage);
+        }
+
+        private static void EnsureByTargetAttributionVersion(Usage usage)
+        {
+            if (usage.ByTargetAttributionVersion >= 1) return;
+            var oldByTarget = usage.ByTarget ?? new Dictionary<string, double>();
+            var sessionMillisecondsBySource = usage.Sessions.GroupBy(s => string.IsNullOrEmpty(s.Source) ? "(unknown)" : s.Source)
+                .ToDictionary(g => g.Key, g => g.Sum(s => s.Milliseconds), StringComparer.Ordinal);
+            var legacy = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var pair in oldByTarget)
+            {
+                double sessionMs;
+                sessionMillisecondsBySource.TryGetValue(pair.Key, out sessionMs);
+                var residual = Math.Max(0, pair.Value - sessionMs);
+                if (residual > 0) legacy[pair.Key] = residual;
+            }
+            usage.LegacyByTarget = legacy;
+            usage.ByTarget = new Dictionary<string, double>(StringComparer.Ordinal);
+            usage.ByTargetAttributionVersion = 1;
+        }
+
+        private static void RebuildByTargetAttribution(Usage usage)
+        {
+            var byTarget = new Dictionary<string, double>(usage.LegacyByTarget ?? new Dictionary<string, double>(), StringComparer.Ordinal);
+            var attributionGroups = usage.Sessions.GroupBy(s => new { s.Source, s.Target, s.LocalDate });
+            foreach (var group in attributionGroups)
+            {
+                var intervals = group.Select(s => new UtcInterval(
+                    DateTime.Parse(s.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime(),
+                    DateTime.Parse(s.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()));
+                var key = AttributionKey(group.Key.Source, group.Key.Target);
+                if (!byTarget.ContainsKey(key)) byTarget[key] = 0;
+                byTarget[key] += IntervalLedger.UnionMilliseconds(intervals);
+            }
+            usage.ByTarget = byTarget;
         }
 
         private static void ValidateLegacy(Usage usage)
@@ -835,7 +920,10 @@ namespace SoftwareGuard
             if (usage.EventPayloads == null) usage.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             if (usage.DailySummary == null) usage.DailySummary = new Dictionary<string, double>();
             if (usage.History == null) usage.History = new Dictionary<string, double>();
+            if (usage.LegacyByTarget == null) usage.LegacyByTarget = new Dictionary<string, double>();
             if (usage.ByTarget == null) usage.ByTarget = new Dictionary<string, double>();
+            foreach (var pair in usage.LegacyByTarget)
+                if (!ValidAmount(pair.Value)) throw new InvalidDataException("Invalid LegacyByTarget entry.");
             foreach (var pair in usage.LegacyAdjustments)
                 if (!DateUtil.IsValid(pair.Key) || !ValidAmount(pair.Value)) throw new InvalidDataException("Invalid LegacyAdjustments entry.");
             foreach (var pair in usage.EventIds)
@@ -852,6 +940,9 @@ namespace SoftwareGuard
                     end <= start || !ValidAmount(session.Milliseconds) || Math.Abs((end - start).TotalMilliseconds - session.Milliseconds) >= 1)
                     throw new InvalidDataException("Invalid UTC session interval.");
             }
+            EnsureByTargetAttributionVersion(usage);
+            foreach (var pair in usage.LegacyByTarget)
+                if (!ValidAmount(pair.Value)) throw new InvalidDataException("Invalid LegacyByTarget entry.");
             var expected = new Dictionary<string, double>(StringComparer.Ordinal);
             foreach (var group in usage.Sessions.GroupBy(s => s.LocalDate, StringComparer.Ordinal))
             {
@@ -863,6 +954,7 @@ namespace SoftwareGuard
             if (usage.DailySummary.Count != expected.Count || expected.Any(pair =>
                 !usage.DailySummary.ContainsKey(pair.Key) || Math.Abs(usage.DailySummary[pair.Key] - pair.Value) >= 1))
                 throw new InvalidDataException("DailySummary does not match the UTC session union.");
+            RebuildByTargetAttribution(usage);
         }
 
         private static bool ValidAmount(double amount) { return !double.IsNaN(amount) && !double.IsInfinity(amount) && amount >= 0; }
@@ -1077,7 +1169,7 @@ namespace SoftwareGuard
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
 
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
@@ -1088,18 +1180,28 @@ namespace SoftwareGuard
         /// 某个进程的所有可见顶层窗口（全屏游戏的主窗口不一定等于 MainWindowHandle）
         public static List<IntPtr> WindowsOf(int pid)
         {
+            return WindowsOf(pid, null);
+        }
+
+        public static List<IntPtr> WindowsOf(int pid, Action<Exception> onError)
+        {
             var list = new List<IntPtr>();
             try
             {
-                EnumWindows(delegate(IntPtr h, IntPtr l)
+                var completed = EnumWindows(delegate(IntPtr h, IntPtr l)
                 {
                     uint wpid;
                     GetWindowThreadProcessId(h, out wpid);
                     if (wpid == (uint)pid && IsWindowVisible(h)) list.Add(h);
                     return true;
                 }, IntPtr.Zero);
+                if (!completed && onError != null)
+                    onError(new InvalidOperationException("EnumWindows returned false; error=" + Marshal.GetLastWin32Error()));
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (onError != null) onError(ex);
+            }
             return list;
         }
 
@@ -2125,6 +2227,7 @@ namespace SoftwareGuard
         {
             public string Name = "";
             public string Path = "";
+            public int ProcessId;
             public bool Ok;
         }
 
@@ -2138,6 +2241,7 @@ namespace SoftwareGuard
                 uint pid;
                 Native.GetWindowThreadProcessId(h, out pid);
                 if (pid == 0) return info;
+                info.ProcessId = (int)pid;
                 using (var p = Process.GetProcessById((int)pid))
                 {
                     info.Name = p.ProcessName.ToLowerInvariant() + ".exe";
@@ -2264,9 +2368,11 @@ namespace SoftwareGuard
                     var sessionEnd = now.ToUniversalTime();
                     var eligible = processSnapshot.AsEnumerable();
                     if (_cfg.TimerMode == "foreground")
-                        eligible = processSnapshot.Where(p => string.Equals(p.Name, fg, StringComparison.OrdinalIgnoreCase)).Take(1);
-                    else if (_cfg.TimerMode == "visible")
-                        eligible = processSnapshot.Where(p => p.HasVisibleWindow);
+                    {
+                        var foregroundSnapshot = ProcessAccounting.SelectForegroundTarget(processSnapshot, fgInfo.ProcessId);
+                        eligible = foregroundSnapshot == null ? Enumerable.Empty<ProcessAccounting.TargetProcess>() : new[] { foregroundSnapshot };
+                    }
+                    else if (_cfg.TimerMode == "visible") eligible = processSnapshot.Where(p => p.HasVisibleWindow);
                     var events = eligible.Select(p => {
                         UtcInterval processInterval;
                         if (!ProcessAccounting.TryCreateProcessInterval(last.ToUniversalTime(), sessionEnd,
@@ -4163,6 +4269,19 @@ namespace SoftwareGuard
                   ProcessAccounting.ShouldCount("visible", false, true, true) &&
                   !ProcessAccounting.ShouldCount("visible", false, true, false) &&
                   !ProcessAccounting.ShouldCount("visible", true, true, false));
+            var foregroundCandidates = new[] {
+                new ProcessAccounting.TargetProcess { ProcessId = 41, Name = "game.exe", StartTimeUtcTicks = 100, SessionId = "process:41:100" },
+                new ProcessAccounting.TargetProcess { ProcessId = 42, Name = "game.exe", StartTimeUtcTicks = 200, SessionId = "process:42:200" }
+            };
+            var exactForeground = ProcessAccounting.SelectForegroundTarget(foregroundCandidates, 42);
+            var foregroundEvent = exactForeground == null ? null : new UsageIntervalEvent("fg-event",
+                exactForeground.SessionId, epoch, epoch.AddSeconds(1), exactForeground.Name, exactForeground.Name);
+            check("前台归因按实际 PID 选择同名进程的准确生命周期",
+                  exactForeground != null && exactForeground.ProcessId == 42 &&
+                  foregroundEvent != null && foregroundEvent.Source == "game.exe" &&
+                  foregroundEvent.SessionId == "process:42:200");
+            check("无匹配前台 PID 不回退到同名目标",
+                  ProcessAccounting.SelectForegroundTarget(foregroundCandidates, 99) == null);
             var identityA = ProcessAccounting.SessionId(321, 1000);
             var identityB = ProcessAccounting.SessionId(321, 2000);
             check("进程 session identity：PID 相同但 StartTime 不同即为新生命周期",
@@ -4178,6 +4297,22 @@ namespace SoftwareGuard
             check("隔离进程集成：真实进程扫描识别当前测试进程并有稳定生命周期 ID",
                   scannedSelf.Any(p => p.ProcessId == Process.GetCurrentProcess().Id &&
                                        p.SessionId == ProcessAccounting.SessionId(p.ProcessId, p.StartTimeUtcTicks)));
+            int scanDiagnostics = 0;
+            string scanDiagnostic = "";
+            ProcessAccounting.TargetProcess rejectedSnapshot;
+            var acceptedAfterIdentityError = ProcessAccounting.TryCreateTargetSnapshot(777, "target.exe",
+                delegate { throw new InvalidOperationException("injected identity read failure"); }, delegate { return false; },
+                message => { scanDiagnostics++; scanDiagnostic = message; }, out rejectedSnapshot);
+            check("identity 查询失败有 PID/名称诊断且不生成 running snapshot",
+                  !acceptedAfterIdentityError && rejectedSnapshot == null && scanDiagnostics == 1 &&
+                  scanDiagnostic.Contains("777") && scanDiagnostic.Contains("target.exe"));
+            ProcessAccounting.TargetProcess windowErrorSnapshot;
+            var acceptedAfterWindowError = ProcessAccounting.TryCreateTargetSnapshot(778, "target.exe",
+                delegate { return 900; }, delegate { throw new InvalidOperationException("injected window read failure"); },
+                message => { scanDiagnostics++; scanDiagnostic = message; }, out windowErrorSnapshot);
+            check("窗口查询异常有诊断但不伪造可见窗口", acceptedAfterWindowError &&
+                  windowErrorSnapshot != null && !windowErrorSnapshot.HasVisibleWindow &&
+                  scanDiagnostics == 2 && scanDiagnostic.Contains("778") && scanDiagnostic.Contains("target.exe"));
             var processStart = epoch.AddSeconds(5);
             UtcInterval clipped;
             check("poll 间启动的目标进程只从真实 StartTime 开始计时",
@@ -4246,8 +4381,9 @@ namespace SoftwareGuard
             var overlapStart = epoch.AddSeconds(1);
             var overlapEnd = epoch.AddSeconds(6);
             var overlapBatch = new[] {
-                new UsageIntervalEvent("target-a-event", "pid-1-start-1", overlapStart, overlapEnd, "game-a.exe", "game-a.exe"),
-                new UsageIntervalEvent("target-b-event", "pid-2-start-2", overlapStart, overlapEnd, "game-b.exe", "game-b.exe")
+                new UsageIntervalEvent("target-a-event-1", "pid-1-start-1", overlapStart, overlapEnd, "desktop", "game-a.exe"),
+                new UsageIntervalEvent("target-a-event-2", "pid-2-start-2", epoch.AddSeconds(2), epoch.AddSeconds(5), "desktop", "game-a.exe"),
+                new UsageIntervalEvent("target-b-event", "pid-3-start-3", overlapStart, overlapEnd, "desktop", "game-b.exe")
             };
             var multiPath = Path.Combine(Path.GetTempPath(), "sg-overlap-selftest-" + Guid.NewGuid().ToString("N") + ".json");
             try
@@ -4255,9 +4391,13 @@ namespace SoftwareGuard
                 var multiResult = UsagePersistence.AddEventsAndSave(multiPath, multiUsage, overlapBatch, TimeZoneInfo.Utc, null);
                 var multiReloaded = UsagePersistence.Load(multiPath, new DateTime(2026, 12, 12, 12, 0, 0), epoch, null);
                 check("多目标同 tick 一次提交、按目标归因且总账按并集不倍增",
-                      multiResult.Usage.Sessions.Select(s => s.SessionId).Distinct().Count() == 2 &&
-                      multiReloaded.EventIds.Count == 2 && multiReloaded.Sessions.Count == 2 &&
-                      Math.Abs(multiReloaded.UsedMs - 5000) < 1);
+                      multiResult.Usage.Sessions.Select(s => s.SessionId).Distinct().Count() == 3 &&
+                      multiReloaded.EventIds.Count == 3 && multiReloaded.Sessions.Count == 3 &&
+                      Math.Abs(multiReloaded.UsedMs - 5000) < 1 &&
+                      Math.Abs(multiReloaded.DailySummary["2026-12-12"] - 5000) < 1 &&
+                      Math.Abs(multiReloaded.History["2026-12-12"] - 5000) < 1 &&
+                      Math.Abs(multiReloaded.ByTarget[UsagePersistence.AttributionKey("desktop", "game-a.exe")] - 5000) < 1 &&
+                      Math.Abs(multiReloaded.ByTarget[UsagePersistence.AttributionKey("desktop", "game-b.exe")] - 5000) < 1);
                 var beforeBatchFailure = File.ReadAllBytes(multiPath);
                 var beforeBatchUsage = new JavaScriptSerializer().Serialize(multiResult.Usage);
                 var oldBatchReplace = UsagePersistence.ReplaceFile;
@@ -4276,6 +4416,22 @@ namespace SoftwareGuard
                 check("批量事件事务失败不更新内存、不替换文件且不确认提交",
                       batchFailed && beforeBatchFailure.SequenceEqual(File.ReadAllBytes(multiPath)) &&
                       beforeBatchUsage == new JavaScriptSerializer().Serialize(multiResult.Usage));
+                var legacyAttributionUsage = new JavaScriptSerializer().Deserialize<Usage>("{\"Date\":\"2026-12-12\",\"UsedMs\":1200,\"ByTarget\":{\"legacy.exe\":900},\"History\":{}}");
+                UsagePersistence.RebuildDailySummary(legacyAttributionUsage);
+                check("旧 ByTarget 作为 legacy attribution 保留且不会与新会话归因相加",
+                      legacyAttributionUsage.LegacyByTarget.ContainsKey("legacy.exe") &&
+                      legacyAttributionUsage.ByTarget.ContainsKey("legacy.exe") &&
+                      legacyAttributionUsage.ByTarget["legacy.exe"] == 900 &&
+                      !legacyAttributionUsage.ByTarget.ContainsKey(UsagePersistence.AttributionKey("legacy.exe", "legacy.exe")));
+                var oldV2Attribution = UsagePersistence.NewUsage(new DateTime(2026, 12, 12, 12, 0, 0), epoch);
+                oldV2Attribution.ByTargetAttributionVersion = 0;
+                oldV2Attribution.ByTarget["desktop"] = 10000;
+                UsagePersistence.AddEvent(oldV2Attribution, "old-v2-event", "old-session", epoch.AddSeconds(1),
+                    epoch.AddSeconds(6), "desktop", "game-a.exe", TimeZoneInfo.Utc);
+                check("旧 V2 来源汇总扣除已有 session 后作为 legacy，session detail 不双加",
+                      oldV2Attribution.LegacyByTarget["desktop"] == 5000 &&
+                      oldV2Attribution.ByTarget[UsagePersistence.AttributionKey("desktop", "game-a.exe")] == 5000 &&
+                      oldV2Attribution.ByTarget["desktop"] == 5000);
             }
             finally { try { if (File.Exists(multiPath)) File.Delete(multiPath); } catch { } }
 
