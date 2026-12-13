@@ -759,8 +759,8 @@
       if (scopeNote) {
         const ro = perms.dailyMinutes === "readonly";
         scopeNote.textContent = ro
-          ? "在线：额度与开放时段由桌面端统一决定，这里只读；网页识别/显示设置仍可在左侧修改。"
-          : "离线/未配对：这里的额度与时段仅对本浏览器生效，桌面端不受影响。";
+          ? "桌面端在线：桌面策略由桌面端统一决定；下方本地规则在线时不生效，仅供断线时本浏览器兜底。网页识别/显示设置仍可修改。"
+          : "桌面端离线/未配对：下方开放时段与额度仅对本浏览器生效，桌面端不受影响。";
       }
       const lockScope = $("lock-scope");
       if (lockScope) {

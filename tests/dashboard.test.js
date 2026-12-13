@@ -56,6 +56,14 @@ it("概要视图含桌面 revision / 同步时间 / 离线队列 / 策略来源�
   }
 });
 
+it("概览清楚区分桌面权威策略和本地离线备用规则", () => {
+  const m = /id="view-overview"([\s\S]*?)<\/section>/.exec(html);
+  assert.ok(m, "找不到概览");
+  assert.ok(/本地离线备用规则/.test(m[1]), "必须明确这里编辑的是本地备用规则");
+  const js = fs.readFileSync(path.join(ROOT, "pages", "dashboard.js"), "utf8");
+  assert.ok(js.includes("下方本地规则在线时不生效"), "在线状态要说明本地规则仅用于离线兜底");
+});
+
 it("安全分组保留口令与恢复码入口", () => {
   const m = /id="view-security"([\s\S]*?)<\/section>/.exec(html);
   assert.ok(m, "找不到 view-security");

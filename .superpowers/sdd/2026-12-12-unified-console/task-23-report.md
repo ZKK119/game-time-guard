@@ -37,7 +37,7 @@
 
 ## 最新本地候选产物
 
-- `dist/game-time-1.9.0.zip`：95,991 B，SHA256 `c0b726ba1d7aca4717091bc684cf375da1a77e9b44a06f4fe6625ed3e0d097ac`，不含运行时凭据。
-- `C:\tmp\sg-candidate\SoftwareGuard.exe`：264,704 B，SHA256 `a62fc5c4675378e3f8932fdcfee5fc717539e767c68381b1db2ade2c3dcb46d1`，`--selftest` 全绿。
+- `dist/game-time-1.9.0.zip`：96,050 B，SHA256 `b6cb0a944824776e9e0388bd86849b34737fc6eb6369c0281244b31f67a65b06`，不含运行时凭据。
+- `C:\tmp\sg-candidate\SoftwareGuard.exe`：264,704 B，SHA256 `1a2a48de85412c5628f9ff60d99ae711e2a2593ea6e87b0e64b98b68c464fdd1`，`--selftest` 全绿。
 
 未 push、未发布、未合并 master。
