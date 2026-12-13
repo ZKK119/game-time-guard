@@ -714,6 +714,9 @@ async function tickOnce() {
         desktopPolicy = policyCache.snapshot;
       }
       await saveSyncState();
+      // 记录最近一次真正拿到桌面策略的时刻，popup 据此区分"在线/离线"，
+      // 不能靠"有缓存"就当在线（缓存正是离线时才会用到）。
+      try { await chrome.storage.local.set({ "sg.desktopLastOkAt": now }); } catch (_) {}
     } else if (fetched && fetched.error) {
       appendPolicyConflict(fetched.error, null);
     }

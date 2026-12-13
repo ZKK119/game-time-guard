@@ -4,26 +4,41 @@
 <meta charset="utf-8">
 <title>家庭游戏时间</title>
 <style>
-  body { font: 13px/1.7 "Microsoft YaHei", sans-serif; width: 260px; padding: 14px; margin: 0; }
-  h1 { font-size: 14px; margin: 0 0 10px; display: flex; align-items: center; gap: 6px; }
+  body { font: 13px/1.7 "Microsoft YaHei", sans-serif; width: 260px; padding: 14px; margin: 0; color: #1b2430; }
+  h1 { font-size: 14px; margin: 0 0 4px; display: flex; align-items: center; gap: 6px; }
   h1 img { border-radius: 4px; }
   h1 small { margin-left: auto; color: #9aa6b6; font-size: 11px; font-weight: 400; }
+  .source { font-size: 11.5px; color: #55637a; background: #f2f5fa; border-radius: 5px;
+            padding: 5px 8px; margin: 0 0 10px; }
+  .source.offline { background: #fff5e8; color: #8a5a12; }
+  .source.locked { background: #fdeaea; color: #a32626; }
   .row { display: flex; justify-content: space-between; padding: 3px 0; }
   .k { color: #666; }
   .v { font-family: Consolas, monospace; }
-  .bar { height: 6px; background: #eee; border-radius: 3px; margin: 8px 0 12px; overflow: hidden; }
+  .bar { height: 6px; background: #eee; border-radius: 3px; margin: 8px 0 4px; overflow: hidden; }
   .bar i { display: block; height: 100%; background: #2d7ef7; }
+  .bar i.warn { background: #e0a020; }
+  .bar i.danger { background: #d33; }
+  .hint { color: #888; font-size: 11.5px; margin: 2px 0 10px; }
   button { width: 100%; padding: 8px; font-size: 13px; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #2d7ef7; outline-offset: 1px; }
   .muted { color: #888; font-size: 11.5px; margin-top: 10px; }
 </style>
 </head>
 <body>
 <h1><img src="../icons/icon32.png" alt="" width="18" height="18"> 家庭游戏时间 <small id="ver"></small></h1>
-<div class="row"><span class="k">今日已用</span><span class="v" id="used">—</span></div>
-<div class="row"><span class="k">每日额度</span><span class="v" id="quota">—</span></div>
+
+<p class="source" id="source">正在读取…</p>
+
+<div class="row"><span class="k" id="period">额度</span><span class="v" id="used">—</span></div>
+<div class="row"><span class="k">额度</span><span class="v" id="quota">—</span></div>
 <div class="row"><span class="k">剩余</span><span class="v" id="left">—</span></div>
 <div class="bar"><i id="fill" style="width:0%"></i></div>
-<div class="row"><span class="k">当前状态</span><span class="v" id="status">—</span></div>
+<p class="hint" id="reset"></p>
+
+<div class="row"><span class="k">当前页面</span><span class="v" id="page">—</span></div>
+<div class="row"><span class="k">状态</span><span class="v" id="status">—</span></div>
+
 <p class="muted" id="hosts" style="margin-top:6px">今天还没有游戏记录</p>
 <button id="open">家长设置…</button>
 <p class="muted" id="beat">后台心跳：—</p>
@@ -31,6 +46,8 @@
 <p class="muted">设置需要家长口令。孩子端没有修改入口。</p>
 <script src="../lib/schema.js"></script>
 <script src="../lib/records.js"></script>
+<script src="../lib/shared-client.js"></script>
+<script src="../lib/policy-cache.js"></script>
 <script src="popup.js"></script>
 </body>
 </html>
