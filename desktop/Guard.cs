@@ -1454,6 +1454,15 @@ namespace SoftwareGuard
         private readonly Func<Dictionary<string, object>> _policy;
         private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _interval;
         private volatile bool _running = true;
+        // 最近一次成功应答的 UTC ticks。只在内存里更新，不写文件，扩展频繁轮询也不会产生磁盘 IO。
+        private long _lastSuccessUtcTicks;
+
+        public long LastSuccessUtcTicks { get { return Interlocked.Read(ref _lastSuccessUtcTicks); } }
+
+        private void MarkSuccess()
+        {
+            Interlocked.Exchange(ref _lastSuccessUtcTicks, DateTime.UtcNow.Ticks);
+        }
 
         public BridgeServer(int port, string token,
                             Func<Dictionary<string, object>> status,
@@ -1556,7 +1565,9 @@ namespace SoftwareGuard
             if (method == "GET" && path == "/sg/v2/policy")
             {
                 if (_policy == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
-                Respond(stream, 200, new JavaScriptSerializer().Serialize(_policy()), "");
+                var policyJson = new JavaScriptSerializer().Serialize(_policy());
+                MarkSuccess();
+                Respond(stream, 200, policyJson, "");
                 return;
             }
 
@@ -1581,7 +1592,9 @@ namespace SoftwareGuard
                         return;
                     }
                     catch { Respond(stream, 500, "{\"ok\":false,\"error\":\"persistence-failed\"}", ""); return; }
-                    Respond(stream, 200, new JavaScriptSerializer().Serialize(response), "");
+                    var intervalJson = new JavaScriptSerializer().Serialize(response);
+                    MarkSuccess();
+                    Respond(stream, 200, intervalJson, "");
                 }
                 catch
                 {
@@ -1593,6 +1606,7 @@ namespace SoftwareGuard
             if (method == "GET" && (path == "/sg/status" || path == "/sg/ping"))
             {
                 var json = new JavaScriptSerializer().Serialize(_status());
+                MarkSuccess();
                 Respond(stream, 200, json, "");
                 return;
             }
@@ -1609,6 +1623,7 @@ namespace SoftwareGuard
                     var ms = Convert.ToDouble(dict["ms"]);
                     var source = dict.ContainsKey("source") ? Convert.ToString(dict["source"]) : "web";
                     var json = new JavaScriptSerializer().Serialize(_add(ms, source));
+                    MarkSuccess();
                     Respond(stream, 200, json, "");
                 }
                 catch
@@ -1848,8 +1863,24 @@ namespace SoftwareGuard
         public string PermissionStatus { get; private set; }
         public string StatusText { get; private set; }
 
+        // Task 8：策略来源、额度口径、重置时刻、家长操作状态、离线待同步。全部为只读值，不持有 Config。
+        public string PolicySource { get; private set; }
+        public string QuotaText { get; private set; }
+        public string ResetText { get; private set; }
+        public string ActionText { get; private set; }
+        public string PendingSyncText { get; private set; }
+        public long? PendingSyncCount { get; private set; }
+
         public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
             IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText)
+            : this(configSummary, weeklyMode, usedMs, remainingMs, processSummaries, bridgeStatus,
+                   permissionStatus, statusText, "桌面端（唯一策略权威）", "", "", "", null)
+        {
+        }
+
+        public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
+            IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText,
+            string policySource, string quotaText, string resetText, string actionText, long? pendingSyncCount)
         {
             ConfigSummary = configSummary ?? "";
             WeeklyMode = weeklyMode;
@@ -1859,6 +1890,57 @@ namespace SoftwareGuard
             BridgeStatus = bridgeStatus ?? "未知";
             PermissionStatus = permissionStatus ?? "未知";
             StatusText = statusText ?? "";
+            PolicySource = policySource ?? "桌面端（唯一策略权威）";
+            QuotaText = quotaText ?? "";
+            ResetText = resetText ?? "";
+            ActionText = actionText ?? "";
+            PendingSyncCount = pendingSyncCount;
+            // 本版本尚无离线补交队列；不能把「没有队列」写成「0 条待同步」。
+            PendingSyncText = pendingSyncCount.HasValue
+                ? "离线待同步 " + pendingSyncCount.Value + " 条"
+                : "离线待同步：队列尚未启用（本版本无离线补交）";
+        }
+    }
+
+    // ---------------- 概览用量/连接文案：纯函数，便于自检 ----------------
+    internal static class UsageSummary
+    {
+        public static string DayText(Usage usage, int quotaMinutes)
+        {
+            var used = usage == null ? 0 : Math.Max(0, usage.UsedMs);
+            var quota = Math.Max(0, quotaMinutes);
+            var left = Math.Max(0, quota * 60000.0 - used);
+            return "今日已用 " + Math.Round(used / 60000.0, 1) + " 分钟；剩余 "
+                + Math.Round(left / 60000.0, 1) + " 分钟（额度 " + quota + " 分钟）";
+        }
+
+        public static string WeekText(Usage usage, DateTime now, int quotaMinutes)
+        {
+            var used = Math.Max(0, Quota.WeekUsed(usage, now));
+            var quota = Math.Max(0, quotaMinutes);
+            var left = Math.Max(0, quota * 60000.0 - used);
+            return "本周已用 " + Math.Round(used / 60000.0, 1) + " 分钟；剩余 "
+                + Math.Round(left / 60000.0, 1) + " 分钟（额度 " + quota + " 分钟）";
+        }
+
+        public static string ResetText(bool weekly, DateTime now)
+        {
+            var reset = weekly ? Quota.WeekStart(now).AddDays(7) : now.Date.AddDays(1);
+            return (weekly ? "本周额度重置：" : "今日额度重置：") + reset.ToString("M月d日 HH:mm");
+        }
+    }
+
+    // ---------------- 桥接连接状态文案：纯函数，便于自检 ----------------
+    internal static class BridgeConnectionText
+    {
+        public static string Describe(bool enabled, bool started, int port, long lastSuccessUtcTicks)
+        {
+            if (!enabled) return "未启用（浏览器插件独立计时）";
+            if (!started) return "已启用但本机接口未启动";
+            var baseText = "本机接口已启动 · 127.0.0.1:" + port;
+            if (lastSuccessUtcTicks <= 0) return baseText + " · 尚无浏览器连接";
+            var last = new DateTime(lastSuccessUtcTicks, DateTimeKind.Utc).ToLocalTime();
+            return baseText + " · 浏览器最近连接 " + last.ToString("HH:mm:ss");
         }
     }
 
@@ -1872,6 +1954,10 @@ namespace SoftwareGuard
         private readonly Label _permissionValue;
         private readonly Label _processValue;
         private readonly Label _statusValue;
+        private readonly Label _policyValue;
+        private readonly Label _resetValue;
+        private readonly Label _actionValue;
+        private readonly Label _syncValue;
 
         public Panel SidebarRegion { get; private set; }
         public Panel HeaderRegion { get; private set; }
@@ -1922,20 +2008,44 @@ namespace SoftwareGuard
             ContentRegion = new Panel { Name = "OverviewContent", Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(22, 18, 22, 18), TabStop = false };
             var scroll = new Panel { Name = "OverviewScrollContent", Dock = DockStyle.Fill, AutoScroll = true, TabStop = true };
             ScrollContent = scroll;
-            var stack = new Panel { Name = "OverviewCards", Dock = DockStyle.Top, Height = 550, TabStop = false };
-            _configValue = AddReadOnlyCard(stack, "规则摘要", 0, 82);
-            _usageValue = AddReadOnlyCard(stack, "时长用量", 94, 82);
-            _processValue = AddReadOnlyCard(stack, "正在计时的程序", 188, 82);
-            _bridgeValue = AddReadOnlyCard(stack, "浏览器桥接", 282, 54);
-            _permissionValue = AddReadOnlyCard(stack, "运行权限", 346, 54);
+            var stack = new Panel { Name = "OverviewCards", Dock = DockStyle.Top, Height = 700, TabStop = false };
+            _policyValue = AddReadOnlyCard(stack, "策略来源", 0, 54);
+            _configValue = AddReadOnlyCard(stack, "规则摘要", 66, 82);
+            _usageValue = AddReadOnlyCard(stack, "时长用量", 160, 82);
+            _resetValue = AddReadOnlyCard(stack, "额度重置", 254, 54);
+            _processValue = AddReadOnlyCard(stack, "正在计时的程序", 320, 82);
+            _bridgeValue = AddReadOnlyCard(stack, "浏览器桥接", 414, 54);
+            _syncValue = AddReadOnlyCard(stack, "离线待同步", 480, 54);
+            _actionValue = AddReadOnlyCard(stack, "家长操作状态", 546, 54);
+            _permissionValue = AddReadOnlyCard(stack, "运行权限", 612, 54);
             scroll.Controls.Add(stack);
             ContentRegion.Controls.Add(scroll);
+
+            // 卡片宽度跟随可视区：先算是否会出现竖向滚动条，避免多出横向滚动条。
+            scroll.Resize += (s, e) => LayoutCardWidths(scroll, stack);
+            LayoutCardWidths(scroll, stack);
 
             Controls.Add(ContentRegion);
             Controls.Add(SidebarRegion);
             Controls.Add(HeaderRegion);
             Controls.Add(StatusRegion);
             RefreshSnapshot(snapshot);
+        }
+
+        private static void LayoutCardWidths(Panel scroll, Panel stack)
+        {
+            var available = scroll.ClientSize.Width;
+            if (stack.Height > scroll.ClientSize.Height) available -= SystemInformation.VerticalScrollBarWidth;
+            available = Math.Max(240, available);
+            stack.Width = available;
+            foreach (Control card in stack.Controls)
+            {
+                card.Width = available;
+                foreach (Control inner in card.Controls)
+                {
+                    if (inner is Label) inner.Width = Math.Max(60, available - 28);
+                }
+            }
         }
 
         private Button MakeNavButton(string text, int top)
@@ -1953,7 +2063,7 @@ namespace SoftwareGuard
 
         private static Label AddReadOnlyCard(Panel parent, string title, int top, int height)
         {
-            var card = new Panel { Left = 0, Top = top, Width = 700, Height = height, BackColor = Color.FromArgb(247, 249, 252), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var card = new Panel { Left = 0, Top = top, Width = 700, Height = height, BackColor = Color.FromArgb(247, 249, 252), Anchor = AnchorStyles.Top | AnchorStyles.Left };
             var heading = new Label { Text = title, Left = 14, Top = 10, Width = 660, Height = 22, ForeColor = Theme.Muted, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
             var value = new Label { Name = "OverviewValue", Left = 14, Top = 34, Width = 660, Height = height - 40, AutoEllipsis = true, ForeColor = Theme.Ink, Font = Theme.Bold(10f), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
             card.Controls.AddRange(new Control[] { heading, value });
@@ -1964,13 +2074,18 @@ namespace SoftwareGuard
         public void RefreshSnapshot(OverviewSnapshot snapshot)
         {
             if (snapshot == null) throw new ArgumentNullException("snapshot");
+            _policyValue.Text = snapshot.PolicySource;
             _configValue.Text = snapshot.ConfigSummary;
             var period = snapshot.WeeklyMode ? "本周" : "今日";
             _usageValue.Text = period + "已用 " + Math.Round(snapshot.UsedMs / 60000.0, 1) + " 分钟；剩余 "
-                + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟";
+                + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟"
+                + (string.IsNullOrEmpty(snapshot.QuotaText) ? "" : "；" + snapshot.QuotaText);
+            _resetValue.Text = snapshot.ResetText;
             _processValue.Text = snapshot.ProcessSummaries.Count == 0 ? "当前没有检测到被管控程序"
                 : string.Join(Environment.NewLine, snapshot.ProcessSummaries.ToArray());
             _bridgeValue.Text = snapshot.BridgeStatus;
+            _syncValue.Text = snapshot.PendingSyncText;
+            _actionValue.Text = snapshot.ActionText;
             _permissionValue.Text = snapshot.PermissionStatus;
             _statusValue.Text = snapshot.StatusText;
         }
@@ -2057,7 +2172,7 @@ namespace SoftwareGuard
             var menu = new ContextMenuStrip();
             menu.Items.Add("概览", null, (s, e) => OpenOverview());
             menu.Items.Add("设置…", null, (s, e) => OpenSettings());
-            menu.Items.Add("今日用量", null, (s, e) => ShowUsage());
+            menu.Items.Add("今日/本周用量…", null, (s, e) => ShowUsage());
             menu.Items.Add("临时放行 1 小时", null, (s, e) => PauseOneHour());
             menu.Items.Add("紧急锁定/解除", null, (s, e) => ToggleEmergencyLock());
             menu.Items.Add(new ToolStripSeparator());
@@ -3212,27 +3327,48 @@ namespace SoftwareGuard
 
         private void ShowUsage()
         {
+            var now = DateTime.Now;
             var sb = new StringBuilder();
+            sb.AppendLine("【今日】");
+            sb.AppendLine(UsageSummary.DayText(_usage, _cfg.DailyMinutes));
             sb.AppendLine("日期：" + _usage.Date);
-            sb.AppendLine("已用：" + Math.Round(_usage.UsedMs / 60000.0, 1) + " 分钟 / 额度 "
-                          + _cfg.DailyMinutes + " 分钟");
-            sb.AppendLine();
             foreach (var kv in _usage.ByTarget.OrderByDescending(k => k.Value))
                 sb.AppendLine("  " + kv.Key + "  " + Math.Round(kv.Value / 60000.0, 1) + " 分钟");
-            MessageBox.Show(sb.ToString(), "今日用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            sb.AppendLine();
+            sb.AppendLine("【本周】");
+            sb.AppendLine(UsageSummary.WeekText(_usage, now, _cfg.WeeklyMinutes));
+            sb.AppendLine(UsageSummary.ResetText(true, now));
+            MessageBox.Show(sb.ToString(), "今日 / 本周用量", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         private OverviewSnapshot BuildOverviewSnapshot()
         {
+            var now = DateTime.Now;
             var weekly = _cfg.QuotaMode == "weekly";
+            var quotaMinutes = weekly ? _cfg.WeeklyMinutes : _cfg.DailyMinutes;
             var mode = weekly ? "每周额度 " + _cfg.WeeklyMinutes + " 分钟" : "每日额度 " + _cfg.DailyMinutes + " 分钟";
             var summary = mode + "；管控程序 " + _cfg.Targets.Count + " 项；计时口径 " + _cfg.TimerMode;
-            var bridge = !_cfg.BridgeEnabled ? "未启用（浏览器插件独立计时）"
-                : _bridge != null ? "已启动 · 127.0.0.1:" + _cfg.BridgePort : "已启用但当前未连接";
+            var quotaText = weekly
+                ? UsageSummary.WeekText(_usage, now, _cfg.WeeklyMinutes)
+                : UsageSummary.DayText(_usage, _cfg.DailyMinutes);
+            var bridge = BridgeConnectionText.Describe(_cfg.BridgeEnabled, _bridge != null, _cfg.BridgePort,
+                _bridge != null ? _bridge.LastSuccessUtcTicks : 0);
             var permission = Elevated ? "管理员权限" : "普通权限（无法处置管理员权限程序）";
-            var status = _cfg.EmergencyLocked ? "紧急锁定已启用" : "监控运行中 · " + DateTime.Now.ToString("HH:mm:ss");
+            var status = _cfg.EmergencyLocked ? "紧急锁定已启用 · " + now.ToString("HH:mm:ss")
+                : "监控运行中 · " + now.ToString("HH:mm:ss");
+            var actions = new List<string>();
+            var allowUntil = ConfigUtc.Parse(_cfg.TemporaryAllowUntilUtc);
+            if (allowUntil.HasValue && allowUntil.Value > DateTime.UtcNow)
+            {
+                var left = allowUntil.Value - DateTime.UtcNow;
+                actions.Add("临时放行（剩余 " + Math.Max(0, Math.Ceiling(left.TotalMinutes)) + " 分钟，截止 "
+                    + allowUntil.Value.ToLocalTime().ToString("HH:mm") + "）· 仍在计时");
+            }
+            actions.Add(_cfg.EmergencyLocked ? "紧急锁定已启用（不计时，需家长口令解除）" : "紧急锁定：未启用");
             return new OverviewSnapshot(summary, weekly, UsedForQuotaMs(), RemainingMs(),
-                _overviewProcessSummaries, bridge, permission, status);
+                _overviewProcessSummaries, bridge, permission, status,
+                "桌面端（唯一策略权威）；浏览器端只读本策略快照",
+                quotaText, UsageSummary.ResetText(weekly, now), string.Join("；", actions.ToArray()), null);
         }
 
         private void OpenOverview()
@@ -5331,6 +5467,103 @@ namespace SoftwareGuard
             norm.Normalize();
             check("非法例外日期被丢弃", norm.Exceptions.Count == 1 && norm.Exceptions.ContainsKey("2026-02-17"));
 
+            // Task 8：概览状态文案与今日/本周取数（纯函数，不依赖真实配置/用量文件）
+            try
+            {
+                var usage8 = new Usage { Date = "2026-12-10", UsedMs = 600000 };
+                usage8.History["2026-12-08"] = 1200000;
+                usage8.History["2026-12-09"] = 600000;
+                var now8 = new DateTime(2026, 12, 10, 15, 30, 0); // 周四
+                var dayText = UsageSummary.DayText(usage8, 60);
+                var weekText = UsageSummary.WeekText(usage8, now8, 300);
+                check("概览今日用量使用当日账本且与本周取数不同",
+                    dayText.Contains("今日已用 10 分钟") && dayText.Contains("剩余 50 分钟")
+                    && weekText.Contains("本周已用 40 分钟") && weekText.Contains("剩余 260 分钟")
+                    && dayText != weekText);
+                check("概览重置时刻：每日为次日本地零点、每周为下周一零点",
+                    UsageSummary.ResetText(false, now8) == "今日额度重置：12月11日 00:00"
+                    && UsageSummary.ResetText(true, now8) == "本周额度重置：12月14日 00:00");
+
+                check("桥接状态区分未启用/已启用未启动/尚无连接/最近连接",
+                    BridgeConnectionText.Describe(false, false, 17866, 0) == "未启用（浏览器插件独立计时）"
+                    && BridgeConnectionText.Describe(true, false, 17866, 0) == "已启用但本机接口未启动"
+                    && BridgeConnectionText.Describe(true, true, 17866, 0) == "本机接口已启动 · 127.0.0.1:17866 · 尚无浏览器连接"
+                    && BridgeConnectionText.Describe(true, true, 17866, now8.ToUniversalTime().Ticks)
+                        .StartsWith("本机接口已启动 · 127.0.0.1:17866 · 浏览器最近连接 "));
+
+                var snapshot8 = new OverviewSnapshot("规则摘要", true, 600000, 1200000,
+                    new[] { "game.exe · 运行中" }, "桥接文案", "管理员", "运行中",
+                    "桌面端（唯一策略权威）", weekText, "本周额度重置：12月14日 00:00",
+                    "临时放行（剩余 30 分钟）· 仍在计时；紧急锁定：未启用", null);
+                check("概览快照携带策略来源/额度/重置/家长操作状态且不存 Config",
+                    snapshot8.PolicySource.Contains("唯一策略权威") && snapshot8.QuotaText == weekText
+                    && snapshot8.ResetText.Contains("本周额度重置")
+                    && snapshot8.ActionText.Contains("临时放行") && snapshot8.ActionText.Contains("紧急锁定")
+                    && !snapshot8.ActionText.Contains("暂停")
+                    && typeof(OverviewSnapshot).GetProperties().All(p => p.PropertyType != typeof(Config)));
+                check("待同步队列未实现时明确说明而不伪造 0 条",
+                    snapshot8.PendingSyncCount == null
+                    && snapshot8.PendingSyncText.Contains("队列尚未启用")
+                    && snapshot8.PendingSyncText != "离线待同步 0 条");
+                var snapshot8Queued = new OverviewSnapshot("规则摘要", false, 0, 0, new string[0], "桥接", "管理员", "运行中",
+                    "桌面端", "今日", "重置", "状态", 3);
+                check("待同步队列接入后显示真实条数",
+                    snapshot8Queued.PendingSyncCount == 3 && snapshot8Queued.PendingSyncText == "离线待同步 3 条");
+                check("旧 8 参快照构造保持兼容且不出现含糊「暂停」文案",
+                    new OverviewSnapshot("摘要", false, 0, 0, new string[0], "桥接", "管理员", "运行中")
+                        .PendingSyncText.Contains("队列尚未启用"));
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  概览状态文案自检: " + ex.GetType().Name + " " + ex.Message);
+                fail++;
+            }
+
+            // 桥接“最近成功请求”打点：真实启动本机接口，验证成功才更新、失败不更新
+            try
+            {
+                var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                var freePort = ((IPEndPoint)listener.LocalEndpoint).Port;
+                listener.Stop();
+                var server = new BridgeServer(freePort, "SELFTESTTOKEN",
+                    () => new Dictionary<string, object> { { "ok", true } },
+                    (ms, source) => new Dictionary<string, object> { { "ok", true } },
+                    () => new Dictionary<string, object> { { "schemaVersion", 2 }, { "revision", 1 } },
+                    data => new Dictionary<string, object> { { "ok", true } });
+                server.Start();
+                try
+                {
+                    Func<string, long, string> call = (token, ignored) => {
+                        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + freePort + "/sg/v2/policy");
+                        req.Method = "GET";
+                        req.Timeout = 3000;
+                        req.Proxy = null;
+                        if (token != null) req.Headers["x-sg-token"] = token;
+                        using (var resp = (HttpWebResponse)req.GetResponse())
+                        using (var reader = new StreamReader(resp.GetResponseStream()))
+                            return reader.ReadToEnd();
+                    };
+                    var beforeAny = server.LastSuccessUtcTicks;
+                    var badTokenFailed = false;
+                    try { call("WRONG", 0); }
+                    catch (WebException) { badTokenFailed = true; }
+                    var afterBad = server.LastSuccessUtcTicks;
+                    var body = call("SELFTESTTOKEN", 0);
+                    var afterGood = server.LastSuccessUtcTicks;
+                    check("桥接仅在成功应答后记录最近连接时间",
+                        beforeAny == 0 && badTokenFailed && afterBad == 0 && afterGood > 0
+                        && body.Contains("schemaVersion")
+                        && BridgeConnectionText.Describe(true, true, freePort, afterGood).Contains("浏览器最近连接"));
+                }
+                finally { server.Stop(); }
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("FAIL  桥接连接打点自检: " + ex.GetType().Name + " " + ex.Message);
+                fail++;
+            }
+
             // Overview 独立窗口的真实布局自检；两种 client 尺寸是 100%/150% DPI 等效尺寸，不改变系统 DPI。
             try
             {
@@ -5383,6 +5616,15 @@ namespace SoftwareGuard
                             check("概览与设置入口可通过Tab键访问且内容区可滚动", navButton != null && settingsButton != null
                                 && navButton.TabStop && settingsButton.TabStop && scroll != null && scroll.AutoScroll
                                 && f.AutoScaleMode == AutoScaleMode.Dpi);
+                            // 卡片必须适配可视宽度，不能在最小窗口下多出横向滚动条
+                            var cardWidths = new List<int>();
+                            var stackPanel = scroll == null ? null : scroll.Controls["OverviewCards"] as Panel;
+                            if (stackPanel != null)
+                                foreach (Control card in stackPanel.Controls) cardWidths.Add(card.Width);
+                            check("概览卡片宽度不超过滚动区可视宽度（无横向滚动条，卡片数=" + cardWidths.Count + "）",
+                                stackPanel != null && cardWidths.Count == 9 && scroll.ClientSize.Width > 0
+                                && cardWidths.All(w => w <= scroll.ClientSize.Width)
+                                && !scroll.HorizontalScroll.Visible);
                             f.Size = new Size(Math.Max(1280, f.MinimumSize.Width), Math.Max(900, f.MinimumSize.Height));
                             Application.DoEvents();
                             check("150% DPI等效加大尺寸下各区域仍在client bounds", inBounds());
