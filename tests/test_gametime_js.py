@@ -21,4 +21,5 @@ def test_gametime_core_suite_passes():
         )
         if out.returncode != 0:
             pytest.fail(suite.name + "\n" + out.stdout + out.stderr)
-        assert "passed" in out.stdout, suite.name
+        # 大多数套件以 "N/N passed" 结尾；契约/端到端套件成功时只打印一行 "PASS ..."。
+        assert ("passed" in out.stdout) or ("PASS" in out.stdout), suite.name
