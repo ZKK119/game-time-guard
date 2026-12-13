@@ -616,6 +616,11 @@ namespace SoftwareGuard
             return fullEnforcement;
         }
 
+        public static bool ShouldReenforceHandledSession(bool handled, bool hasVisibleWindow)
+        {
+            return handled && hasVisibleWindow;
+        }
+
         public static bool ShouldUseSubsetEnforcement(bool emergencyLocked, int immediateTargetCount)
         {
             return emergencyLocked && immediateTargetCount > 0;
@@ -2531,12 +2536,12 @@ namespace SoftwareGuard
                 foreach (var candidate in immediateCandidates)
                 {
                     var key = AccessPolicy.SessionKey(candidate);
-                    if (!_emergencyHandledSessions.Contains(key) || candidate.HasVisibleWindow) immediateTargets.Add(candidate);
+                    if (!_emergencyHandledSessions.Contains(key) || AccessPolicy.ShouldReenforceHandledSession(true, candidate.HasVisibleWindow)) immediateTargets.Add(candidate);
                 }
                 foreach (var handled in processSnapshot)
                 {
                     var key = AccessPolicy.SessionKey(handled);
-                    if (_emergencyHandledSessions.Contains(key) && handled.HasVisibleWindow &&
+                    if (AccessPolicy.ShouldReenforceHandledSession(_emergencyHandledSessions.Contains(key), handled.HasVisibleWindow) &&
                         !immediateTargets.Any(target => AccessPolicy.SessionKey(target) == key)) immediateTargets.Add(handled);
                 }
             }
@@ -4587,6 +4592,12 @@ namespace SoftwareGuard
             var unknownPids = selectedWithUnknown as IEnumerable<ProcessAccounting.TargetProcess>;
             check("紧急锁定身份未知目标仍立即选择",
                   selectImmediateMethod != null && unknownPids != null && unknownPids.Select(p => p.ProcessId).SequenceEqual(new[] { 72, 73 }));
+            var reEnforceHandledMethod = policyType == null ? null : policyType.GetMethod("ShouldReenforceHandledSession");
+            check("锁定处理状态：已最小化的 handled session 不重复处置，恢复可见后重新处置",
+                  reEnforceHandledMethod != null &&
+                  !(bool)reEnforceHandledMethod.Invoke(null, new object[] { true, false }) &&
+                  (bool)reEnforceHandledMethod.Invoke(null, new object[] { true, true }) &&
+                  !(bool)reEnforceHandledMethod.Invoke(null, new object[] { false, true }));
             var configJson = new JavaScriptSerializer();
             var persistentConfig = Config.CreateDefault();
             var allowProperty = typeof(Config).GetProperty("TemporaryAllowUntilUtc");
