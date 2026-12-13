@@ -1933,16 +1933,16 @@ namespace SoftwareGuard
     // ---------------- 桥接连接状态文案：纯函数，便于自检 ----------------
     internal static class BridgeConnectionText
     {
-        public static string Describe(bool enabled, bool started, int port, long lastSuccessUtcTicks)
-        {
-            if (!enabled) return "未启用（浏览器插件独立计时）";
-            if (!started) return "已启用但本机接口未启动";
-            var baseText = "本机接口已启动 · 127.0.0.1:" + port;
-            if (lastSuccessUtcTicks <= 0) return baseText + " · 尚无浏览器连接";
-            var last = new DateTime(lastSuccessUtcTicks, DateTimeKind.Utc).ToLocalTime();
-            return baseText + " · 浏览器最近连接 " + last.ToString("HH:mm:ss");
-        }
-    }
+                public static string Describe(bool enabled, bool started, int port, long lastSuccessUtcTicks)
+                {
+                    if (!enabled) return "未启用（浏览器插件独立计时）";
+                    if (!started) return "已启用但本机接口未启动（或启动失败，详见日志）";
+                    var baseText = "本机接口已启动 · 127.0.0.1:" + port;
+                    if (lastSuccessUtcTicks <= 0) return baseText + " · 尚无浏览器连接";
+                    var last = new DateTime(lastSuccessUtcTicks, DateTimeKind.Utc).ToLocalTime();
+                    return baseText + " · 浏览器最近连接 " + last.ToString("HH:mm:ss");
+                }
+            }
 
     // ---------------- 家庭控制台骨架 ----------------
     public class OverviewForm : Form
@@ -1966,6 +1966,9 @@ namespace SoftwareGuard
         public Button OverviewNavigationButton { get; private set; }
         public Button SettingsNavigationButton { get; private set; }
         public Control ScrollContent { get; private set; }
+
+        /// 用量卡片的实际显示文字，供自检确认不会重复拼接同一组数值。
+        public string UsageCardText { get { return _usageValue.Text; } }
 
         public OverviewForm(OverviewSnapshot snapshot, Action openSettings)
         {
@@ -2076,10 +2079,12 @@ namespace SoftwareGuard
             if (snapshot == null) throw new ArgumentNullException("snapshot");
             _policyValue.Text = snapshot.PolicySource;
             _configValue.Text = snapshot.ConfigSummary;
+            // 用量卡片只显示一处数值：QuotaText 已包含口径、已用、剩余与额度，不再叠加旧拼段（否则整句重复）。
             var period = snapshot.WeeklyMode ? "本周" : "今日";
-            _usageValue.Text = period + "已用 " + Math.Round(snapshot.UsedMs / 60000.0, 1) + " 分钟；剩余 "
-                + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟"
-                + (string.IsNullOrEmpty(snapshot.QuotaText) ? "" : "；" + snapshot.QuotaText);
+            _usageValue.Text = string.IsNullOrEmpty(snapshot.QuotaText)
+                ? period + "已用 " + Math.Round(snapshot.UsedMs / 60000.0, 1) + " 分钟；剩余 "
+                  + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟"
+                : snapshot.QuotaText;
             _resetValue.Text = snapshot.ResetText;
             _processValue.Text = snapshot.ProcessSummaries.Count == 0 ? "当前没有检测到被管控程序"
                 : string.Join(Environment.NewLine, snapshot.ProcessSummaries.ToArray());
@@ -3367,7 +3372,9 @@ namespace SoftwareGuard
             actions.Add(_cfg.EmergencyLocked ? "紧急锁定已启用（不计时，需家长口令解除）" : "紧急锁定：未启用");
             return new OverviewSnapshot(summary, weekly, UsedForQuotaMs(), RemainingMs(),
                 _overviewProcessSummaries, bridge, permission, status,
-                "桌面端（唯一策略权威）；浏览器端只读本策略快照",
+                _cfg.BridgeEnabled
+                    ? "桌面端（唯一策略权威）；浏览器端只读本策略快照"
+                    : "桌面端（唯一策略权威）；浏览器桥接未启用，网页计时由插件本地独立计算",
                 quotaText, UsageSummary.ResetText(weekly, now), string.Join("；", actions.ToArray()), null);
         }
 
@@ -5486,7 +5493,7 @@ namespace SoftwareGuard
 
                 check("桥接状态区分未启用/已启用未启动/尚无连接/最近连接",
                     BridgeConnectionText.Describe(false, false, 17866, 0) == "未启用（浏览器插件独立计时）"
-                    && BridgeConnectionText.Describe(true, false, 17866, 0) == "已启用但本机接口未启动"
+                    && BridgeConnectionText.Describe(true, false, 17866, 0).StartsWith("已启用但本机接口未启动")
                     && BridgeConnectionText.Describe(true, true, 17866, 0) == "本机接口已启动 · 127.0.0.1:17866 · 尚无浏览器连接"
                     && BridgeConnectionText.Describe(true, true, 17866, now8.ToUniversalTime().Ticks)
                         .StartsWith("本机接口已启动 · 127.0.0.1:17866 · 浏览器最近连接 "));
@@ -5509,6 +5516,14 @@ namespace SoftwareGuard
                     "桌面端", "今日", "重置", "状态", 3);
                 check("待同步队列接入后显示真实条数",
                     snapshot8Queued.PendingSyncCount == 3 && snapshot8Queued.PendingSyncText == "离线待同步 3 条");
+                // 用量卡片只能出现一份数值：QuotaText 与旧拼段叠加会造成整句重复。
+                using (var usageForm = new OverviewForm(snapshot8, delegate { }))
+                {
+                    var usageCardText = usageForm.UsageCardText;
+                    var occurrences = (usageCardText.Length - usageCardText.Replace("已用", "").Length) / "已用".Length;
+                    check("概览用量卡片不重复显示同一组数值（出现次数=" + occurrences + "）",
+                        occurrences == 1 && usageCardText == weekText);
+                }
                 check("旧 8 参快照构造保持兼容且不出现含糊「暂停」文案",
                     new OverviewSnapshot("摘要", false, 0, 0, new string[0], "桥接", "管理员", "运行中")
                         .PendingSyncText.Contains("队列尚未启用"));
@@ -5534,27 +5549,54 @@ namespace SoftwareGuard
                 server.Start();
                 try
                 {
-                    Func<string, long, string> call = (token, ignored) => {
-                        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + freePort + "/sg/v2/policy");
-                        req.Method = "GET";
+                    Func<string, string, string, string> request = (httpMethod, httpPath, body) => {
+                        var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + freePort + httpPath);
+                        req.Method = httpMethod;
                         req.Timeout = 3000;
                         req.Proxy = null;
-                        if (token != null) req.Headers["x-sg-token"] = token;
+                        req.Headers["x-sg-token"] = "SELFTESTTOKEN";
+                        if (body != null)
+                        {
+                            var bytes = Encoding.UTF8.GetBytes(body);
+                            req.ContentType = "application/json";
+                            req.ContentLength = bytes.Length;
+                            using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
+                        }
                         using (var resp = (HttpWebResponse)req.GetResponse())
                         using (var reader = new StreamReader(resp.GetResponseStream()))
                             return reader.ReadToEnd();
                     };
                     var beforeAny = server.LastSuccessUtcTicks;
                     var badTokenFailed = false;
-                    try { call("WRONG", 0); }
+                    try
+                    {
+                        var badReq = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + freePort + "/sg/v2/policy");
+                        badReq.Method = "GET";
+                        badReq.Timeout = 3000;
+                        badReq.Proxy = null;
+                        badReq.Headers["x-sg-token"] = "WRONG";
+                        using (var resp = (HttpWebResponse)badReq.GetResponse()) { }
+                    }
                     catch (WebException) { badTokenFailed = true; }
                     var afterBad = server.LastSuccessUtcTicks;
-                    var body = call("SELFTESTTOKEN", 0);
-                    var afterGood = server.LastSuccessUtcTicks;
+                    var policyBody = request("GET", "/sg/v2/policy", null);
+                    var afterPolicy = server.LastSuccessUtcTicks;
+                    var statusBody = request("GET", "/sg/status", null);
+                    var afterStatus = server.LastSuccessUtcTicks;
+                    var addBody = request("POST", "/sg/add", "{\"ms\":1000,\"source\":\"web\"}");
+                    var afterAdd = server.LastSuccessUtcTicks;
+                    var intervalBody = request("POST", "/sg/v2/intervals",
+                        "{\"eventId\":\"e1\",\"sessionId\":\"s1\",\"startUtc\":\"2030-01-01T00:00:00Z\","
+                        + "\"endUtc\":\"2030-01-01T00:00:10Z\",\"source\":\"web\",\"target\":\"game.example\"}");
+                    var afterInterval = server.LastSuccessUtcTicks;
                     check("桥接仅在成功应答后记录最近连接时间",
-                        beforeAny == 0 && badTokenFailed && afterBad == 0 && afterGood > 0
-                        && body.Contains("schemaVersion")
-                        && BridgeConnectionText.Describe(true, true, freePort, afterGood).Contains("浏览器最近连接"));
+                        beforeAny == 0 && badTokenFailed && afterBad == 0 && afterPolicy > 0
+                        && policyBody.Contains("schemaVersion")
+                        && BridgeConnectionText.Describe(true, true, freePort, afterPolicy).Contains("浏览器最近连接"));
+                    // 四个成功路径（policy/status/add/interval）必须都打点：漏任一处则对应 after 不前进。
+                    check("桥接四个成功路径都更新最近连接时间（policy/status/add/interval）",
+                        afterStatus > afterPolicy && afterAdd > afterStatus && afterInterval > afterAdd
+                        && statusBody.Contains("ok") && addBody.Contains("ok") && intervalBody.Contains("ok"));
                 }
                 finally { server.Stop(); }
             }

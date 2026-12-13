@@ -32,3 +32,17 @@
 - 仅验证 `AutoScaleMode.Dpi` 配置与 100%/150% **等效窗口尺寸**布局，未切换真实系统 DPI，不声称验证高 DPI 显示器行为。
 - `ShowUsage()` 保持原无口令行为；如需家长口令门槛应另立任务，本任务未擅自加。
 - 桥接“最近连接”是内存态，桌面进程重启后清零，属预期。
+
+## 审查修复（独立复审 NEEDS FIXES → 已修）
+
+独立复审提出 2 项 Important、5 项 Minor。已核实并处理：
+
+1. **用量卡片整句重复（Important，确认成立）**：`RefreshSnapshot` 先拼「已用/剩余」再叠加 `QuotaText`，而两者同源，渲染成「今日已用 10 分钟；剩余 50 分钟；今日已用 10 分钟；剩余 50 分钟（额度 60 分钟）」。改为：有 `QuotaText` 时只显示它，旧拼段仅作空值兜底。新增 `OverviewForm.UsageCardText` 与断言「`已用` 只出现 1 次且等于 `weekText`」，变异回旧写法可复现失败。
+2. **桥接打点自检只覆盖 policy 一条路径（Important，确认成立）**：原测试只打 `/sg/v2/policy`，删掉 `/sg/status`、`/sg/add`、`/sg/v2/intervals` 任一处 `MarkSuccess()` 都测不出。改为依次请求四个成功端点并断言 tick 单调递增（`afterStatus > afterPolicy > afterAdd > afterInterval` 链式）。变异删掉 status 打点 → 该断言失败。
+3. **`PolicySource` 与桥接关闭态矛盾（Minor，确认成立）**：桥接关闭时扩展不读本策略，原文案仍写「浏览器端只读本策略快照」。改为按 `_cfg.BridgeEnabled` 分流。
+4. **「已启用但本机接口未启动」未区分启动失败（Minor，确认成立）**：文案改为「已启用但本机接口未启动（或启动失败，详见日志）」；原因已写日志。
+5. **「状态时间戳可能冻结」（Minor，经核实不成立）**：`TickCore` 每秒调用 `_overview.RefreshSnapshot(BuildOverviewSnapshot())`（Guard.cs:2799），`DateTime.Now` 每 tick 重取，不冻结。未改代码。
+6. **`LayoutCardWidths` 冗余赋值（Minor，部分成立但不改）**：`stack.Width` 受 Dock 布局回写属冗余，但 Label 宽度在 `AutoScroll` 容器内不会自动跟随，保留递归设置是必要的；删除整个处理器会让卡片在窗口放大后仍停在窄宽度。保留，已知冗余。
+7. **自检端口探测窗口（Minor，不改）**：仅本机自检，失败会以 `FAIL` 显示而非静默通过，可接受。
+
+复核：隔离编译 `CSC_EXIT=0`，`--selftest` **115 passed, 0 failed**（新增 2 条断言）；`bridge-contract` PASS；`background` 27/27；`git diff --check` 通过；变异测试两处均能触发对应失败后已还原。
