@@ -124,8 +124,40 @@ namespace SoftwareGuard
         }
     }
 
+    public static class DiagnosticRateLimiter
+    {
+        private static readonly object Sync = new object();
+        private static readonly TimeSpan Retention = TimeSpan.FromMinutes(10);
+        private const int MaximumEntries = 1024;
+
+        public static bool ShouldReport(string key, DateTime nowUtc, TimeSpan interval, IDictionary<string, DateTime> state)
+        {
+            if (string.IsNullOrEmpty(key)) throw new ArgumentException("A diagnostic key is required.", "key");
+            if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("nowUtc must be UTC.", "nowUtc");
+            if (interval < TimeSpan.Zero) throw new ArgumentOutOfRangeException("interval");
+            if (state == null) throw new ArgumentNullException("state");
+            lock (Sync)
+            {
+                foreach (var staleKey in state.Where(pair => nowUtc >= pair.Value && nowUtc - pair.Value > Retention)
+                    .Select(pair => pair.Key).ToList()) state.Remove(staleKey);
+                DateTime previous;
+                if (state.TryGetValue(key, out previous) && nowUtc - previous < interval) return false;
+                if (!state.ContainsKey(key) && state.Count >= MaximumEntries)
+                {
+                    var oldest = state.OrderBy(pair => pair.Value).First();
+                    state.Remove(oldest.Key);
+                }
+                state[key] = nowUtc;
+                return true;
+            }
+        }
+    }
+
     public static class ProcessAccounting
     {
+        private static readonly Dictionary<string, DateTime> DiagnosticState = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        private static readonly TimeSpan DiagnosticInterval = TimeSpan.FromSeconds(60);
+
         public sealed class TargetProcess
         {
             public int ProcessId { get; internal set; }
@@ -155,8 +187,9 @@ namespace SoftwareGuard
             try { startTicks = readStartTimeUtcTicks(); }
             catch (Exception ex)
             {
-                try { if (diagnose != null) diagnose("目标进程身份读取失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
-                return false;
+                try { if (diagnose != null) diagnose("目标进程身份读取失败，紧急锁定时按 unknown PID 保守处置：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
+                snapshot = new TargetProcess { ProcessId = processId, Name = processName, StartTimeUtcTicks = 0, SessionId = null, HasVisibleWindow = false };
+                return true;
             }
             snapshot = new TargetProcess {
                 ProcessId = processId,
@@ -213,6 +246,38 @@ namespace SoftwareGuard
             return ScanTargetProcesses(names, folders, null, diagnose);
         }
 
+        internal static bool TryReportScanDiagnostic(bool processExited, string key, string message,
+            Action<string> diagnose, DateTime nowUtc, IDictionary<string, DateTime> state)
+        {
+            if (processExited)
+            {
+                Trace.WriteLine(message);
+                return false;
+            }
+            if (!DiagnosticRateLimiter.ShouldReport(key, nowUtc, DiagnosticInterval, state)) return false;
+            try { if (diagnose != null) diagnose(message); } catch { }
+            return diagnose != null;
+        }
+
+        private static string DiagnosticFailureKind(string message)
+        {
+            if (message.StartsWith("目标进程身份读取失败", StringComparison.Ordinal)) return "identity";
+            if (message.StartsWith("目标进程窗口状态读取失败", StringComparison.Ordinal)) return "window";
+            return "snapshot";
+        }
+
+        private static string DiagnosticKey(int processId, string processName, string failureKind, long startTimeUtcTicks)
+        {
+            var key = processId.ToString(CultureInfo.InvariantCulture) + "|" + (processName ?? "") + "|" + failureKind;
+            return startTimeUtcTicks > 0 ? key + "|start=" + startTimeUtcTicks.ToString(CultureInfo.InvariantCulture) : key;
+        }
+
+        private static long TryReadStartTimeTicks(Process process)
+        {
+            try { return process.StartTime.ToUniversalTime().Ticks; }
+            catch { return 0; }
+        }
+
         public static List<TargetProcess> ScanTargetProcesses(HashSet<string> names, List<string> folders,
             Dictionary<int, string> processPaths, Action<string> diagnose)
         {
@@ -252,8 +317,8 @@ namespace SoftwareGuard
                         Action<string> report = message => {
                             var exited = false;
                             try { exited = process.HasExited; } catch { }
-                            if (exited) Trace.WriteLine(message);
-                            else try { if (diagnose != null) diagnose(message); } catch { }
+                            var key = DiagnosticKey(processId, processName, DiagnosticFailureKind(message), TryReadStartTimeTicks(process));
+                            TryReportScanDiagnostic(exited, key, message, diagnose, DateTime.UtcNow, DiagnosticState);
                         };
                         var captured = TryCreateTargetSnapshot(processId, processName,
                             () => process.StartTime.ToUniversalTime().Ticks,
@@ -266,10 +331,10 @@ namespace SoftwareGuard
                     var exited = false;
                     try { exited = process.HasExited; } catch { }
                     if (exited) Trace.WriteLine("Target process exited during scan; skip snapshot.");
-                    else if (isTarget)
-                    {
-                        try { if (diagnose != null) diagnose("目标进程快照扫描失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name); } catch { }
-                    }
+                    var failureMessage = "目标进程快照扫描失败，跳过本 tick：" + processName + " PID=" + processId + " " + ex.GetType().Name;
+                    var key = DiagnosticKey(processId, processName, "snapshot", TryReadStartTimeTicks(process));
+                    if (exited || isTarget)
+                        TryReportScanDiagnostic(exited, key, failureMessage, diagnose, DateTime.UtcNow, DiagnosticState);
                 }
             }
             return result;
@@ -317,6 +382,8 @@ namespace SoftwareGuard
     {
         public int Revision { get; set; }
         public bool EmergencyLocked { get; set; }
+        public string TemporaryAllowUntilUtc { get; set; }
+        public string EmergencyLockSinceUtc { get; set; }
         public int DailyMinutes { get; set; }
         public int WarnSeconds { get; set; }
         public int GraceSeconds { get; set; }
@@ -357,6 +424,8 @@ namespace SoftwareGuard
             DailyMinutes = 60;
             Revision = 0;
             EmergencyLocked = false;
+            TemporaryAllowUntilUtc = null;
+            EmergencyLockSinceUtc = null;
             WarnSeconds = 30;
             GraceSeconds = 15;
             KillProcess = true;
@@ -444,6 +513,11 @@ namespace SoftwareGuard
             Exceptions = cleanEx;
             if (Targets == null) Targets = new List<Target>();
             Revision = Math.Max(0, Revision);
+            DateTime? temporaryAllowUntil = ConfigUtc.Parse(TemporaryAllowUntilUtc);
+            TemporaryAllowUntilUtc = temporaryAllowUntil.HasValue && temporaryAllowUntil.Value > DateTime.UtcNow
+                ? ConfigUtc.Format(temporaryAllowUntil.Value) : null;
+            DateTime? emergencyLockSince = ConfigUtc.Parse(EmergencyLockSinceUtc);
+            EmergencyLockSinceUtc = emergencyLockSince.HasValue ? ConfigUtc.Format(emergencyLockSince.Value) : null;
             DailyMinutes = Math.Max(0, Math.Min(720, DailyMinutes));
             WarnSeconds = Math.Max(5, Math.Min(300, WarnSeconds));
             GraceSeconds = Math.Max(0, Math.Min(300, GraceSeconds));
@@ -476,6 +550,58 @@ namespace SoftwareGuard
             AlertCountdown = AlertCountdown.Length > 60 ? AlertCountdown.Substring(0, 60) : AlertCountdown;
             AlertButton = AlertButton.Length > 12 ? AlertButton.Substring(0, 12) : AlertButton;
             return this;
+        }
+    }
+
+    internal static class ConfigUtc
+    {
+        public static DateTime? Parse(string value)
+        {
+            DateTime parsed;
+            if (string.IsNullOrWhiteSpace(value) || !DateTime.TryParse(value, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out parsed)) return null;
+            return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
+        }
+
+        public static string Format(DateTime value)
+        {
+            return value.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+        }
+    }
+
+    internal enum AccessDecision
+    {
+        EmergencyLocked,
+        TemporarilyAllowed,
+        AllowedBySchedule,
+        BlockedBySchedule
+    }
+
+    internal static class AccessPolicy
+    {
+        public static AccessDecision Decide(bool emergencyLocked, DateTime? temporaryAllowUntilUtc,
+            bool normalAllowed, DateTime nowUtc)
+        {
+            if (emergencyLocked) return AccessDecision.EmergencyLocked;
+            if (temporaryAllowUntilUtc.HasValue && nowUtc.ToUniversalTime() < temporaryAllowUntilUtc.Value.ToUniversalTime())
+                return AccessDecision.TemporarilyAllowed;
+            return normalAllowed ? AccessDecision.AllowedBySchedule : AccessDecision.BlockedBySchedule;
+        }
+
+        public static bool ShouldImmediatelyEnforce(bool emergencyLocked, DateTime emergencyLockSinceUtc,
+            DateTime? processStartUtc)
+        {
+            return emergencyLocked && (!processStartUtc.HasValue ||
+                processStartUtc.Value.ToUniversalTime() > emergencyLockSinceUtc.ToUniversalTime());
+        }
+
+        public static List<ProcessAccounting.TargetProcess> SelectImmediateTargets(
+            IEnumerable<ProcessAccounting.TargetProcess> targets, bool emergencyLocked, DateTime? emergencyLockSinceUtc)
+        {
+            if (!emergencyLocked || targets == null) return new List<ProcessAccounting.TargetProcess>();
+            var since = emergencyLockSinceUtc.HasValue ? emergencyLockSinceUtc.Value.ToUniversalTime() : DateTime.MinValue;
+            return targets.Where(target => target != null && ShouldImmediatelyEnforce(true, since,
+                target.StartTimeUtcTicks > 0 ? (DateTime?)new DateTime(target.StartTimeUtcTicks, DateTimeKind.Utc) : null)).ToList();
         }
     }
 
@@ -985,7 +1111,9 @@ namespace SoftwareGuard
                 overrides = PolicyWindowContract.Map(config.Exceptions),
                 timerMode = config.TimerMode,
                 emergencyLocked = config.EmergencyLocked,
-                temporaryAllowUntilUtc = now < pausedUntil ? pausedUntil.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture) : null,
+                temporaryAllowUntilUtc = ConfigUtc.Parse(config.TemporaryAllowUntilUtc).HasValue &&
+                    ConfigUtc.Parse(config.TemporaryAllowUntilUtc).Value > now.ToUniversalTime()
+                    ? ConfigUtc.Format(ConfigUtc.Parse(config.TemporaryAllowUntilUtc).Value) : null,
                 extensionEnabled = config.ExtensionEnabled
             };
             return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
@@ -1698,7 +1826,6 @@ namespace SoftwareGuard
         private bool _alertLogged;
         private DateTime _violationSince = DateTime.MinValue;
         private DateTime _lastTick = DateTime.MinValue;
-        private DateTime _pausedUntil = DateTime.MinValue;
         private List<string> _childCache = new List<string>();
         private DateTime _childCacheAt = DateTime.MinValue;
 
@@ -1739,7 +1866,8 @@ namespace SoftwareGuard
             var menu = new ContextMenuStrip();
             menu.Items.Add("设置…", null, (s, e) => OpenSettings());
             menu.Items.Add("今日用量", null, (s, e) => ShowUsage());
-            menu.Items.Add("暂停 1 小时", null, (s, e) => PauseOneHour());
+            menu.Items.Add("临时放行 1 小时", null, (s, e) => PauseOneHour());
+            menu.Items.Add("紧急锁定/解除", null, (s, e) => ToggleEmergencyLock());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, (s, e) => Quit());
             _tray.ContextMenuStrip = menu;
@@ -2026,7 +2154,11 @@ namespace SoftwareGuard
         private bool Allowed(DateTime now, out string reason)
         {
             reason = "";
-            if (now < _pausedUntil) return true;               // 家长手动暂停
+            var normalAllowed = InWindow(now) && RemainingMs() > 0;
+            var decision = AccessPolicy.Decide(_cfg.EmergencyLocked, ConfigUtc.Parse(_cfg.TemporaryAllowUntilUtc),
+                normalAllowed, now.ToUniversalTime());
+            if (decision == AccessDecision.EmergencyLocked) { reason = "家长已启用紧急锁定"; return false; }
+            if (decision == AccessDecision.TemporarilyAllowed) return true;
             if (!InWindow(now)) { reason = "不在允许时段"; return false; }
             if (RemainingMs() <= 0)
             {
@@ -2353,6 +2485,14 @@ namespace SoftwareGuard
             // 运行口径按匹配进程存活；窗口/前台信息只用于另外两档和提示。
             var processSnapshot = ProcessAccounting.ScanTargetProcesses(targets, folders,
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
+            var immediateTargets = AccessPolicy.SelectImmediateTargets(processSnapshot, _cfg.EmergencyLocked,
+                ConfigUtc.Parse(_cfg.EmergencyLockSinceUtc));
+            if (immediateTargets.Count > 0)
+            {
+                AppendLog("紧急锁定：检测到锁定后启动或身份未知的目标程序，立即执行限制");
+                Enforce(immediateTargets);
+                return;
+            }
             var foregroundTarget = isPlaying;
             var visibleTarget = processSnapshot.Any(p => p.HasVisibleWindow);
             var anyTarget = processSnapshot.Count > 0;
@@ -2366,7 +2506,7 @@ namespace SoftwareGuard
                 if (delta > 0)
                 {
                     var sessionEnd = now.ToUniversalTime();
-                    var eligible = processSnapshot.AsEnumerable();
+                    var eligible = processSnapshot.Where(p => p.StartTimeUtcTicks > 0).AsEnumerable();
                     if (_cfg.TimerMode == "foreground")
                     {
                         var foregroundSnapshot = ProcessAccounting.SelectForegroundTarget(processSnapshot, fgInfo.ProcessId);
@@ -2424,7 +2564,7 @@ namespace SoftwareGuard
                 _bridge = new BridgeServer(_cfg.BridgePort, _cfg.BridgeToken,
                     () => BridgeStatus(),
                     (ms, source) => BridgeAdd(ms, source),
-                    () => DesktopBridgeContract.BuildPolicySnapshot(_cfg, _usage, DateTime.Now, _pausedUntil),
+                    () => DesktopBridgeContract.BuildPolicySnapshot(_cfg, _usage, DateTime.Now, DateTime.MinValue),
                     interval => BridgeInterval(interval));
                 _bridge.Start();
                 AppendLog("本机接口已启动：127.0.0.1:" + _cfg.BridgePort);
@@ -2471,7 +2611,8 @@ namespace SoftwareGuard
                 { "weekUsedMs", Math.Round(WeekUsedMs()) },
                 { "remainingMs", Math.Round(RemainingMs()) },
                 { "extensionEnabled", _cfg.ExtensionEnabled },
-                { "paused", DateTime.Now < _pausedUntil },
+                { "paused", ConfigUtc.Parse(_cfg.TemporaryAllowUntilUtc).HasValue &&
+                    DateTime.UtcNow < ConfigUtc.Parse(_cfg.TemporaryAllowUntilUtc).Value },
                 { "version", "1.8.2" },
             };
         }
@@ -2700,6 +2841,12 @@ namespace SoftwareGuard
 
         private void Enforce()
         {
+            Enforce(null);
+        }
+
+        private void Enforce(IEnumerable<ProcessAccounting.TargetProcess> onlyTargets)
+        {
+            var selected = onlyTargets == null ? null : onlyTargets.ToDictionary(target => target.ProcessId);
             var targets = ActiveNames();
             var folders = TargetFolders();
             var done = new List<string>();
@@ -2710,6 +2857,16 @@ namespace SoftwareGuard
             {
                 {
                     var pname = p.ProcessName.ToLowerInvariant() + ".exe";
+                    if (selected != null)
+                    {
+                        ProcessAccounting.TargetProcess expected;
+                        if (!selected.TryGetValue(p.Id, out expected)) continue;
+                        if (expected.StartTimeUtcTicks > 0)
+                        {
+                            try { if (p.StartTime.ToUniversalTime().Ticks != expected.StartTimeUtcTicks) continue; }
+                            catch { continue; }
+                        }
+                    }
                     var hit = targets.Contains(pname);
                     if (!hit && needPath)
                     {
@@ -2766,10 +2923,47 @@ namespace SoftwareGuard
         // ---------- 菜单 ----------
         private void PauseOneHour()
         {
-            if (!AskPassword("暂停管控")) return;
-            _pausedUntil = DateTime.Now.AddHours(1);
-            _tray.ShowBalloonTip(4000, "软件时长守护", "已暂停管控 1 小时。", ToolTipIcon.Info);
-            AppendLog("家长暂停 1 小时");
+            if (!AskPassword("临时放行 1 小时")) return;
+            try
+            {
+                var next = _json.Deserialize<Config>(_json.Serialize(_cfg));
+                next.TemporaryAllowUntilUtc = ConfigUtc.Format(DateTime.UtcNow.AddHours(1));
+                next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+                SaveConfig(next);
+                _cfg = next;
+                _tray.ShowBalloonTip(4000, "软件时长守护", "已临时放行 1 小时，用量仍会累计。", ToolTipIcon.Info);
+                AppendLog("家长设置临时放行 1 小时");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("临时放行保存失败，运行状态未变更：" + ex.GetType().Name + " " + ex.Message);
+                _tray.ShowBalloonTip(4000, "软件时长守护", "临时放行未生效，配置保存失败。", ToolTipIcon.Error);
+            }
+        }
+
+        private void ToggleEmergencyLock()
+        {
+            if (!AskPassword("紧急锁定/解除")) return;
+            if (_cfg.EmergencyLocked && MessageBox.Show("确认解除紧急锁定？", "家长确认",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            try
+            {
+                var next = _json.Deserialize<Config>(_json.Serialize(_cfg));
+                next.EmergencyLocked = !_cfg.EmergencyLocked;
+                next.EmergencyLockSinceUtc = next.EmergencyLocked ? ConfigUtc.Format(DateTime.UtcNow) : null;
+                next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+                SaveConfig(next);
+                _cfg = next;
+                _violationSince = DateTime.MinValue;
+                var text = next.EmergencyLocked ? "已启用紧急锁定。" : "已解除紧急锁定。";
+                _tray.ShowBalloonTip(4000, "软件时长守护", text, ToolTipIcon.Warning);
+                AppendLog(next.EmergencyLocked ? "家长启用紧急锁定" : "家长解除紧急锁定");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("紧急锁定状态保存失败，运行状态未变更：" + ex.GetType().Name + " " + ex.Message);
+                _tray.ShowBalloonTip(4000, "软件时长守护", "紧急锁定状态未变更，配置保存失败。", ToolTipIcon.Error);
+            }
         }
 
         private void ShowUsage()
@@ -4242,6 +4436,76 @@ namespace SoftwareGuard
 
             var epoch = new DateTime(2026, 12, 12, 0, 0, 0, DateTimeKind.Utc);
             Func<long, DateTime> utcMs = ms => epoch.AddMilliseconds(ms);
+            var allowUntil = epoch.AddHours(1);
+            var decisionType = typeof(Config).Assembly.GetType("SoftwareGuard.AccessDecision");
+            var policyType = typeof(Config).Assembly.GetType("SoftwareGuard.AccessPolicy");
+            Func<bool, DateTime?, bool, DateTime, object> decide = (locked, until, normal, now) =>
+            {
+                if (policyType == null || decisionType == null) return null;
+                var method = policyType.GetMethod("Decide");
+                return method == null ? null : method.Invoke(null, new object[] { locked, until, normal, now });
+            };
+            Func<string, object> decision = name => decisionType == null ? null : Enum.Parse(decisionType, name);
+            Func<bool, DateTime?, bool, DateTime, string, bool> matchesDecision = (locked, until, normal, now, expected) =>
+                policyType != null && decisionType != null && policyType.GetMethod("Decide") != null &&
+                object.Equals(decide(locked, until, normal, now), decision(expected));
+            check("策略状态矩阵：正常规则允许时放行",
+                  matchesDecision(false, null, true, epoch, "AllowedBySchedule"));
+            check("策略状态矩阵：正常规则拒绝时拦截",
+                  matchesDecision(false, null, false, epoch, "BlockedBySchedule"));
+            check("策略状态矩阵：临时放行优先于时段和额度",
+                  matchesDecision(false, allowUntil, false, epoch, "TemporarilyAllowed"));
+            check("策略状态矩阵：紧急锁定优先于临时放行",
+                  matchesDecision(true, allowUntil, true, epoch, "EmergencyLocked"));
+            check("策略状态矩阵：临时放行截止点到期即恢复正常策略",
+                  matchesDecision(false, allowUntil, false, allowUntil, "BlockedBySchedule"));
+            check("策略状态矩阵：解除锁定后未过期临时放行仍有效",
+                  matchesDecision(false, allowUntil, false, epoch.AddMinutes(30), "TemporarilyAllowed"));
+            var immediateMethod = policyType == null ? null : policyType.GetMethod("ShouldImmediatelyEnforce");
+            var immediate = immediateMethod == null ? false :
+                (bool)immediateMethod.Invoke(null, new object[] { true, epoch, (DateTime?)epoch.AddTicks(1) });
+            var oldTarget = immediateMethod != null && !(bool)immediateMethod.Invoke(null,
+                new object[] { true, epoch, (DateTime?)epoch });
+            var unknownStart = immediateMethod != null && (bool)immediateMethod.Invoke(null,
+                new object[] { true, epoch, (DateTime?)null });
+            check("紧急锁定：锁定后启动目标立即处理、旧目标走普通宽限、身份读取失败保守处理",
+                  immediate && oldTarget && unknownStart);
+            var selectImmediateMethod = policyType == null ? null : policyType.GetMethod("SelectImmediateTargets");
+            var oldTargetProcess = new ProcessAccounting.TargetProcess { ProcessId = 71, Name = "old.exe", StartTimeUtcTicks = epoch.Ticks, SessionId = "process:71:" + epoch.Ticks.ToString(CultureInfo.InvariantCulture) };
+            var newTargetProcess = new ProcessAccounting.TargetProcess { ProcessId = 72, Name = "new.exe", StartTimeUtcTicks = epoch.AddTicks(1).Ticks, SessionId = "process:72:" + epoch.AddTicks(1).Ticks.ToString(CultureInfo.InvariantCulture) };
+            var unknownTargetProcess = new ProcessAccounting.TargetProcess { ProcessId = 73, Name = "unknown.exe", StartTimeUtcTicks = 0, SessionId = null };
+            var selectedImmediate = selectImmediateMethod == null ? null :
+                selectImmediateMethod.Invoke(null, new object[] { new[] { oldTargetProcess, newTargetProcess, unknownTargetProcess }, true, (DateTime?)epoch });
+            var selectedPids = selectedImmediate as IEnumerable<ProcessAccounting.TargetProcess>;
+            var selectedPidList = selectedPids == null ? new List<int>() : selectedPids.Select(p => p.ProcessId).ToList();
+            check("紧急锁定目标隔离：锁定前进程只走宽限，锁定后及身份未知仅立即选择",
+                  selectImmediateMethod != null && selectedPidList.SequenceEqual(new[] { 72, 73 }));
+            var configJson = new JavaScriptSerializer();
+            var persistentConfig = Config.CreateDefault();
+            var allowProperty = typeof(Config).GetProperty("TemporaryAllowUntilUtc");
+            var lockSinceProperty = typeof(Config).GetProperty("EmergencyLockSinceUtc");
+            if (allowProperty != null) allowProperty.SetValue(persistentConfig, allowUntil.ToString("o", CultureInfo.InvariantCulture), null);
+            if (lockSinceProperty != null) lockSinceProperty.SetValue(persistentConfig, epoch.ToString("o", CultureInfo.InvariantCulture), null);
+            persistentConfig.EmergencyLocked = true;
+            var persistedConfigPath = Path.Combine(Path.GetTempPath(), "sg-config-selftest-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                File.WriteAllText(persistedConfigPath, configJson.Serialize(persistentConfig), new UTF8Encoding(false));
+                var reloadedConfig = new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(persistedConfigPath, Encoding.UTF8));
+                check("配置文件真实保存并重启恢复独立持久两态与原截止点",
+                      allowProperty != null && lockSinceProperty != null && reloadedConfig.EmergencyLocked &&
+                      (string)allowProperty.GetValue(reloadedConfig, null) == (string)allowProperty.GetValue(persistentConfig, null) &&
+                      (string)lockSinceProperty.GetValue(reloadedConfig, null) == (string)lockSinceProperty.GetValue(persistentConfig, null));
+                var legacyConfig = configJson.Deserialize<Config>("{\"DailyMinutes\":45}").Normalize();
+                check("旧配置迁移：缺少锁定/放行字段时安全默认为未锁定且无放行",
+                      !legacyConfig.EmergencyLocked && allowProperty != null && allowProperty.GetValue(legacyConfig, null) == null &&
+                      lockSinceProperty != null && lockSinceProperty.GetValue(legacyConfig, null) == null);
+                var badConfig = configJson.Deserialize<Config>("{\"TemporaryAllowUntilUtc\":\"not-a-date\",\"EmergencyLocked\":true,\"EmergencyLockSinceUtc\":\"not-a-date\"}").Normalize();
+                check("坏时间字段归一安全：丢弃无效放行截止并清理无效锁定起点",
+                      badConfig != null && allowProperty != null && allowProperty.GetValue(badConfig, null) == null &&
+                      badConfig.EmergencyLocked && lockSinceProperty != null && lockSinceProperty.GetValue(badConfig, null) == null);
+            }
+            finally { try { if (File.Exists(persistedConfigPath)) File.Delete(persistedConfigPath); } catch { } }
             check("区间并集：部分重叠", IntervalLedger.UnionMilliseconds(new[] {
                 new UtcInterval(utcMs(0), utcMs(10000)),
                 new UtcInterval(utcMs(5000), utcMs(15000))
@@ -4297,14 +4561,29 @@ namespace SoftwareGuard
             check("隔离进程集成：真实进程扫描识别当前测试进程并有稳定生命周期 ID",
                   scannedSelf.Any(p => p.ProcessId == Process.GetCurrentProcess().Id &&
                                        p.SessionId == ProcessAccounting.SessionId(p.ProcessId, p.StartTimeUtcTicks)));
+            var diagnosticState = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+            var diagnosticStart = epoch;
+            var diagnosticKey = "pid=777|target.exe|identity|start=100";
+            var diagnosticRateAssertions =
+                DiagnosticRateLimiter.ShouldReport(diagnosticKey, diagnosticStart, TimeSpan.FromSeconds(60), diagnosticState) &&
+                !DiagnosticRateLimiter.ShouldReport(diagnosticKey, diagnosticStart.AddSeconds(10), TimeSpan.FromSeconds(60), diagnosticState) &&
+                DiagnosticRateLimiter.ShouldReport(diagnosticKey, diagnosticStart.AddSeconds(61), TimeSpan.FromSeconds(60), diagnosticState) &&
+                DiagnosticRateLimiter.ShouldReport("pid=778|target.exe|identity|start=100", diagnosticStart.AddSeconds(10), TimeSpan.FromSeconds(60), diagnosticState);
+            check("进程诊断限频：同生命周期同类 60 秒最多一次，不同进程独立报告", diagnosticRateAssertions);
+            int exitedRaceCallbacks = 0;
+            var exitedRaceReported = ProcessAccounting.TryReportScanDiagnostic(true, diagnosticKey,
+                "injected exited-process race", message => exitedRaceCallbacks++, diagnosticStart, diagnosticState);
+            check("预期退出竞态只走 Trace 且不调用用户可见诊断回调",
+                  !exitedRaceReported && exitedRaceCallbacks == 0);
             int scanDiagnostics = 0;
             string scanDiagnostic = "";
             ProcessAccounting.TargetProcess rejectedSnapshot;
             var acceptedAfterIdentityError = ProcessAccounting.TryCreateTargetSnapshot(777, "target.exe",
                 delegate { throw new InvalidOperationException("injected identity read failure"); }, delegate { return false; },
                 message => { scanDiagnostics++; scanDiagnostic = message; }, out rejectedSnapshot);
-            check("identity 查询失败有 PID/名称诊断且不生成 running snapshot",
-                  !acceptedAfterIdentityError && rejectedSnapshot == null && scanDiagnostics == 1 &&
+            check("identity 查询失败有 PID/名称诊断且保留 unknown snapshot 供紧急锁定处理",
+                  acceptedAfterIdentityError && rejectedSnapshot != null && rejectedSnapshot.ProcessId == 777 &&
+                  rejectedSnapshot.StartTimeUtcTicks == 0 && rejectedSnapshot.SessionId == null && scanDiagnostics == 1 &&
                   scanDiagnostic.Contains("777") && scanDiagnostic.Contains("target.exe"));
             ProcessAccounting.TargetProcess windowErrorSnapshot;
             var acceptedAfterWindowError = ProcessAccounting.TryCreateTargetSnapshot(778, "target.exe",
