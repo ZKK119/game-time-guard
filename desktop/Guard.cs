@@ -124,6 +124,138 @@ namespace SoftwareGuard
         }
     }
 
+    public static class ProcessAccounting
+    {
+        public sealed class TargetProcess
+        {
+            public int ProcessId { get; internal set; }
+            public string Name { get; internal set; }
+            public long StartTimeUtcTicks { get; internal set; }
+            public string SessionId { get; internal set; }
+            public bool HasVisibleWindow { get; internal set; }
+        }
+
+        public static string SessionId(int processId, long startTimeUtcTicks)
+        {
+            return "process:" + processId.ToString(CultureInfo.InvariantCulture) + ":" +
+                   startTimeUtcTicks.ToString(CultureInfo.InvariantCulture);
+        }
+
+        public static bool ShouldCount(string timerMode, bool foregroundTarget, bool anyTarget, bool visibleTarget)
+        {
+            if (timerMode == "running") return anyTarget;
+            if (timerMode == "visible") return visibleTarget;
+            return foregroundTarget;
+        }
+
+        public static bool TryCreateInterval(DateTime lastUtc, DateTime nowUtc, int maxGapMilliseconds, out UtcInterval interval)
+        {
+            interval = default(UtcInterval);
+            if (lastUtc.Kind != DateTimeKind.Utc || nowUtc.Kind != DateTimeKind.Utc || nowUtc <= lastUtc) return false;
+            var delta = (nowUtc - lastUtc).TotalMilliseconds;
+            if (delta > maxGapMilliseconds) return false;
+            interval = new UtcInterval(lastUtc, nowUtc);
+            return true;
+        }
+
+        public static bool TryCreateProcessInterval(DateTime lastUtc, DateTime nowUtc, DateTime processStartUtc,
+            int maxGapMilliseconds, out UtcInterval interval)
+        {
+            interval = default(UtcInterval);
+            if (lastUtc.Kind != DateTimeKind.Utc || nowUtc.Kind != DateTimeKind.Utc || processStartUtc.Kind != DateTimeKind.Utc || nowUtc <= lastUtc)
+                return false;
+            if ((nowUtc - lastUtc).TotalMilliseconds > maxGapMilliseconds || processStartUtc >= nowUtc) return false;
+            var start = processStartUtc > lastUtc ? processStartUtc : lastUtc;
+            if (nowUtc <= start) return false;
+            interval = new UtcInterval(start, nowUtc);
+            return true;
+        }
+
+        public static List<TargetProcess> ScanTargetProcesses(HashSet<string> names, List<string> folders)
+        {
+            return ScanTargetProcesses(names, folders, null, null);
+        }
+
+        public static List<TargetProcess> ScanTargetProcesses(HashSet<string> names, List<string> folders, Action<string> diagnose)
+        {
+            return ScanTargetProcesses(names, folders, null, diagnose);
+        }
+
+        public static List<TargetProcess> ScanTargetProcesses(HashSet<string> names, List<string> folders,
+            Dictionary<int, string> processPaths, Action<string> diagnose)
+        {
+            var result = new List<TargetProcess>();
+            if (names == null) throw new ArgumentNullException("names");
+            if (folders == null) throw new ArgumentNullException("folders");
+            foreach (var process in Process.GetProcesses())
+            {
+                try
+                {
+                    using (process)
+                    {
+                        var processName = process.ProcessName.ToLowerInvariant() + ".exe";
+                        var path = "";
+                        if (folders.Count > 0)
+                        {
+                            if (processPaths != null) processPaths.TryGetValue(process.Id, out path);
+                            else
+                            {
+                                try { if (process.MainModule != null) path = process.MainModule.FileName ?? ""; }
+                                catch { }
+                            }
+                        }
+                        var matched = names.Contains(processName);
+                        if (!matched && path.Length > 0)
+                        {
+                            var lowerPath = path.ToLowerInvariant();
+                            matched = folders.Any(folder => lowerPath.StartsWith(folder, StringComparison.Ordinal));
+                        }
+                        if (!matched) continue;
+                        long startTicks;
+                        try { startTicks = process.StartTime.ToUniversalTime().Ticks; }
+                        catch (Exception ex)
+                        {
+                            try { if (diagnose != null) diagnose("目标进程身份不可读，本 tick 跳过计时：" + processName + " PID=" + process.Id + " " + ex.GetType().Name); } catch { }
+                            continue;
+                        }
+                        var snapshot = new TargetProcess {
+                            ProcessId = process.Id,
+                            Name = processName,
+                            StartTimeUtcTicks = startTicks,
+                            SessionId = SessionId(process.Id, startTicks),
+                            HasVisibleWindow = false
+                        };
+                        foreach (var window in Native.WindowsOf(process.Id))
+                            if (!Native.IsIconic(window)) { snapshot.HasVisibleWindow = true; break; }
+                        result.Add(snapshot);
+                    }
+                }
+                catch { /* 无法可靠读取进程 identity 时本 tick 不计该进程，避免 PID 复用误归因。 */ }
+            }
+            return result;
+        }
+    }
+
+    public sealed class UsageIntervalEvent
+    {
+        public readonly string EventId;
+        public readonly string SessionId;
+        public readonly DateTime StartUtc;
+        public readonly DateTime EndUtc;
+        public readonly string Source;
+        public readonly string Target;
+
+        public UsageIntervalEvent(string eventId, string sessionId, DateTime startUtc, DateTime endUtc, string source, string target)
+        {
+            EventId = eventId;
+            SessionId = sessionId;
+            StartUtc = startUtc;
+            EndUtc = endUtc;
+            Source = source;
+            Target = target;
+        }
+    }
+
     public static class PolicyWindowContract
     {
         public static Dictionary<string, object> Map(Dictionary<string, DayRule> rules)
@@ -543,6 +675,27 @@ namespace SoftwareGuard
             if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
             var acknowledged = AddEvent(candidate, eventId, sessionId, startUtc, endUtc, source, target, zone);
             if (payloadFingerprint != null) candidate.EventPayloads[eventId] = payloadFingerprint;
+            RebuildDailySummary(candidate);
+            Save(path, candidate, log);
+            return new AddEventResult(candidate, acknowledged);
+        }
+
+        public static AddEventResult AddEventsAndSave(string path, Usage current,
+            IEnumerable<UsageIntervalEvent> events, TimeZoneInfo zone, Action<string> log)
+        {
+            if (current == null) throw new ArgumentNullException("current");
+            if (events == null) throw new ArgumentNullException("events");
+            var batch = events.ToList();
+            if (batch.Count == 0) return new AddEventResult(current, 0);
+            var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
+            if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
+            double acknowledged = 0;
+            foreach (var item in batch)
+            {
+                if (item == null) throw new ArgumentException("Batch contains a null interval event.", "events");
+                acknowledged += AddEvent(candidate, item.EventId, item.SessionId, item.StartUtc, item.EndUtc,
+                    item.Source, item.Target, zone);
+            }
             RebuildDailySummary(candidate);
             Save(path, candidate, log);
             return new AddEventResult(candidate, acknowledged);
@@ -2093,34 +2246,46 @@ namespace SoftwareGuard
             string reason;
             var allowed = Allowed(now, out reason);
 
-            // 计时口径：foreground=前台才算（默认）  visible=有可见窗口就算  running=进程在跑就算
-            var counting = isPlaying;
-            if (!counting && _cfg.TimerMode != "foreground")
-            {
-                var st = TargetState(targets, folders);
-                counting = _cfg.TimerMode == "visible" ? (st == 2) : (st >= 1);
-            }
+            // 运行口径按匹配进程存活；窗口/前台信息只用于另外两档和提示。
+            var processSnapshot = ProcessAccounting.ScanTargetProcesses(targets, folders,
+                folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
+            var foregroundTarget = isPlaying;
+            var visibleTarget = processSnapshot.Any(p => p.HasVisibleWindow);
+            var anyTarget = processSnapshot.Count > 0;
+            var counting = ProcessAccounting.ShouldCount(_cfg.TimerMode, foregroundTarget, anyTarget, visibleTarget);
 
-            if (counting && allowed && idle <= _cfg.IdleSeconds)
+            if (counting && allowed && (_cfg.TimerMode == "running" || idle <= _cfg.IdleSeconds))
             {
                 var delta = (now - last).TotalMilliseconds;
                 if (delta < 0) delta = 0;
-                if (delta > _cfg.IdleSeconds * 1000.0) delta = 0;       // 断档不补记
+                if (delta > _cfg.IdleSeconds * 1000.0) delta = 0;       // 保留断档规则：休眠/长 tick gap 不补记
                 if (delta > 0)
                 {
                     var sessionEnd = now.ToUniversalTime();
-                    var sessionStart = sessionEnd.AddMilliseconds(-delta);
-                    try
+                    var eligible = processSnapshot.AsEnumerable();
+                    if (_cfg.TimerMode == "foreground")
+                        eligible = processSnapshot.Where(p => string.Equals(p.Name, fg, StringComparison.OrdinalIgnoreCase)).Take(1);
+                    else if (_cfg.TimerMode == "visible")
+                        eligible = processSnapshot.Where(p => p.HasVisibleWindow);
+                    var events = eligible.Select(p => {
+                        UtcInterval processInterval;
+                        if (!ProcessAccounting.TryCreateProcessInterval(last.ToUniversalTime(), sessionEnd,
+                            new DateTime(p.StartTimeUtcTicks, DateTimeKind.Utc), (int)(_cfg.IdleSeconds * 1000.0), out processInterval)) return null;
+                        return new UsageIntervalEvent(Guid.NewGuid().ToString("N"), p.SessionId,
+                            processInterval.StartUtc, processInterval.EndUtc, p.Name, p.Name);
+                    }).Where(e => e != null).ToList();
+                    if (events.Count > 0)
                     {
-                        var committed = UsagePersistence.AddEventAndSave(_usagePath, _usage,
-                            Guid.NewGuid().ToString("N"), sessionStart, sessionEnd,
-                            isPlaying ? fg : "(后台运行)", TimeZoneInfo.Local, AppendLog);
-                        _usage = committed.Usage;
-                        UpdateTooltip();
-                    }
-                    catch (Exception ex)
-                    {
-                        try { AppendLog("用量事件提交失败，保留旧账本：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                        try
+                        {
+                            var committed = UsagePersistence.AddEventsAndSave(_usagePath, _usage, events, TimeZoneInfo.Local, AppendLog);
+                            _usage = committed.Usage;
+                            UpdateTooltip();
+                        }
+                        catch (Exception ex)
+                        {
+                            try { AppendLog("用量事件提交失败，保留旧账本：" + ex.GetType().Name + " " + ex.Message); } catch { }
+                        }
                     }
                 }
                 _violationSince = DateTime.MinValue;
@@ -3988,10 +4153,131 @@ namespace SoftwareGuard
                 new UtcInterval(midnight.AddMilliseconds(-5000), midnight.AddMilliseconds(5000)),
                 new UtcInterval(midnight.AddMilliseconds(3000), midnight.AddMilliseconds(8000))
             }) == 13000);
-            check("区间并集：不同来源重叠", IntervalLedger.UnionMilliseconds(new[] {
-                new UtcInterval(utcMs(1000), utcMs(11000)),
-                new UtcInterval(utcMs(6000), utcMs(16000))
-            }) == 15000);
+            check("计时口径：running 不受前台、窗口可见性及 idle 影响",
+                  ProcessAccounting.ShouldCount("running", false, true, false) &&
+                  ProcessAccounting.ShouldCount("running", false, true, true) &&
+                  ProcessAccounting.ShouldCount("running", true, true, true));
+            check("计时口径：foreground/visible 保留原有判定",
+                  ProcessAccounting.ShouldCount("foreground", true, true, false) &&
+                  !ProcessAccounting.ShouldCount("foreground", false, true, true) &&
+                  ProcessAccounting.ShouldCount("visible", false, true, true) &&
+                  !ProcessAccounting.ShouldCount("visible", false, true, false) &&
+                  !ProcessAccounting.ShouldCount("visible", true, true, false));
+            var identityA = ProcessAccounting.SessionId(321, 1000);
+            var identityB = ProcessAccounting.SessionId(321, 2000);
+            check("进程 session identity：PID 相同但 StartTime 不同即为新生命周期",
+                  identityA == ProcessAccounting.SessionId(321, 1000) && identityA != identityB);
+            UtcInterval accepted;
+            check("计时断档：最大 tick gap 以内记账，超过则不补记",
+                  ProcessAccounting.TryCreateInterval(epoch, epoch.AddSeconds(3), 3000, out accepted) &&
+                  accepted.StartUtc == epoch && accepted.EndUtc == epoch.AddSeconds(3) &&
+                  !ProcessAccounting.TryCreateInterval(epoch, epoch.AddSeconds(30), 3000, out accepted));
+            var scannedSelf = ProcessAccounting.ScanTargetProcesses(
+                new HashSet<string>(new[] { Process.GetCurrentProcess().ProcessName + ".exe" }, StringComparer.OrdinalIgnoreCase),
+                new List<string>());
+            check("隔离进程集成：真实进程扫描识别当前测试进程并有稳定生命周期 ID",
+                  scannedSelf.Any(p => p.ProcessId == Process.GetCurrentProcess().Id &&
+                                       p.SessionId == ProcessAccounting.SessionId(p.ProcessId, p.StartTimeUtcTicks)));
+            var processStart = epoch.AddSeconds(5);
+            UtcInterval clipped;
+            check("poll 间启动的目标进程只从真实 StartTime 开始计时",
+                  ProcessAccounting.TryCreateProcessInterval(epoch, epoch.AddSeconds(10), processStart, 15000, out clipped) &&
+                  clipped.StartUtc == processStart && clipped.EndUtc == epoch.AddSeconds(10) &&
+                  IntervalLedger.UnionMilliseconds(new[] { clipped }) == 5000);
+            check("长 tick gap 即使 running 也不生成进程区间",
+                  !ProcessAccounting.TryCreateProcessInterval(epoch, epoch.AddSeconds(30), processStart, 15000, out clipped));
+
+            var fixtureProcess = (Process)null;
+            var fixtureDirectory = Path.Combine(Path.GetTempPath(), "sg-process-fixture-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(fixtureDirectory);
+            try
+            {
+                var fixtureInfo = new ProcessStartInfo {
+                    FileName = System.Reflection.Assembly.GetExecutingAssembly().Location,
+                    Arguments = "--timer-fixture-child",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                fixtureProcess = Process.Start(fixtureInfo);
+                Thread.Sleep(1200);
+                var childTargets = ProcessAccounting.ScanTargetProcesses(
+                    new HashSet<string>(new[] { Path.GetFileName(fixtureInfo.FileName) }, StringComparer.OrdinalIgnoreCase), new List<string>());
+                var fixtureSnapshot = childTargets.FirstOrDefault(p => p.ProcessId == fixtureProcess.Id);
+                var fixtureForeground = false;
+                var fixtureCounted = ProcessAccounting.ShouldCount("running", fixtureForeground, fixtureSnapshot != null,
+                    fixtureSnapshot != null && fixtureSnapshot.HasVisibleWindow);
+                var fixtureNow = DateTime.UtcNow;
+                var fixtureIntervalOk = fixtureSnapshot != null && fixtureCounted &&
+                    ProcessAccounting.TryCreateProcessInterval(fixtureNow.AddSeconds(-5), fixtureNow,
+                        new DateTime(fixtureSnapshot.StartTimeUtcTicks, DateTimeKind.Utc), 5000, out clipped);
+                var fixtureUsagePath = Path.Combine(fixtureDirectory, "usage.json");
+                var fixtureUsage = UsagePersistence.NewUsage(DateTime.Now, fixtureNow.AddSeconds(-5));
+                var fixturePersisted = false;
+                if (fixtureIntervalOk)
+                {
+                    var fixtureEvent = new UsageIntervalEvent(Guid.NewGuid().ToString("N"), fixtureSnapshot.SessionId,
+                        clipped.StartUtc, clipped.EndUtc, fixtureSnapshot.Name, fixtureSnapshot.Name);
+                    var fixtureResult = UsagePersistence.AddEventsAndSave(fixtureUsagePath, fixtureUsage,
+                        new[] { fixtureEvent }, TimeZoneInfo.Local, null);
+                    fixturePersisted = fixtureResult.Usage.UsedMs > 0 &&
+                        UsagePersistence.Load(fixtureUsagePath, DateTime.Now, DateTime.UtcNow, null).UsedMs > 0;
+                }
+                check("隔离后台子进程：非前台且无可见窗口时 running 仍匹配并增长真实账本",
+                      fixtureSnapshot != null && !fixtureSnapshot.HasVisibleWindow && !fixtureForeground &&
+                      fixtureCounted && fixturePersisted);
+                fixtureProcess.Kill();
+                fixtureProcess.WaitForExit();
+                fixtureProcess.Dispose();
+                fixtureProcess = null;
+                var afterFixtureExit = ProcessAccounting.ScanTargetProcesses(
+                    new HashSet<string>(new[] { Path.GetFileName(fixtureInfo.FileName) }, StringComparer.OrdinalIgnoreCase), new List<string>());
+                check("隔离后台子进程退出后下一次真实扫描不再包含该 PID",
+                      !afterFixtureExit.Any(p => p.ProcessId == fixtureSnapshot.ProcessId));
+            }
+            catch (Exception ex) { check("隔离后台子进程账本集成执行成功：" + ex.GetType().Name, false); }
+            finally
+            {
+                if (fixtureProcess != null) { try { if (!fixtureProcess.HasExited) fixtureProcess.Kill(); } catch { } fixtureProcess.Dispose(); }
+                try { if (Directory.Exists(fixtureDirectory)) Directory.Delete(fixtureDirectory, true); } catch { }
+            }
+
+            var multiUsage = UsagePersistence.NewUsage(new DateTime(2026, 12, 12, 12, 0, 0), epoch);
+            var overlapStart = epoch.AddSeconds(1);
+            var overlapEnd = epoch.AddSeconds(6);
+            var overlapBatch = new[] {
+                new UsageIntervalEvent("target-a-event", "pid-1-start-1", overlapStart, overlapEnd, "game-a.exe", "game-a.exe"),
+                new UsageIntervalEvent("target-b-event", "pid-2-start-2", overlapStart, overlapEnd, "game-b.exe", "game-b.exe")
+            };
+            var multiPath = Path.Combine(Path.GetTempPath(), "sg-overlap-selftest-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var multiResult = UsagePersistence.AddEventsAndSave(multiPath, multiUsage, overlapBatch, TimeZoneInfo.Utc, null);
+                var multiReloaded = UsagePersistence.Load(multiPath, new DateTime(2026, 12, 12, 12, 0, 0), epoch, null);
+                check("多目标同 tick 一次提交、按目标归因且总账按并集不倍增",
+                      multiResult.Usage.Sessions.Select(s => s.SessionId).Distinct().Count() == 2 &&
+                      multiReloaded.EventIds.Count == 2 && multiReloaded.Sessions.Count == 2 &&
+                      Math.Abs(multiReloaded.UsedMs - 5000) < 1);
+                var beforeBatchFailure = File.ReadAllBytes(multiPath);
+                var beforeBatchUsage = new JavaScriptSerializer().Serialize(multiResult.Usage);
+                var oldBatchReplace = UsagePersistence.ReplaceFile;
+                var batchFailed = false;
+                try
+                {
+                    UsagePersistence.ReplaceFile = delegate(string sourcePath, string destinationPath)
+                    { throw new IOException("injected batch replace failure"); };
+                    try { UsagePersistence.AddEventsAndSave(multiPath, multiResult.Usage, new[] {
+                        new UsageIntervalEvent("failed-target-a", "pid-1-start-1", epoch.AddSeconds(10), epoch.AddSeconds(12), "game-a.exe", "game-a.exe"),
+                        new UsageIntervalEvent("failed-target-b", "pid-2-start-2", epoch.AddSeconds(10), epoch.AddSeconds(12), "game-b.exe", "game-b.exe")
+                    }, TimeZoneInfo.Utc, null); }
+                    catch (IOException) { batchFailed = true; }
+                }
+                finally { UsagePersistence.ReplaceFile = oldBatchReplace; }
+                check("批量事件事务失败不更新内存、不替换文件且不确认提交",
+                      batchFailed && beforeBatchFailure.SequenceEqual(File.ReadAllBytes(multiPath)) &&
+                      beforeBatchUsage == new JavaScriptSerializer().Serialize(multiResult.Usage));
+            }
+            finally { try { if (File.Exists(multiPath)) File.Delete(multiPath); } catch { } }
 
             var json = new JavaScriptSerializer();
             var legacyUsage = json.Deserialize<Usage>("{\"Date\":\"2026-12-12\",\"UsedMs\":1200,\"ByTarget\":{\"game.exe\":1200},\"History\":{\"2026-12-11\":800}} ");
@@ -4526,6 +4812,11 @@ namespace SoftwareGuard
         [STAThread]
         private static void Main(string[] args)
         {
+            if (args != null && args.Length > 0 && args[0] == "--timer-fixture-child")
+            {
+                Thread.Sleep(60000);
+                return;
+            }
             if (args != null && args.Length > 0 && args[0] == "--dump-layout")
             {
                 LayoutDump.Run(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "layout.log"));
