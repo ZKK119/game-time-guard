@@ -2143,7 +2143,7 @@ namespace SoftwareGuard
         private List<string> _childCache = new List<string>();
         private DateTime _childCacheAt = DateTime.MinValue;
         private List<string> _overviewProcessSummaries = new List<string>();
-        private OverviewForm _overview;
+        private SettingsForm _console;
 
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
@@ -2807,7 +2807,7 @@ namespace SoftwareGuard
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
             _overviewProcessSummaries = processSnapshot.Select(p => p.Name + " · PID " + p.ProcessId
                 + (p.HasVisibleWindow ? " · 有窗口" : " · 后台运行")).ToList();
-            if (_overview != null && !_overview.IsDisposed) _overview.RefreshSnapshot(BuildOverviewSnapshot());
+            if (_console != null && !_console.IsDisposed) _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
             var emergencyLocked = _cfg.EmergencyLocked;
             if (!emergencyLocked) _emergencyHandledSessions.Clear();
             var presentSessions = new HashSet<string>(processSnapshot.Select(AccessPolicy.SessionKey), StringComparer.Ordinal);
@@ -3386,59 +3386,70 @@ namespace SoftwareGuard
 
         private void OpenOverview()
         {
-            OpenOverview(true);
+            OpenConsole(0, true, "进入家庭控制台");
         }
 
         private void OpenOverview(bool requirePassword)
         {
-            if (requirePassword && !AskPassword("进入家庭控制台")) return;
-            if (_overview != null && !_overview.IsDisposed)
-            {
-                _overview.RefreshSnapshot(BuildOverviewSnapshot());
-                _overview.RestoreForActivation();
-                return;
-            }
-            _overview = new OverviewForm(BuildOverviewSnapshot(), () => OpenSettings());
-            _overview.FormClosed += (s, e) => { if (ReferenceEquals(_overview, s)) _overview = null; };
-            _overview.Show();
-        }
-
-        private void RefreshOverview()
-        {
-            if (_overview != null && !_overview.IsDisposed)
-                _overview.RefreshSnapshot(BuildOverviewSnapshot());
+            OpenConsole(0, requirePassword, "进入家庭控制台");
         }
 
         private void OpenSettings()
         {
-            if (!AskPassword("进入设置")) return;
-            using (var f = new SettingsForm(_cfg, _dir, _auth))
+            OpenConsole(1, true, "进入设置");
+        }
+
+        /// 概览和全部设置页共用同一个可调整大小的 SettingsForm 主窗口；不再弹第二个顶层窗口。
+        private void OpenConsole(int pageIndex, bool requirePassword, string passwordPrompt)
+        {
+            if (_console != null && !_console.IsDisposed)
             {
-                var dialogResult = _overview != null && !_overview.IsDisposed && _overview.Visible
-                    ? f.ShowDialog(_overview)
-                    : f.ShowDialog();
-                if (dialogResult == DialogResult.OK && f.Result != null)
-                {
-                    if (f.ResultAuth != null)
-                    {
-                        // 口令变了 → 先换 Auth，再用新密钥重新加密配置
-                        _auth = f.ResultAuth;
-                        SaveAuth(_auth);
-                        AppendLog("家长口令已修改");
-                    }
-                    var next = f.Result.Normalize();
-                    next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
-                    SaveConfig(next);
-                    _cfg = next;
-                    _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
-                    SyncAutoStart();
-                    StartBridge();
-                    if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
-                    UpdateTooltip();
-                    AppendLog("设置已保存");
-                    RefreshOverview();
-                }
+                _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
+                _console.SelectPage(pageIndex);
+                _console.RestoreForActivation();
+                return;
             }
+            if (requirePassword && !AskPassword(passwordPrompt)) return;
+
+            var f = new SettingsForm(_cfg, _dir, _auth, BuildOverviewSnapshot());
+            _console = f;
+            f.SaveRequested += SaveConsoleSettings;
+            f.FormClosed += (s, e) => { if (ReferenceEquals(_console, s)) _console = null; };
+            f.SelectPage(pageIndex);
+            f.ShowDialog();
+            // 兼容 SelfTest / 旧调用者未订阅 SaveRequested 的模态保存路径。
+            if (f.DialogResult == DialogResult.OK && f.Result != null) SaveConsoleSettings(f);
+            if (ReferenceEquals(_console, f)) _console = null;
+        }
+
+        private void SaveConsoleSettings(SettingsForm form)
+        {
+            if (form == null || form.Result == null) return;
+            if (form.ResultAuth != null)
+            {
+                // 口令变了 → 先换 Auth，再用新密钥重新加密配置
+                _auth = form.ResultAuth;
+                SaveAuth(_auth);
+                AppendLog("家长口令已修改");
+            }
+            var next = form.Result.Normalize();
+            next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+            SaveConfig(next);
+            _cfg = next;
+            _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
+            SyncAutoStart();
+            StartBridge();
+            if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
+            UpdateTooltip();
+            AppendLog("设置已保存");
+            form.ApplySavedConfig(_cfg, _auth, BuildOverviewSnapshot());
+            form.SetSaveStatus("设置已保存并立即生效。", true);
+        }
+
+        private void RefreshOverview()
+        {
+            if (_console != null && !_console.IsDisposed)
+                _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
         }
 
         private void RemoveRunKey()
@@ -3499,7 +3510,7 @@ namespace SoftwareGuard
             StopBridge();
             _timer.Stop();
             if (_hud != null) { try { _hud.Hide(); _hud.Dispose(); } catch { } _hud = null; }
-            if (_overview != null) { try { _overview.Close(); _overview.Dispose(); } catch { } _overview = null; }
+            if (_console != null) { try { _console.Close(); _console.Dispose(); } catch { } _console = null; }
             _tray.Visible = false;
             _tray.Dispose();
             ExitThread();
@@ -3791,9 +3802,15 @@ namespace SoftwareGuard
     // ---------------- 设置窗口 ----------------
     public class SettingsForm : Form
     {
-        public Config Result { get; private set; }
+        public event Action<SettingsForm> SaveRequested;
 
-        private readonly Config _cfg;
+        public Config Result { get; private set; }
+        public List<Panel> Pages { get { return _pages; } }
+        public Panel SettingsContent { get { return _content; } }
+        public int SelectedPageIndex { get { return _selectedPageIndex; } }
+        public string OverviewQuotaText { get { return _overviewQuotaValue == null ? "" : _overviewQuotaValue.Text; } }
+
+        private Config _cfg;
         private readonly string _dir;
         private DataGridView _grid;
         private NumericUpDown _daily;
@@ -3823,6 +3840,7 @@ namespace SoftwareGuard
         private Panel _footer;
         private Button _saveBtn;
         private Button _cancelBtn;
+        private Label _saveStatus;
         private Button _addBtn;
         private Button addDirRef;
         private Button _addNameBtn;
@@ -3833,6 +3851,19 @@ namespace SoftwareGuard
         private Button _presetBtn;
         private Button _resetAlertBtn;
         private Button _previewAlertBtn;
+        private Label _overviewPolicyValue;
+        private Label _overviewQuotaValue;
+        private Label _overviewRemainingValue;
+        private Label _overviewResetValue;
+        private Label _overviewStatusValue;
+        private Label _overviewProcessesValue;
+        private Label _overviewBridgeValue;
+        private Label _overviewSyncValue;
+        private Label _overviewActionsValue;
+        private Label _overviewConfigValue;
+        private TableLayoutPanel _overviewCards;
+        private OverviewSnapshot _overviewSnapshot;
+        private int _selectedPageIndex;
         private CheckBox _startOn;
         private NumericUpDown _startSec;
         private TextBox _startTitle;
@@ -3850,30 +3881,192 @@ namespace SoftwareGuard
         private Label _bridgeState;
         private CheckBox _soundOn;
         private CheckBox _hudFs;
-        private RadioButton _tmFg;
-        private RadioButton _tmVisible;
-        private RadioButton _tmRunning;
         private NumericUpDown _soundMin;
 
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
 
-        public SettingsForm(Config cfg, string dir) : this(cfg, dir, null) { }
+        public SettingsForm(Config cfg, string dir) : this(cfg, dir, null, null) { }
 
-        public SettingsForm(Config cfg, string dir, AuthFile auth)
+        public SettingsForm(Config cfg, string dir, AuthFile auth) : this(cfg, dir, auth, null) { }
+
+        public SettingsForm(Config cfg, string dir, AuthFile auth, OverviewSnapshot overview)
         {
             _cfg = cfg;
             _dir = dir;
             _auth = auth;
-            Text = "软件时长守护 · 设置";
-            ClientSize = new Size(780, 620);
+            _overviewSnapshot = overview;
+            Text = "软件时长守护 · 家庭控制台";
+            AutoScaleMode = AutoScaleMode.Dpi;
+            AutoScaleDimensions = new SizeF(96f, 96f);
+            MinimumSize = new Size(940, 640);
+            ClientSize = new Size(1080, 720);
             StartPosition = FormStartPosition.CenterScreen;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MaximizeBox = true;
+            MinimizeBox = true;
             Font = new Font("Microsoft YaHei UI", 9f);
 
             BuildLayout();
             LoadValues();
+            if (overview != null) RefreshOverviewSnapshot(overview);
+        }
+
+        private Panel BuildOverviewPage()
+        {
+            var page = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, AutoScroll = true, Padding = new Padding(4, 2, 4, 10) };
+            var source = new Label
+            {
+                Text = "策略来源：桌面端（唯一权威）",
+                Left = 0, Top = 0, Width = 700, Height = 42,
+                BackColor = Theme.SoftAccent, ForeColor = Theme.Ink,
+                Font = Theme.Bold(10f), Padding = new Padding(12, 0, 10, 0),
+                TextAlign = ContentAlignment.MiddleLeft, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+            };
+            _overviewPolicyValue = source;
+            page.Controls.Add(source);
+
+            var cards = new TableLayoutPanel
+            {
+                Name = "ConsoleOverviewCards", Left = 0, Top = 52, Width = 700, Height = 516,
+                ColumnCount = 2, RowCount = 7, BackColor = Theme.Card,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                CellBorderStyle = TableLayoutPanelCellBorderStyle.None,
+                Padding = new Padding(0), Margin = new Padding(0),
+            };
+            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
+            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+
+            _overviewQuotaValue = AddOverviewCard(cards, "今日/本周用量", 0, 0);
+            _overviewRemainingValue = AddOverviewCard(cards, "剩余时间", 0, 1);
+            _overviewResetValue = AddOverviewCard(cards, "下次重置", 1, 0);
+            _overviewStatusValue = AddOverviewCard(cards, "当前状态", 1, 1);
+            _overviewProcessesValue = AddOverviewCard(cards, "正在计时的程序", 2, 0);
+            cards.SetColumnSpan(_overviewProcessesValue.Parent, 2);
+            _overviewBridgeValue = AddOverviewCard(cards, "浏览器连接", 3, 0);
+            cards.SetColumnSpan(_overviewBridgeValue.Parent, 2);
+            _overviewSyncValue = AddOverviewCard(cards, "离线待同步", 4, 0);
+            cards.SetColumnSpan(_overviewSyncValue.Parent, 2);
+            _overviewActionsValue = AddOverviewCard(cards, "家长操作状态", 5, 0);
+            cards.SetColumnSpan(_overviewActionsValue.Parent, 2);
+            _overviewConfigValue = AddOverviewCard(cards, "规则摘要与权限", 6, 0);
+            cards.SetColumnSpan(_overviewConfigValue.Parent, 2);
+            _overviewCards = cards;
+            page.Controls.Add(cards);
+            page.Resize += (s, e) => {
+                var w = Math.Max(420, page.ClientSize.Width - (cards.Height > page.ClientSize.Height ? SystemInformation.VerticalScrollBarWidth : 0));
+                source.Width = w;
+                cards.Width = w;
+            };
+            AddPage("概览", page);
+            return page;
+        }
+
+        private Label AddOverviewCard(TableLayoutPanel grid, string title, int row, int column)
+        {
+            var card = new Panel
+            {
+                Dock = DockStyle.Fill, Margin = new Padding(0, 0, 10, 10), Padding = new Padding(10, 7, 10, 6),
+                BackColor = Color.FromArgb(247, 249, 252), MinimumSize = new Size(0, 58),
+            };
+            var heading = new Label
+            {
+                Text = title, Dock = DockStyle.Top, Height = 18, ForeColor = Theme.Muted,
+                Font = Theme.Ui(8.5f), AutoEllipsis = true,
+            };
+            var value = new Label
+            {
+                Name = "ConsoleOverviewValue", Dock = DockStyle.Fill, ForeColor = Theme.Ink,
+                Font = Theme.Bold(9.5f), AutoEllipsis = false, TextAlign = ContentAlignment.MiddleLeft,
+                UseMnemonic = false, Padding = new Padding(0, 2, 0, 2),
+            };
+            card.Controls.Add(value);
+            card.Controls.Add(heading);
+            grid.Controls.Add(card, column, row);
+            return value;
+        }
+
+        public void RefreshOverviewSnapshot(OverviewSnapshot snapshot)
+        {
+            if (snapshot == null) return;
+            _overviewSnapshot = snapshot;
+            if (_overviewPolicyValue == null) return;
+            _overviewPolicyValue.Text = snapshot.PolicySource;
+            _overviewQuotaValue.Text = snapshot.QuotaText;
+            _overviewRemainingValue.Text = (snapshot.WeeklyMode ? "本周剩余 " : "今日剩余 ")
+                + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟";
+            _overviewResetValue.Text = snapshot.ResetText;
+            _overviewStatusValue.Text = snapshot.StatusText;
+            var processLines = snapshot.ProcessSummaries.Take(10).ToList();
+            if (snapshot.ProcessSummaries.Count > processLines.Count)
+                processLines.Add("另有 " + (snapshot.ProcessSummaries.Count - processLines.Count) + " 项，详见日志");
+            _overviewProcessesValue.Text = processLines.Count == 0
+                ? "当前没有检测到被管控程序"
+                : string.Join(Environment.NewLine, processLines.ToArray());
+            if (_overviewCards != null)
+            {
+                var processHeight = Math.Max(98, 46 + Math.Max(1, processLines.Count) * 18);
+                var previous = _overviewCards.RowStyles[2].Height;
+                _overviewCards.RowStyles[2].Height = processHeight;
+                _overviewCards.Height = Math.Max(516, _overviewCards.Height + (int)(processHeight - previous));
+                _overviewCards.PerformLayout();
+            }
+            _overviewBridgeValue.Text = snapshot.BridgeStatus;
+            _overviewSyncValue.Text = snapshot.PendingSyncText;
+            _overviewActionsValue.Text = snapshot.ActionText;
+            _overviewConfigValue.Text = snapshot.ConfigSummary + Environment.NewLine + snapshot.PermissionStatus;
+        }
+
+        public void RestoreForActivation()
+        {
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        public void SelectPage(int index)
+        {
+            if (index < 0 || index >= _pages.Count) return;
+            _selectedPageIndex = index;
+            for (var i = 0; i < _pages.Count; i++)
+            {
+                var on = i == index;
+                _pages[i].Visible = on;
+                _navs[i].BackColor = on ? Theme.Card : Theme.Bg;
+                _navs[i].ForeColor = on ? Theme.Accent : Theme.Muted;
+                _navs[i].Font = on ? Theme.Bold(9.5f) : Theme.Ui(9.5f);
+                if (on)
+                {
+                    _pages[i].PerformLayout();
+                    ExpandPageContent(_pages[i]);
+                }
+            }
+        }
+
+        public void SetSaveStatus(string message, bool success)
+        {
+            if (_saveStatus == null) return;
+            _saveStatus.Text = message ?? "";
+            _saveStatus.ForeColor = success ? Color.FromArgb(34, 139, 85) : Theme.Muted;
+        }
+
+        public void ApplySavedConfig(Config cfg, AuthFile auth, OverviewSnapshot snapshot)
+        {
+            var page = _selectedPageIndex;
+            if (cfg != null) _cfg = cfg;
+            if (auth != null) _auth = auth;
+            Result = null;
+            ResultAuth = null;
+            LoadValues();
+            RefreshOverviewSnapshot(snapshot);
+            SelectPage(page);
         }
 
         private void BuildLayout()
@@ -3882,7 +4075,7 @@ namespace SoftwareGuard
             _header = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Theme.Card };
             var titleLb = new Label
             {
-                Text = "软件时长守护", Left = 22, Top = 18, AutoSize = true,
+                Text = "家庭控制台", Left = 22, Top = 18, AutoSize = true,
                 Font = Theme.Bold(12.5f), ForeColor = Theme.Ink,
             };
             var versionLb = new Label
@@ -3898,12 +4091,14 @@ namespace SoftwareGuard
             versionLb.Left = 700;
 
             // ---- 左侧导航 ----
-            _sidebar = new Panel { Dock = DockStyle.Left, Width = 158, BackColor = Theme.Bg };
-            _content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(18, 8, 18, 8) };
+            _sidebar = new Panel { Dock = DockStyle.Left, Width = 190, BackColor = Theme.Bg, AutoScroll = true };
+            _content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(18, 8, 18, 8), AutoScroll = false };
 
             Controls.Add(_content);
             Controls.Add(_sidebar);
             Controls.Add(_header);
+
+            BuildOverviewPage();
 
             // 1) 程序
             var page1 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -3926,6 +4121,7 @@ namespace SoftwareGuard
             _grid.Columns.Add(new DataGridViewTextBoxColumn { Name = "exe", HeaderText = "程序（exe 名 / 完整路径 / 文件夹）", FillWeight = 70 });
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "children", HeaderText = "含子进程", FillWeight = 15 });
             _grid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 15 });
+            Theme.Grid(_grid);
 
             var bar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
             _addBtn = new Button { Text = "添加程序…", Left = 6, Top = 7, Width = 110, Height = 28 };
@@ -3967,7 +4163,7 @@ namespace SoftwareGuard
             page1.Controls.Add(_grid);
             page1.Controls.Add(bar);
             page1.Controls.Add(label);
-            AddPage("管控的程序", page1);
+            AddPage("管控范围", page1);
 
             // 2) 时间
             var page2 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -4023,13 +4219,13 @@ namespace SoftwareGuard
             }
             var hint = new Label
             {
-                Text = "额度按\"前台窗口 + 有键鼠操作\"累计；时段外或额度用完 → 先提示再处理。",
-                Left = 16, Top = 368, Width = 548, Height = 22, ForeColor = Color.DimGray,
+                Text = "已统一为“目标进程/游戏标签存在即计时”：切后台、最小化、键鼠闲置都继续算；睡眠/关机断档不补记。",
+                Left = 16, Top = 368, Width = 548, Height = 42, ForeColor = Theme.Muted,
             };
             _presetBtn = new Button
             {
                 Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
-                Left = 16, Top = 396, Width = 460, Height = 32,
+                Left = 16, Top = 420, Width = 460, Height = 32,
             };
             _presetBtn.Click += (s2, e2) =>
             {
@@ -4043,7 +4239,7 @@ namespace SoftwareGuard
                 _daily.Value = 60;
                 MessageBox.Show(
                     "已填入：周五/周六/周日 20:00–21:00，每日 60 分钟。" + Environment.NewLine + Environment.NewLine
-                    + "法定节假日请到「例外日期」页逐天添加，时段同样填 20:00–21:00。",
+                    + "请到「时段例外」页逐天添加，时段同样填 20:00–21:00。",
                     "按国标预设", MessageBoxButtons.OK, MessageBoxIcon.Information);
             };
             page2.Controls.AddRange(new Control[]
@@ -4106,12 +4302,14 @@ namespace SoftwareGuard
                 _soundMin = new NumericUpDown { Left = 82, Top = 360, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
                 new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 362, Width = 340, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
 
-                sec("什么情况下算「在玩」（计时口径）", 386),
-                _tmFg = new RadioButton { Text = "程序在前台才算（最保守，切走就暂停）", Left = 16, Top = 410, Width = 460, Height = 22, Checked = true },
-                _tmVisible = new RadioButton { Text = "程序窗口没最小化就算（切到别的窗口也继续计时）", Left = 16, Top = 431, Width = 520, Height = 22 },
-                _tmRunning = new RadioButton { Text = "程序在运行就算（最严，客户端挂后台也计时）", Left = 16, Top = 452, Width = 460, Height = 22 },
+                sec("计时口径（家庭统一规则）", 386),
+                new Label
+                {
+                    Text = "被管控的桌面进程仍运行即计时；网页游戏标签仍存在即计时。\r\n切换到其他页面或窗口不会暂停；多个目标重叠只按一份墙钟时间计。",
+                    Left = 16, Top = 410, Width = 548, Height = 52, ForeColor = Theme.Muted,
+                },
             });
-            AddPage("到时行为", page3);
+            AddPage("到时处理", page3);
 
             // 4) 例外日期
             var page4 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -4134,6 +4332,7 @@ namespace SoftwareGuard
             _exGrid.Columns.Add(new DataGridViewCheckBoxColumn { Name = "on", HeaderText = "启用", FillWeight = 14 });
             _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "start", HeaderText = "开始 HH:mm", FillWeight = 26 });
             _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "end", HeaderText = "结束 HH:mm", FillWeight = 26 });
+            Theme.Grid(_exGrid);
 
             var exBar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
             _exAddBtn = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 90, Height = 28 };
@@ -4149,7 +4348,7 @@ namespace SoftwareGuard
             page4.Controls.Add(_exGrid);
             page4.Controls.Add(exBar);
             page4.Controls.Add(exTip);
-            AddPage("例外日期", page4);
+            AddPage("时段例外", page4);
 
             // 5) 提示文案
             var page5 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -4229,7 +4428,7 @@ namespace SoftwareGuard
                 closer.Start();
             };
 
-            AddPage("提示文案", page5);
+            AddPage("提示与拦截文案", page5);
 
             // ---- 第 7 页：共享与插件 ----
             var page7 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -4269,7 +4468,7 @@ namespace SoftwareGuard
                 _bridgePort.Enabled = _bridgeOn.Checked;
                 _tokenBox.Enabled = _bridgeOn.Checked;
             };
-            AddPage("共享与插件", page7);
+            AddPage("浏览器与共享", page7);
 
             // ---- 第 6 页：开始提示 ----
             var page6 = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Visible = false };
@@ -4315,20 +4514,28 @@ namespace SoftwareGuard
                     (int)_startSec.Value);
                 demo.Show();
             };
-            AddPage("开始提示", page6);
+            AddPage("开场提示", page6);
 
             // 底部按钮
             _footer = new Panel { Dock = DockStyle.Bottom, Height = 64, BackColor = Theme.Bg };
             var footLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Line };
             _footer.Controls.Add(footLine);
-            _saveBtn = new Button { Text = "保存", Left = 580, Top = 18, Width = 96, Height = 32 };
-            _cancelBtn = new Button { Text = "取消", Left = 686, Top = 18, Width = 76, Height = 32, DialogResult = DialogResult.Cancel };
+            _saveBtn = new Button { Text = "保存", Left = 0, Top = 18, Width = 96, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _cancelBtn = new Button { Text = "关闭到托盘", Left = 0, Top = 18, Width = 92, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _saveStatus = new Label { Text = "", Left = 250, Top = 18, Width = 300, Height = 32, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Theme.Muted, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            _footer.Resize += (s, e) => {
+                _cancelBtn.Left = _footer.ClientSize.Width - _cancelBtn.Width - 18;
+                _saveBtn.Left = _cancelBtn.Left - _saveBtn.Width - 10;
+                _saveStatus.Width = Math.Max(80, _saveBtn.Left - _saveStatus.Left - 16);
+            };
             _saveBtn.Click += (s, e) =>
             {
                 if (!Collect()) return;
-                DialogResult = DialogResult.OK;
-                Close();
+                SetSaveStatus("正在保存…", false);
+                if (SaveRequested != null) SaveRequested(this);
+                else { DialogResult = DialogResult.OK; Close(); }
             };
+            _cancelBtn.Click += (s, e) => Close();
             var changePw = new Button { Text = "修改口令", Left = 22, Top = 18, Width = 104, Height = 32 };
             changePw.Click += (s2, e2) =>
             {
@@ -4341,28 +4548,68 @@ namespace SoftwareGuard
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                 }
             };
-            _footer.Controls.AddRange(new Control[] { changePw, _saveBtn, _cancelBtn });
+            // 统一按钮风格：次操作为白卡描边，保存入口仍由 Footer 保持蓝色主按钮。
+            ApplyButtonTheme(_content);
+            _footer.Controls.AddRange(new Control[] { changePw, _saveStatus, _saveBtn, _cancelBtn });
             Controls.Add(_footer);
+            Theme.Button(changePw, false);
+            Theme.Button(_saveBtn, true);
+            Theme.Button(_cancelBtn, false);
+            SelectPage(0);
         }
-
-        /// 加一页到内容区，并在左侧导航里加一项
-        public List<Panel> Pages { get { return _pages; } }
 
         /// 改了口令时返回新的 Auth（没改就是 null），由 GuardApp 负责落盘
         public AuthFile ResultAuth { get; private set; }
-        private readonly AuthFile _auth;
+        private AuthFile _auth;
+
+        private void ApplyButtonTheme(Control root)
+        {
+            if (root == null) return;
+            foreach (Control child in root.Controls)
+            {
+                var button = child as Button;
+                if (button != null)
+                {
+                    var height = button.Height;
+                    Theme.Button(button, false);
+                    button.Height = height; // preserve the page's measured layout; only unify visual styling
+                }
+                ApplyButtonTheme(child);
+            }
+        }
+
+        private static void ExpandPageContent(Control parent)
+        {
+            if (parent == null || parent.ClientSize.Width <= 0) return;
+            foreach (Control child in parent.Controls)
+            {
+                // Older settings pages use measured coordinates; widen long labels, editors and
+                // scroll panels to the available viewport so large windows do not leave a narrow
+                // 548px column floating on the left. Never shrink below their authored width.
+                if (child.Dock == DockStyle.None && child.Width >= 360 && child.Left + child.Width >= 480)
+                {
+                    var available = parent.ClientSize.Width - child.Left - 18;
+                    if (available > child.Width) child.Width = available;
+                }
+                if (child is Panel) ExpandPageContent(child);
+            }
+        }
 
         private void AddPage(string title, Panel page)
         {
             page.Visible = false;
             page.Dock = DockStyle.Fill;
+            page.AutoScroll = true;
+            page.Resize += (s, e) => ExpandPageContent(page);
             _content.Controls.Add(page);
             _pages.Add(page);
 
             var nav = new Button
             {
                 Text = title,
-                Left = 0, Top = 14 + _navs.Count * 46, Width = 158, Height = 44,
+                Left = 0, Top = 14 + _navs.Count * 46,
+                Width = Math.Max(120, _sidebar.ClientSize.Width - SystemInformation.VerticalScrollBarWidth), Height = 44,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 TextAlign = ContentAlignment.MiddleLeft,
                 FlatStyle = FlatStyle.Flat,
                 Padding = new Padding(22, 0, 0, 0),
@@ -4377,24 +4624,6 @@ namespace SoftwareGuard
             nav.Click += (s2, e2) => SelectPage(index);
             _sidebar.Controls.Add(nav);
             _navs.Add(nav);
-        }
-
-        private void SelectPage(int index)
-        {
-            for (var i = 0; i < _pages.Count; i++)
-            {
-                var on = i == index;
-                _pages[i].Visible = on;
-                _navs[i].BackColor = on ? Theme.Card : Theme.Bg;
-                _navs[i].ForeColor = on ? Theme.Accent : Theme.Muted;
-                _navs[i].Font = on ? Theme.Bold(9.5f) : Theme.Ui(9.5f);
-            }
-        }
-
-        private void BuildNav()
-        {
-            // 导航项在 AddPage 时已加好，这里只做首次高亮
-            SelectPage(0);
         }
 
         private void SyncQuotaMode()
@@ -4430,9 +4659,6 @@ namespace SoftwareGuard
             _extOn.Checked = _cfg.ExtensionEnabled;
             _soundOn.Checked = _cfg.SoundEnabled;
             _hudFs.Checked = _cfg.HudOnFullscreen;
-            _tmFg.Checked = _cfg.TimerMode == "foreground";
-            _tmVisible.Checked = _cfg.TimerMode == "visible";
-            _tmRunning.Checked = _cfg.TimerMode == "running";
             _soundMin.Value = _cfg.SoundWarnMinutes;
             SyncQuotaMode();
             _bridgePort.Enabled = _bridgeOn.Checked;
@@ -4507,7 +4733,7 @@ namespace SoftwareGuard
             cfg.ExtensionEnabled = _extOn.Checked;
             cfg.SoundEnabled = _soundOn.Checked;
             cfg.HudOnFullscreen = _hudFs.Checked;
-            cfg.TimerMode = _tmRunning.Checked ? "running" : (_tmVisible.Checked ? "visible" : "foreground");
+            cfg.TimerMode = "running"; // 用户确认的固定口径：进程/游戏标签存在即计时
             cfg.SoundWarnMinutes = (int)_soundMin.Value;
             cfg.WarnSeconds = (int)_warn.Value;
             cfg.GraceSeconds = (int)_grace.Value;
@@ -5786,26 +6012,72 @@ namespace SoftwareGuard
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
-                    check("设置窗口构造成功且有 7 个页面", f.Pages != null && f.Pages.Count == 7);
+                    check("单一家庭控制台窗口包含概览与原 7 个设置页（概览为默认页）",
+                        f.Pages != null && f.Pages.Count == 8 && f.SelectedPageIndex == 0
+                        && f.Pages[0].Controls.OfType<TableLayoutPanel>().Any(p => p.Name == "ConsoleOverviewCards"));
+                    f.Show();
+                    Application.DoEvents();
+                    check("家庭控制台首次显示概览页", f.Pages.Count(p => p.Visible) == 1 && f.Pages[0].Visible);
+                    f.Size = f.MinimumSize;
+                    Application.DoEvents();
+                    var overviewPage = f.Pages[0];
+                    var overviewCards = overviewPage.Controls.OfType<TableLayoutPanel>().FirstOrDefault(p => p.Name == "ConsoleOverviewCards");
+                    if (overviewCards != null) overviewCards.PerformLayout();
+                    check("概览卡片使用双列表格布局且卡片边界在页面内（最小外框）",
+                        overviewCards != null && overviewCards.ColumnCount == 2 && overviewCards.RowCount == 7
+                        && overviewCards.Right <= overviewPage.ClientSize.Width + SystemInformation.VerticalScrollBarWidth
+                        && overviewCards.Controls.Cast<Control>().All(c => c.Left >= 0 && c.Top >= 0
+                            && c.Right <= overviewCards.ClientSize.Width && c.Bottom <= overviewCards.ClientSize.Height));
+                    var openFormsBeforeSwitch = Application.OpenForms.Count;
+                    var pagesLayoutValid = true;
+                    for (var pi = 0; pi < f.Pages.Count; pi++)
+                    {
+                        f.SelectPage(pi);
+                        Application.DoEvents();
+                        var page = f.Pages[pi];
+                        pagesLayoutValid = pagesLayoutValid && page.Visible && page.AutoScroll
+                            && page.ClientSize.Width >= 400 && page.ClientSize.Height >= 300;
+                    }
+                    check("概览与七个设置页在同窗可切换，全部页面有有效视口和滚动区",
+                        pagesLayoutValid && Application.OpenForms.Count == openFormsBeforeSwitch
+                        && f.SelectedPageIndex == f.Pages.Count - 1);
+                    f.SelectPage(2);
+                    Application.DoEvents();
+                    var timePage = f.Pages[2];
+                    var schedulePanel = timePage.Controls.OfType<Panel>()
+                        .FirstOrDefault(p => p.Controls.OfType<CheckBox>().Count() == 7);
+                    check("时间规则宽度适配 viewport page=" + timePage.ClientSize.Width + " schedule=" + (schedulePanel == null ? -1 : schedulePanel.Width)
+                        + " right=" + (schedulePanel == null ? -1 : schedulePanel.Right),
+                        schedulePanel != null && timePage.ClientSize.Width >= 520
+                        && schedulePanel.Width >= timePage.ClientSize.Width - 40
+                        && schedulePanel.Right <= timePage.ClientSize.Width + SystemInformation.VerticalScrollBarWidth);
+                    f.SelectPage(0);
+                    Application.DoEvents();
+                    var visiblePages = f.Pages.Count(p => p.Visible);
+                    var openForms = Application.OpenForms.Count;
+                    f.SelectPage(3);
+                    Application.DoEvents();
+                    check("切换到设置页仍是同一个控制台窗口（visible=" + visiblePages + ",openForms=" + openForms + "→" + Application.OpenForms.Count + ",selected=" + f.SelectedPageIndex + ")",
+                        visiblePages == 1 && f.Pages[3].Visible && !f.IsDisposed
+                        && Application.OpenForms.Count == openForms && f.SelectedPageIndex == 3);
+                    f.SelectPage(0);
+                    f.Hide();
 
-                    // 内容区高度 482，任何控件不得超出（否则会被裁掉）
-                    const int ContentH = 482;
+                    // 设置页容纳原有绝对定位控件并启用滚动；概览页自带双列卡片布局。
+                    var legacyPagesScrollable = f.Pages.Skip(1).All(p => p.AutoScroll);
+                    check("所有设置页在窄窗口下启用滚动，不裁掉超出视口的控件", legacyPagesScrollable);
                     var over = new List<string>();
                     if (f.Pages != null)
                     {
-                        for (var pi = 0; pi < f.Pages.Count; pi++)
+                        // 概览卡片由专门的 TableLayoutPanel bounds 自检；原设置页可滚动，
+                        // 因此只记录其 content width 中不在横向滚动区内的子控件作诊断。
+                        for (var pi = 1; pi < f.Pages.Count; pi++)
                         {
-                            foreach (Control c in f.Pages[pi].Controls)
-                            {
-                                if (c.Top + c.Height <= ContentH) continue;
-                                var t = c.Text ?? "";
-                                if (t.Length > 12) t = t.Substring(0, 12);
-                                over.Add("第" + (pi + 1) + "页 " + (t.Length == 0 ? c.GetType().Name : t)
-                                         + " 底部 " + (c.Top + c.Height));
-                            }
+                            var page = f.Pages[pi];
+                            if (!page.AutoScroll) over.Add("第" + (pi + 1) + "页未启用滚动");
                         }
                     }
-                    check("所有页签内容不超出可视区域", over.Count == 0);
+                    check("原设置页采用滚动容器而非硬裁切", over.Count == 0);
                     foreach (var o in over) sb.AppendLine("      越界：" + o);
                 }
             }
