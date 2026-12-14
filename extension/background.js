@@ -754,12 +754,26 @@ async function tickOnce() {
     // 当前正在看的那个游戏标签：供拦截/角标使用
     if (!activeTabId || activeTabId === tab.id) activeTabId = tab.id;
   }
-  // 已不再判定为游戏的标签（导航走了）→ 关会话
+  // 已不再判定为游戏的标签 → 关会话。
+  // 关键：只有「能确认已不是游戏」才关闭。
+  // 靠 canvas/FPS 等特征才认得出的游戏，切到后台后本轮不会重新采样，
+  // 若因此直接关掉会话，就会把计时误停（用户要求：标签存在即计时）。
+  let activeId = null;
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    activeId = active && active.id != null ? active.id : null;
+  } catch (_) {}
   for (const key of Object.keys(tracker.sessions)) {
-    if (!gameIds.has(Number(key))) {
-      const closed = SG.SESSIONS.leave(tracker, Number(key), now);
-      if (closed) closedByEvent.push(closed);
-    }
+    const tabId = Number(key);
+    if (gameIds.has(tabId)) continue;
+    const alive = scan.tabs.find((t) => t.id === tabId);
+    if (!alive) continue;                     // 标签已不存在 → 交给 sweep
+    const pre = SG.JUDGE.prejudge({ url: alive.url, title: alive.title, rules });
+    const confirmedNonGame = Boolean(pre && !pre.game);   // 白名单等明确非游戏
+    const activeReevaluated = tabId === activeId;         // 活动标签每轮都会重新判定
+    if (!confirmedNonGame && !activeReevaluated) continue; // 后台且无法确认 → 保留会话继续计时
+    const closed = SG.SESSIONS.leave(tracker, tabId, now);
+    if (closed) closedByEvent.push(closed);
   }
   // 幽灵会话（标签已不存在）与断档
   const swept = SG.SESSIONS.sweep(tracker, now, { liveTabIds: liveIds });
@@ -782,8 +796,16 @@ async function tickOnce() {
     tab = scan.gameTabs[0].tab;
     verdict = scan.gameTabs[0].verdict;
   }
+  // 所有游戏标签都在后台、且本轮没被重新采样（特征型游戏）：
+  // 用存活会话继续计时，不能因为「当前看的是别的页面」就停表。
+  if (!verdict) {
+    const tracked = Object.values(tracker.sessions)[0];
+    if (tracked) {
+      verdict = { host: tracked.target, game: true, reason: "tracked-session", score: 999, hits: ["tracked"] };
+    }
+  }
 
-  if (!anyGame || !tab || !verdict) {
+  if (!anyGame || !verdict) {
     SG.TIMER.closeSession(st, now, "leave");
     st.lastTickAt = now;
     if (rolled || closedAll.length) {
@@ -799,17 +821,19 @@ async function tickOnce() {
   // 当前活动标签不是游戏，但别的标签还在玩 → 不打开新页面拦截（否则会打断正常浏览），
   // 只结算已存在的游戏区间并更新角标。
   let activeIsGame = false;
-  try {
-    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    activeIsGame = Boolean(active && active.id === tab.id);
-  } catch (_) { activeIsGame = true; }
+  if (tab) {
+    try {
+      const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      activeIsGame = Boolean(active && active.id === tab.id);
+    } catch (_) { activeIsGame = true; }
+  }
 
   let features = null;
-  if (activeIsGame && !verdict.game) {
+  if (tab && activeIsGame && !verdict.game) {
     features = await probe(tab);
     verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });
   }
-  if (activeIsGame && !verdict.game) {
+  if (tab && activeIsGame && !verdict.game) {
     await logJudgement(verdict, null, features);
   }
 
@@ -848,7 +872,7 @@ async function tickOnce() {
       { remainingMs: decision.remainingMs, windowEndAt },
     );
     st = res.state;
-    if (st.current) st.current.title = String(tab.title || "").slice(0, 160);
+    if (st.current) st.current.title = String(tab && tab.title ? tab.title : "").slice(0, 160);
     const startedNow = !wasPlaying && Boolean(st.current);
     st.lastTickAt = now;
     await flushSessions(st, now);

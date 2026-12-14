@@ -672,6 +672,43 @@ async function it(name, fn) {
     assert.strictEqual(decision.desktopWindowEndAt, now + 30000);
   });
 
+  await it("切到后台后，只靠特征识别的游戏标签仍继续计时（存在即计时）", async () => {
+    const base = new Date(2026, 11, 5, 10, 0).getTime();
+    const gameTab = { id: 41, url: "https://mystery-play.example/", title: "某在线游戏" };
+    const docsTab = { id: 42, url: "https://docs.python.org/3/", title: "Python 文档" };
+    const env = makeEnv({ now: base, tab: gameTab });
+    const origExec = env.ctx.chrome.scripting.executeScript;
+    env.ctx.chrome.scripting.executeScript = async (opts) => {
+      const tabId = opts && opts.target && opts.target.tabId;
+      if (opts.func && opts.func.name === "studyGuardProbe") {
+        if (tabId === 41) {
+          return [{ frameId: 0, result: { canvas_ratio: 1, fps: 60, engines: ["PIXI"],
+            webgl: true, pointer_lock: false, no_scroll: false, iframes: 0 } }];
+        }
+        return [{ frameId: 0, result: { canvas_ratio: 0, fps: 0, engines: [], webgl: false,
+          pointer_lock: false, no_scroll: false, iframes: 0 } }];
+      }
+      return origExec(opts);
+    };
+    await flush();
+    let ws = env.store["sg.workSessions"];
+    assert.ok(ws && ws.sessions && ws.sessions[41], "特征型游戏标签应先建立会话");
+    // 切到文档标签，游戏标签留在后台
+    env.setTabs([gameTab, docsTab]);
+    env.setActive(docsTab);
+    env.setNow(base + 30000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    ws = env.store["sg.workSessions"];
+    assert.ok(ws && ws.sessions && ws.sessions[41],
+      "切到后台后游戏会话不能被关闭（这正是切页面后计时暂停的根因）");
+    const st = env.store["sg.state"];
+    assert.ok(st.current && st.current.domain, "后台游戏仍应在计时");
+    env.setNow(base + 90000);
+    env.listeners.alarm[0]({ name: "sg-tick" }); await flush();
+    const used = Number(env.store["sg.state"].usedMs || 0);
+    assert.ok(used > 0, `后台期间应累计用时，实得 ${used}`);
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);
