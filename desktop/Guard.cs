@@ -3425,16 +3425,35 @@ namespace SoftwareGuard
         private void SaveConsoleSettings(SettingsForm form)
         {
             if (form == null || form.Result == null) return;
-            if (form.ResultAuth != null)
+            var previousAuth = _auth;
+            var authChanged = false;
+            Config next;
+            try
             {
-                // 口令变了 → 先换 Auth，再用新密钥重新加密配置
-                _auth = form.ResultAuth;
-                SaveAuth(_auth);
-                AppendLog("家长口令已修改");
+                if (form.ResultAuth != null)
+                {
+                    // 凭据先写入；若配置保存失败则回滚，避免新旧密钥与配置不匹配。
+                    SaveAuth(form.ResultAuth);
+                    _auth = form.ResultAuth;
+                    authChanged = true;
+                }
+                next = form.Result.Normalize();
+                next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+                SaveConfig(next);
             }
-            var next = form.Result.Normalize();
-            next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
-            SaveConfig(next);
+            catch (Exception ex)
+            {
+                if (authChanged)
+                {
+                    _auth = previousAuth;
+                    try { if (previousAuth != null) SaveAuth(previousAuth); }
+                    catch (Exception rollbackEx) { AppendLog("凭据回滚失败：" + rollbackEx.GetType().Name); }
+                }
+                AppendLog("设置保存失败，旧配置仍在生效：" + ex.GetType().Name + " " + ex.Message);
+                form.SetSaveStatus("保存失败：旧设置仍在生效。请检查目录权限和磁盘空间后重试。", false);
+                return;
+            }
+            if (form.ResultAuth != null) AppendLog("家长口令已修改");
             _cfg = next;
             _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
             SyncAutoStart();
