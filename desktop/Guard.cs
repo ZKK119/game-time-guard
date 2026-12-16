@@ -4373,28 +4373,28 @@ namespace SoftwareGuard
                 new Label
                 {
                     Text = "角标只在被控程序处于前台时出现，鼠标穿透，不挡操作。",
-                    Left = 40, Top = 250, Width = 480, Height = 20, ForeColor = Color.DimGray,
+                    Left = 40, Top = 264, Width = 480, Height = 20, ForeColor = Color.DimGray,
                 },
 
-                sec("全屏与提醒", 280),
+                sec("全屏与提醒", 298),
                 _hudFs = new CheckBox
                 {
                     Text = "全屏时也尝试显示角标（无边框全屏有效，独占全屏无效）",
-                    Left = 16, Top = 306, Width = 500, Height = 24,
+                    Left = 16, Top = 326, Width = 500, Height = 24,
                 },
                 _soundOn = new CheckBox
                 {
-                    Text = "看不到角标时改用声音提醒", Left = 16, Top = 332, Width = 300, Height = 24, Checked = true,
+                    Text = "看不到角标时改用声音提醒", Left = 16, Top = 356, Width = 300, Height = 24, Checked = true,
                 },
-                new Label { Text = "剩余", Left = 40, Top = 362, Width = 40, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
-                _soundMin = new NumericUpDown { Left = 82, Top = 360, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
-                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 362, Width = 340, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+                new Label { Text = "剩余", Left = 40, Top = 390, Width = 40, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
+                _soundMin = new NumericUpDown { Left = 82, Top = 388, Width = 70, Minimum = 1, Maximum = 60, Value = 5 },
+                new Label { Text = "分钟时响一声（剩 1 分钟再响一次）", Left = 160, Top = 390, Width = 340, Height = 20, AutoSize = false, ForeColor = Color.DimGray },
 
-                sec("计时口径（家庭统一规则）", 386),
+                sec("计时口径（家庭统一规则）", 434),
                 new Label
                 {
                     Text = "被管控的桌面进程仍运行即计时；网页游戏标签仍存在即计时。\r\n切换到其他页面或窗口不会暂停；多个目标重叠只按一份墙钟时间计。",
-                    Left = 16, Top = 410, Width = 548, Height = 52, ForeColor = Theme.Muted,
+                    Left = 16, Top = 466, Width = 548, Height = 52, ForeColor = Theme.Muted,
                 },
             });
             AddPage("到时处理", page3);
@@ -4453,34 +4453,34 @@ namespace SoftwareGuard
             };
 
             _alertHeading = new TextBox { Left = 14, Top = 84, Width = 512, MaxLength = 40 };
-            _alertBody = new TextBox { Left = 14, Top = 132, Width = 512, Height = 44, Multiline = true, MaxLength = 200 };
-            _alertCount = new TextBox { Left = 14, Top = 204, Width = 512, MaxLength = 60 };
-            _alertButton = new TextBox { Left = 14, Top = 254, Width = 220, MaxLength = 12 };
-            _alertPos = new ComboBox { Left = 62, Top = 288, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
+            _alertBody = new TextBox { Left = 14, Top = 150, Width = 512, Height = 44, Multiline = true, MaxLength = 200 };
+            _alertCount = new TextBox { Left = 14, Top = 240, Width = 512, MaxLength = 60 };
+            _alertButton = new TextBox { Left = 14, Top = 312, Width = 220, MaxLength = 12 };
+            _alertPos = new ComboBox { Left = 62, Top = 368, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
             _alertPos.Items.AddRange(new object[] { "顶部", "中间", "底部" });
             _alertScale = new NumericUpDown
             {
-                Left = 238, Top = 288, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
+                Left = 238, Top = 368, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
             };
-            _previewAlertBtn = new Button { Text = "预览提示", Left = 330, Top = 286, Width = 100, Height = 28 };
-            _resetAlertBtn = new Button { Text = "恢复默认文案", Left = 14, Top = 330, Width = 120, Height = 28 };
+            _previewAlertBtn = new Button { Text = "预览提示", Left = 330, Top = 366, Width = 100, Height = 28 };
+            _resetAlertBtn = new Button { Text = "恢复默认文案", Left = 14, Top = 420, Width = 120, Height = 28 };
 
             page5.Controls.AddRange(new Control[]
             {
                 tip5,
                 mkLabel(58, 300, 20, "大标题（{reason}）"), _alertHeading,
-                mkLabel(108, 300, 20, "正文（可换行）"), _alertBody,
-                mkLabel(182, 300, 20, "倒计时那一行（{seconds}）"), _alertCount,
-                mkLabel(232, 300, 20, "按钮文字"), _alertButton,
-                mkLabel(288, 44, 20, "位置"), _alertPos,
-                new Label { Left = 172, Top = 288, Width = 62, Height = 20, AutoSize = false, Text = "大小 %" },
+                mkLabel(118, 300, 20, "正文（可换行）"), _alertBody,
+                mkLabel(210, 300, 20, "倒计时那一行（{seconds}）"), _alertCount,
+                mkLabel(282, 300, 20, "按钮文字"), _alertButton,
+                mkLabel(368, 44, 20, "位置"), _alertPos,
+                new Label { Left = 172, Top = 368, Width = 62, Height = 20, AutoSize = false, Text = "大小 %" },
                 _alertScale,
                 _previewAlertBtn,
                 _resetAlertBtn,
                 new Label
                 {
                     Text = "提示窗会置顶显示；倒计时结束后最小化，宽限期后再结束进程。",
-                    Left = 14, Top = 372, Width = 512, Height = 22, AutoSize = false, ForeColor = Color.DimGray,
+                    Left = 14, Top = 468, Width = 512, Height = 22, AutoSize = false, ForeColor = Color.DimGray,
                 },
             });
 
@@ -6463,9 +6463,33 @@ namespace SoftwareGuard
 
     internal static class Program
     {
+        [DllImport("user32.dll")]
+        private static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        private static extern bool IsProcessDPIAware();
+
+        private static void EnableDpiAwareness()
+        {
+            // .NET Framework 4.8 单文件编译没有 SDK 的 ApplicationHighDpiMode。
+            // Declare SystemAware before any WinForms handle is created so Windows does not
+            // bitmap-stretch the whole application on a scaled desktop.
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
+            EnableDpiAwareness();
+            if (args != null && args.Length > 0 && args[0] == "--dpi-info")
+            {
+                using (var graphics = Graphics.FromHwnd(IntPtr.Zero))
+                    File.WriteAllText(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "dpi-info.log"),
+                        "DpiAware=" + IsProcessDPIAware() + Environment.NewLine
+                        + "DpiX=" + graphics.DpiX.ToString(CultureInfo.InvariantCulture) + Environment.NewLine
+                        + "DpiY=" + graphics.DpiY.ToString(CultureInfo.InvariantCulture), new UTF8Encoding(false));
+                return;
+            }
             if (args != null && args.Length > 0 && args[0] == "--timer-fixture-child")
             {
                 Thread.Sleep(60000);
