@@ -91,6 +91,24 @@ async function it(name, fn) {
     assert.strictEqual(env.window.__sgWatchSnapshot().keyboardLock, false);
   });
 
+  await it("RTC 连接关闭后释放引用并停轮询，新连接可重新启动", async () => {
+    const env = makeEnv();
+    const cleared = [];
+    env.ctx.clearInterval = (id) => cleared.push(id);
+    const pc = new env.window.RTCPeerConnection();
+    let statsCalls = 0;
+    pc.getStats = async () => { statsCalls++; return new Map(); };
+    pc.connectionState = "closed";
+    await env.intervals[0]();
+    assert.strictEqual(statsCalls, 0, "关闭的连接不应再调用 getStats");
+    assert.strictEqual(env.window.__sgPcs.length, 0);
+    assert.strictEqual(cleared.length, 1);
+    assert.strictEqual(env.window.__sgWatchSnapshot().rtc.pcs, 0);
+    new env.window.RTCPeerConnection();
+    assert.strictEqual(env.intervals.length, 2, "新连接必须恢复检测");
+    assert.strictEqual(env.window.__sgPcs.length, 1);
+  });
+
   await it("WebRTC 入站视频码率能算出来", async () => {
     const env = makeEnv();
     const PC = env.window.RTCPeerConnection;

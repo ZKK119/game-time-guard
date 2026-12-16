@@ -709,6 +709,25 @@ async function it(name, fn) {
     assert.ok(used > 0, `后台期间应累计用时，实得 ${used}`);
   });
 
+  await it("扫描许多后台未知标签只查一次活动标签，空闲同步状态不重复写盘", async () => {
+    const env = makeEnv({ now: new Date(2026, 11, 5, 10, 0).getTime(), tab: { id: 1, url: "https://docs.example/", title: "文档" } });
+    await flush();
+    const tabs = Array.from({ length: 40 }, (_, i) => ({ id: i + 1, url: `https://unknown${i}.example/`, title: "文档" }));
+    let activeQueries = 0;
+    env.ctx.chrome.tabs.query = async (q) => {
+      if (q && q.active) { activeQueries++; return [tabs[0]]; }
+      return tabs;
+    };
+    await env.ctx.gameTabsNow(await env.ctx.SG.STORE.getRules());
+    assert.strictEqual(activeQueries, 1, "不能每个未知标签再查一次活动标签");
+    const writes = [];
+    env.ctx.chrome.storage.local.set = async (obj) => writes.push(Object.keys(obj));
+    await env.ctx.saveSyncState();
+    const firstWrites = writes.length;
+    await env.ctx.saveSyncState();
+    assert.strictEqual(writes.length, firstWrites, "未变化的队列和缓存不应重写");
+  });
+
   let failed = 0;
   for (const [ok, name, msg] of results) {
     console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  -> " + msg}`);

@@ -65,8 +65,17 @@
   }
 
   async function poll() {
-    const pcs = window.__sgPcs || [];
-    if (!pcs.length) return;
+    let pcs = window.__sgPcs || [];
+    // Keep only live peer connections. Closed calls should not keep a frame waking
+    // every two seconds or retain the entire history of conferencing/game sessions.
+    pcs = pcs.filter((pc) => pc.connectionState !== "closed" && pc.signalingState !== "closed");
+    window.__sgPcs = pcs;
+    if (!pcs.length) {
+      if (timer) clearInterval(timer);
+      timer = null;
+      W.rtc = { inKbps: 0, outKbps: 0, outVideo: false, pcs: 0 };
+      return;
+    }
     let inKbps = 0;
     let outKbps = 0;
     let outVideo = false;
@@ -102,10 +111,10 @@
   try {
     const Orig = window.RTCPeerConnection;
     if (typeof Orig === "function" && !Orig.__sgWrapped) {
-      const pcs = (window.__sgPcs = window.__sgPcs || []);
       const Wrapped = class extends Orig {
         constructor(...args) {
           super(...args);
+          const pcs = (window.__sgPcs = window.__sgPcs || []);
           pcs.push(this);
           startPolling();
         }

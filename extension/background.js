@@ -18,12 +18,23 @@ let activeTabId = null;
 let policyCache = SG.POLICY_CACHE.create();
 let outbox = SG.OUTBOX.create();
 
+let savedSyncValues = {};
 async function saveSyncState() {
   try {
-    await chrome.storage.local.set({
+    const values = {
       "sg.policyCache": SG.POLICY_CACHE.serialize(policyCache),
       "sg.outbox": SG.OUTBOX.serialize(outbox),
-    });
+    };
+    const changes = {};
+    const encoded = {};
+    for (const key of Object.keys(values)) {
+      encoded[key] = JSON.stringify(values[key]);
+      if (encoded[key] !== savedSyncValues[key]) changes[key] = values[key];
+    }
+    if (!Object.keys(changes).length) return;
+    await chrome.storage.local.set(changes);
+    // Mark as saved only after storage accepts the write; a failure must be retryable.
+    for (const key of Object.keys(changes)) savedSyncValues[key] = encoded[key];
   } catch (_) {}
 }
 
@@ -32,6 +43,8 @@ async function loadSyncState() {
     const data = await chrome.storage.local.get(["sg.policyCache", "sg.outbox"]);
     if (data && data["sg.policyCache"]) policyCache = SG.POLICY_CACHE.deserialize(data["sg.policyCache"]);
     if (data && data["sg.outbox"]) outbox = SG.OUTBOX.deserialize(data["sg.outbox"]);
+    if (data && data["sg.policyCache"]) savedSyncValues["sg.policyCache"] = JSON.stringify(SG.POLICY_CACHE.serialize(policyCache));
+    if (data && data["sg.outbox"]) savedSyncValues["sg.outbox"] = JSON.stringify(SG.OUTBOX.serialize(outbox));
   } catch (_) {}
 }
 
@@ -672,6 +685,11 @@ async function gameTabsNow(rules) {
   let tabs = [];
   try { tabs = await chrome.tabs.query({}); } catch (_) { tabs = []; }
   const out = [];
+  let activeId = null;
+  try {
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (active) activeId = active.id;
+  } catch (_) {}
   for (const tab of tabs) {
     if (!tab || !tab.url || !/^https?:/.test(tab.url)) continue;
     // 先用 URL/标题判：命中名单或关键词就不用往页面里注入脚本（省 CPU）
@@ -679,7 +697,7 @@ async function gameTabsNow(rules) {
     if (!verdict || !verdict.game) {
       // 仅对「当前活动标签」做特征采样：后台标签采样既不必要也费 CPU。
       // 采样结果进 probeCache，30 秒后的 tick 复用，不会重复注入。
-      const isActive = await activeTabish(tab);
+      const isActive = tab.id === activeId;
       if (!isActive) continue;
       const features = await probe(tab);
       verdict = SG.JUDGE.judge({ url: tab.url, title: tab.title, features, rules });

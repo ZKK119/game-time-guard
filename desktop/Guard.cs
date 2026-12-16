@@ -746,7 +746,7 @@ namespace SoftwareGuard
 
     internal static class UsagePersistence
     {
-        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         internal static Action<string, string> ReplaceFile = delegate(string source, string destination)
         {
             if (File.Exists(destination)) File.Replace(source, destination, null);
@@ -882,9 +882,8 @@ namespace SoftwareGuard
                 (current.EventPayloads == null || !current.EventPayloads.TryGetValue(eventId, out previousFingerprint) ||
                  !string.Equals(previousFingerprint, payloadFingerprint, StringComparison.Ordinal)))
                 throw new InvalidOperationException("eventId payload conflict");
-            var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
-            if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
-            var acknowledged = AddEvent(candidate, eventId, sessionId, startUtc, endUtc, source, target, zone);
+            var candidate = CloneUsage(current);
+            var acknowledged = AddEventCore(candidate, eventId, sessionId, startUtc, endUtc, source, target, zone);
             if (payloadFingerprint != null) candidate.EventPayloads[eventId] = payloadFingerprint;
             RebuildDailySummary(candidate);
             Save(path, candidate, log);
@@ -898,13 +897,12 @@ namespace SoftwareGuard
             if (events == null) throw new ArgumentNullException("events");
             var batch = events.ToList();
             if (batch.Count == 0) return new AddEventResult(current, 0);
-            var candidate = Json.Deserialize<Usage>(Json.Serialize(current));
-            if (candidate.EventPayloads == null) candidate.EventPayloads = new Dictionary<string, string>(StringComparer.Ordinal);
+            var candidate = CloneUsage(current);
             double acknowledged = 0;
             foreach (var item in batch)
             {
                 if (item == null) throw new ArgumentException("Batch contains a null interval event.", "events");
-                acknowledged += AddEvent(candidate, item.EventId, item.SessionId, item.StartUtc, item.EndUtc,
+                acknowledged += AddEventCore(candidate, item.EventId, item.SessionId, item.StartUtc, item.EndUtc,
                     item.Source, item.Target, zone);
             }
             RebuildDailySummary(candidate);
@@ -924,7 +922,37 @@ namespace SoftwareGuard
             return AddEvent(usage, eventId, "", startUtc, endUtc, source, target, zone);
         }
 
+        private static Usage CloneUsage(Usage current)
+        {
+            // Candidate remains independent until the atomic save commits. Copy the data directly:
+            // round-tripping the entire historical ledger through JSON here doubles allocations.
+            return new Usage {
+                schemaVersion = current.schemaVersion, MigrationCutoverUtc = current.MigrationCutoverUtc,
+                MigrationComplete = current.MigrationComplete, Date = current.Date, UsedMs = current.UsedMs,
+                ByTargetAttributionVersion = current.ByTargetAttributionVersion,
+                LegacyAdjustments = new Dictionary<string, double>(current.LegacyAdjustments),
+                EventIds = new Dictionary<string, double>(current.EventIds, StringComparer.Ordinal),
+                EventPayloads = new Dictionary<string, string>(current.EventPayloads ?? new Dictionary<string, string>(), StringComparer.Ordinal),
+                DailySummary = new Dictionary<string, double>(current.DailySummary),
+                ByTarget = new Dictionary<string, double>(current.ByTarget),
+                LegacyByTarget = new Dictionary<string, double>(current.LegacyByTarget ?? new Dictionary<string, double>()),
+                History = new Dictionary<string, double>(current.History),
+                Sessions = current.Sessions.Select(s => new UsageSession {
+                    EventId = s.EventId, SessionId = s.SessionId, StartUtc = s.StartUtc, EndUtc = s.EndUtc,
+                    LocalDate = s.LocalDate, Milliseconds = s.Milliseconds, Source = s.Source, Target = s.Target
+                }).ToList()
+            };
+        }
+
         public static double AddEvent(Usage usage, string eventId, string sessionId, DateTime startUtc, DateTime endUtc,
+                                      string source, string target, TimeZoneInfo zone)
+        {
+            var confirmation = AddEventCore(usage, eventId, sessionId, startUtc, endUtc, source, target, zone);
+            RebuildDailySummary(usage);
+            return confirmation;
+        }
+
+        private static double AddEventCore(Usage usage, string eventId, string sessionId, DateTime startUtc, DateTime endUtc,
                                       string source, string target, TimeZoneInfo zone)
         {
             if (usage == null) throw new ArgumentNullException("usage");
@@ -960,7 +988,6 @@ namespace SoftwareGuard
             }
             confirmation = (endUtc - startUtc).TotalMilliseconds;
             usage.EventIds[eventId] = confirmation;
-            RebuildDailySummary(usage);
             return confirmation;
         }
 
@@ -1000,8 +1027,45 @@ namespace SoftwareGuard
                    (string.IsNullOrEmpty(target) ? "(unknown)" : target);
         }
 
+        private static void CompactIntervals(Usage usage)
+        {
+            var compacted = new List<UsageSession>();
+            foreach (var group in usage.Sessions.GroupBy(s => new { s.SessionId, s.Source, s.Target, s.LocalDate }))
+            {
+                UsageSession previous = null;
+                DateTime previousEnd = DateTime.MinValue;
+                foreach (var session in group.OrderBy(s => DateTime.Parse(s.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()))
+                {
+                    var start = DateTime.Parse(session.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+                    var end = DateTime.Parse(session.EndUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime();
+                    // Empty lifecycle IDs belong to legacy callers. Do not infer their identity.
+                    if (previous != null && !string.IsNullOrEmpty(session.SessionId) && start <= previousEnd)
+                    {
+                        if (end > previousEnd)
+                        {
+                            previousEnd = end;
+                            previous.EndUtc = end.ToString("o", CultureInfo.InvariantCulture);
+                            previous.Milliseconds = (end - DateTime.Parse(previous.StartUtc, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime()).TotalMilliseconds;
+                        }
+                    }
+                    else
+                    {
+                        previous = session;
+                        previousEnd = end;
+                        compacted.Add(session);
+                    }
+                }
+            }
+            // EventIds/EventPayloads are deliberately retained independently: interval compression
+            // must never erase a replay receipt or permit a conflicting payload to be accepted.
+            usage.Sessions = compacted;
+        }
+
         public static void RebuildDailySummary(Usage usage)
         {
+            // Attribute pre-migration residuals before compacting overlapping old intervals.
+            EnsureByTargetAttributionVersion(usage);
+            CompactIntervals(usage);
             var rebuilt = new Dictionary<string, double>();
             var groups = usage.Sessions.GroupBy(s => s.LocalDate, StringComparer.Ordinal);
             foreach (var group in groups)
@@ -2807,7 +2871,9 @@ namespace SoftwareGuard
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
             _overviewProcessSummaries = processSnapshot.Select(p => p.Name + " · PID " + p.ProcessId
                 + (p.HasVisibleWindow ? " · 有窗口" : " · 后台运行")).ToList();
-            if (_console != null && !_console.IsDisposed) _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
+            if (_console != null && !_console.IsDisposed && _console.Visible && _console.WindowState != FormWindowState.Minimized
+                && _console.SelectedPageIndex == 0)
+                _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
             var emergencyLocked = _cfg.EmergencyLocked;
             if (!emergencyLocked) _emergencyHandledSessions.Clear();
             var presentSessions = new HashSet<string>(processSnapshot.Select(AccessPolicy.SessionKey), StringComparer.Ordinal);
@@ -4033,9 +4099,12 @@ namespace SoftwareGuard
             {
                 var processHeight = Math.Max(98, 46 + Math.Max(1, processLines.Count) * 18);
                 var previous = _overviewCards.RowStyles[2].Height;
-                _overviewCards.RowStyles[2].Height = processHeight;
-                _overviewCards.Height = Math.Max(516, _overviewCards.Height + (int)(processHeight - previous));
-                _overviewCards.PerformLayout();
+                if (Math.Abs(processHeight - previous) > 0.5)
+                {
+                    _overviewCards.RowStyles[2].Height = processHeight;
+                    _overviewCards.Height = Math.Max(516, _overviewCards.Height + (int)(processHeight - previous));
+                    _overviewCards.PerformLayout();
+                }
             }
             _overviewBridgeValue.Text = snapshot.BridgeStatus;
             _overviewSyncValue.Text = snapshot.PendingSyncText;
@@ -5451,6 +5520,43 @@ namespace SoftwareGuard
                 new UsageIntervalEvent("target-a-event-2", "pid-2-start-2", epoch.AddSeconds(2), epoch.AddSeconds(5), "desktop", "game-a.exe"),
                 new UsageIntervalEvent("target-b-event", "pid-3-start-3", overlapStart, overlapEnd, "desktop", "game-b.exe")
             };
+            var compactPath = Path.Combine(Path.GetTempPath(), "sg-compact-selftest-" + Guid.NewGuid().ToString("N") + ".json");
+            try
+            {
+                var compactUsage = UsagePersistence.Load(compactPath, epoch.ToLocalTime(), epoch, null);
+                var continuous = Enumerable.Range(0, 120).Select(i => new UsageIntervalEvent(
+                    "compact-" + i, "stable-process-session", epoch.AddSeconds(i), epoch.AddSeconds(i + 1), "game.exe", "game.exe")).ToList();
+                var compactResult = UsagePersistence.AddEventsAndSave(compactPath, compactUsage, continuous, TimeZoneInfo.Utc, null);
+                var compactReloaded = UsagePersistence.Load(compactPath, epoch.ToLocalTime(), epoch, null);
+                check("连续同来源会话压缩为一个区间，保留全部事件去重确认",
+                    compactReloaded.Sessions.Count == 1 && compactReloaded.EventIds.Count == 120
+                    && compactReloaded.UsedMs == 120000 && compactResult.Usage.UsedMs == 120000);
+                var replayCompact = UsagePersistence.AddEventsAndSave(compactPath, compactReloaded, continuous, TimeZoneInfo.Utc, null);
+                check("压缩区间后重放旧事件不增加用量", replayCompact.Usage.UsedMs == 120000
+                    && replayCompact.Usage.EventIds.Count == 120);
+                var afterGap = UsagePersistence.AddEventsAndSave(compactPath, replayCompact.Usage,
+                    new[] { new UsageIntervalEvent("compact-gap", "stable-process-session", epoch.AddSeconds(130), epoch.AddSeconds(140), "game.exe", "game.exe") }, TimeZoneInfo.Utc, null);
+                check("压缩不跨越空档，不合并不同进程会话", afterGap.Usage.Sessions.Count == 2 && afterGap.Usage.UsedMs == 130000);
+                var anotherSession = UsagePersistence.AddEventsAndSave(compactPath, afterGap.Usage,
+                    new[] { new UsageIntervalEvent("compact-other", "another-process-session", epoch, epoch.AddSeconds(120), "game.exe", "game.exe") }, TimeZoneInfo.Utc, null);
+                check("不同生命周期保持独立，重叠总量仍取并集", anotherSession.Usage.Sessions.Count == 3 && anotherSession.Usage.UsedMs == 130000);
+                var beforeRejected = new JavaScriptSerializer().Serialize(anotherSession.Usage);
+                var previousReplaceCompact = UsagePersistence.ReplaceFile;
+                var compactSaveFailed = false;
+                try
+                {
+                    UsagePersistence.ReplaceFile = delegate(string a, string b) { throw new IOException("injected compact save failure"); };
+                    try { UsagePersistence.AddEventsAndSave(compactPath, anotherSession.Usage,
+                        new[] { new UsageIntervalEvent("compact-fail", "stable-process-session", epoch.AddSeconds(140), epoch.AddSeconds(150), "game.exe", "game.exe") }, TimeZoneInfo.Utc, null); }
+                    catch (IOException) { compactSaveFailed = true; }
+                }
+                finally { UsagePersistence.ReplaceFile = previousReplaceCompact; }
+                check("压缩候选保存失败不修改旧内存或已落盘区间",
+                    compactSaveFailed && beforeRejected == new JavaScriptSerializer().Serialize(anotherSession.Usage)
+                    && UsagePersistence.Load(compactPath, epoch.ToLocalTime(), epoch, null).UsedMs == 130000);
+            }
+            finally { try { File.Delete(compactPath); } catch { } }
+
             var multiPath = Path.Combine(Path.GetTempPath(), "sg-overlap-selftest-" + Guid.NewGuid().ToString("N") + ".json");
             try
             {
