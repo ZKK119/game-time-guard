@@ -2,19 +2,19 @@
 
 > **面向 AI 代理的工作者：** 必需子技能：使用 superpowers:subagent-driven-development（推荐）或 superpowers:executing-plans 逐任务实现此计划。步骤使用复选框（`- [ ]`）语法来跟踪进度。
 
-**目标：** 在桌面检测到游戏时启动 HTTPS 局域网手机控制台，支持家长登录、实时/今日记录、桌面进程强制结束和网页游戏标签关闭。
+**目标：** 在桌面检测到游戏时启动 HTTP 局域网手机控制台，支持家长登录、实时/今日记录、桌面进程强制结束和网页游戏标签关闭。
 
-**架构：** `desktop/Guard.cs` 内增加按需启动的 HTTPS `SslStream` 服务。服务只接受私有 LAN 地址，使用桌面生成并由 DPAPI 保护的本地 CA/服务器证书。手机页面由桌面服务提供，扩展通过现有 loopback bridge 上报活动标签并领取一次性关闭命令；桌面端仍是策略和账本唯一权威。
+**架构：** `desktop/Guard.cs` 内增加按需启动的 HTTP `plain HTTP stream` 服务。服务只接受私有 LAN 地址，不生成证书；页面明确提示 HTTP 明文风险。手机页面由桌面服务提供，扩展通过现有 loopback bridge 上报活动标签并领取一次性关闭命令；桌面端仍是策略和账本唯一权威。
 
-**技术栈：** C# 5、.NET Framework 4.8 WinForms、`TcpListener` + `SslStream`、`X509Certificate2`/`CertificateRequest`、DPAPI、Manifest V3、Node 测试、隔离 ASCII 临时目录。
+**技术栈：** C# 5、.NET Framework 4.8 WinForms、`TcpListener` + plaintext HTTP stream、Manifest V3、Node 测试、隔离 ASCII 临时目录。
 
 ---
 
 ## 文件与职责
 
 - 修改：`desktop/Guard.cs`
-  - 增加 LAN 活动目标状态、HTTPS 证书生成/保护、服务生命周期、手机 API、session/CSRF、进程关闭确认票据、网页命令队列。
-  - 不把家长口令、session cookie、CA 私钥写日志。
+  - 增加 LAN 活动目标状态、HTTP 服务生命周期、手机 API、session/CSRF、进程关闭确认票据、网页命令队列。
+  - 不把家长口令、session cookie写日志。
 - 创建：`desktop/mobile.html`
   - A 方案手机页面：登录、当前游戏优先、今日摘要、控制按钮、二次确认弹层。
 - 创建：`desktop/mobile.css`
@@ -28,7 +28,7 @@
 - 修改：`extension/lib/shared-client.js`
   - 增加 activity/command 响应校验纯函数，不授予策略写权限。
 - 创建：`tests/mobile-service.test.js`
-  - HTTPS 服务、证书、私有地址过滤、登录/session/CSRF、状态和控制 API。
+  - HTTP 服务、私有地址过滤、登录/session/CSRF、状态和控制 API。
 - 修改：`tests/background.test.js`
   - 活动标签上报、关闭命令成功/失败/标签变化拒绝。
 - 创建：`tests/mobile-e2e.test.js`
@@ -47,23 +47,21 @@
 - [ ] 预期：FAIL，报告手机服务类型/纯函数尚未存在。
 - [ ] Commit：`test(手机控制台): 定义局域网服务协议失败用例`
 
-### 任务 2：实现 HTTPS 证书与按需 listener
+### 任务 2：实现 HTTP 按需 listener
 
-**文件：** 修改 `desktop/Guard.cs`，必要时新增 `desktop/mobile.html/css/js` 的最小占位文件。
+**文件：** 修改 `desktop/Guard.cs`。
 
-- [ ] 实现 `MobileLanService`：`TcpListener` 绑定私有 LAN 地址，接入后使用 `SslStream`，TLS 证书从 DPAPI 保护的 PFX 加载。
-- [ ] 首次没有证书时用 `CertificateRequest` 生成本地 CA 和带当前 LAN IP SAN 的 server certificate；私钥用 `ProtectedData.Protect` 存储。
-- [ ] 提供证书 SHA-256 指纹和 Android/iOS 证书安装说明数据；绝不把 CA 私钥、家长口令或 session cookie放入 JSON/日志。
-- [ ] 加入 start/refresh/stop lifecycle，空闲宽限 30 秒后停止；停止时清理手机 session 和网页关闭命令。
-- [ ] 运行：`node tests/mobile-service.test.js`、`powershell -NoProfile -ExecutionPolicy Bypass -File C:/tmp/sg-task8/build.ps1`
-- [ ] 预期：证书、地址过滤、服务生命周期测试通过；桌面 SelfTest 无回归。
-- [ ] Commit：`feat(手机控制台): 增加局域网 HTTPS 服务生命周期`
+- [x] 实现 `MobileLanService`：`TcpListener` 绑定私有 LAN 地址，使用明文 HTTP stream。
+- [x] 保留请求大小、并发、私网来源、Host/Origin 和生命周期边界。
+- [x] 登录 cookie 在 HTTP 下不设置 `Secure`，页面和说明书明确提示明文风险。
+- [x] 加入 start/refresh/stop lifecycle，空闲宽限 30 秒后停止；停止时清理手机 session 和网页关闭命令。
+- [x] 运行 HTTP 服务、API、生命周期和页面测试。
 
 ### 任务 3：实现口令登录、手机首页和今日数据
 
 **文件：** 创建 `desktop/mobile.html/css/js`，修改 `desktop/Guard.cs`。
 
-- [ ] 先写登录测试：正确家长口令创建 Secure/HttpOnly/SameSite session；错误口令限速；服务停止后 session 失效。
+- [ ] 先写登录测试：正确家长口令创建 HttpOnly/SameSite session（HTTP 不设置 Secure）；错误口令限速；服务停止后 session 失效。
 - [ ] 实现 `/mobile/login-info`、`/mobile/login`、`/mobile/logout`、`/mobile/state`、`/mobile/today`。
 - [ ] 页面按 A 方案实现：当前桌面进程和网页标签卡片在上，今日已用/剩余和今日按目标汇总在下；轮询默认 5 秒，页面不可见时 30 秒。
 - [ ] 对页面所有文本使用 DOM textContent/HTML 编码；不要把 token、口令或路径拼入不可信 HTML。
@@ -108,7 +106,7 @@
 
 - [ ] 将桌面进程 snapshot 和扩展 activity 状态接入服务 start/stop 计数；桌面列表为空但网页游戏存在时仍启动。
 - [ ] 让 `mobile.html/css/js` 随桌面安装复制；只复制产品文件，不复制 `guard.auth/config.json/usage.json/usage.log`。
-- [ ] 写资源测试：安装目录必需文件存在，运行时凭据文件不被安装源覆盖；移动 IP/证书指纹变化有明确处理。
+- [ ] 写资源测试：安装目录必需文件存在，运行时凭据文件不被安装源覆盖；移动 IP 变化后重新读取托盘显示的 HTTP 地址。
 - [ ] 运行安装脚本静态检查和隔离服务测试，不写 Program Files 的真实安装目录。
 - [ ] Commit：`feat(手机控制台): 接入按需启动与安装资源`
 
@@ -116,8 +114,8 @@
 
 **文件：** `tests/mobile-e2e.test.js`、`tests/mobile-service.test.js`、`desktop/Guard.cs`、`tools/package.py`、报告。
 
-- [ ] 隔离 ASCII 目录、随机端口、测试证书、测试口令和 fake process/browser profile；不读真实 auth/config/usage。
-- [ ] 覆盖：无游戏服务关闭、桌面游戏启动服务、只有网页游戏启动服务、HTTPS 登录、证书指纹、Android/iOS 提示、实时/今日记录、额度修改、临时放行、紧急锁定、强制结束进程、关闭标签、重放/过期/身份变化拒绝。
+- [ ] 隔离 ASCII 目录、随机端口、测试口令和 fake process/browser profile；不读真实 auth/config/usage。
+- [ ] 覆盖：无游戏服务关闭、桌面游戏启动服务、只有网页游戏启动服务、HTTP 登录、HTTP 安全提示、实时/今日记录、额度修改、临时放行、紧急锁定、强制结束进程、关闭标签、重放/过期/身份变化拒绝。
 - [ ] 跑 Node 全套、`python -m pytest -q`、桌面编译/selftest、候选包文件完整性和 SHA256。
 - [ ] 用固定小数据确认手机查询不全量重算历史，不改变既有计时和幂等结果。
 - [ ] 生成本地候选包和升级步骤；不 push、不发布、不合并 master。

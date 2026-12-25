@@ -5,6 +5,7 @@
 // 编译：build.cmd  （csc /target:winexe ...）
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -13,11 +14,13 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.Threading;
 using Timer = System.Windows.Forms.Timer;
 using System.Runtime.InteropServices;
 using System.Management;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Web.Script.Serialization;
@@ -415,6 +418,8 @@ namespace SoftwareGuard
         public int WeeklyMinutes { get; set; }
         public bool BridgeEnabled { get; set; }      // 本机接口（给插件当账本）
         public int BridgePort { get; set; }
+        public bool? LanConsoleEnabled { get; set; }
+        public int LanConsolePort { get; set; }
         public string BridgeToken { get; set; }      // 配对码
         public bool ExtensionEnabled { get; set; }   // 是否允许浏览器插件生效
         public bool SoundEnabled { get; set; }       // 全屏看不到角标时改用声音提醒
@@ -457,6 +462,8 @@ namespace SoftwareGuard
             WeeklyMinutes = 300;
             BridgeEnabled = true;
             BridgePort = 17866;
+            LanConsoleEnabled = true;
+            LanConsolePort = 17867;
             BridgeToken = MakeToken();
             ExtensionEnabled = true;
             SoundEnabled = true;
@@ -546,6 +553,7 @@ namespace SoftwareGuard
             if (TimerMode != "running") TimerMode = "running";
             WeeklyMinutes = Math.Max(0, Math.Min(10080, WeeklyMinutes));
             BridgePort = Math.Max(1024, Math.Min(65000, BridgePort == 0 ? 17866 : BridgePort));
+            LanConsolePort = Math.Max(1024, Math.Min(65000, LanConsolePort == 0 ? BridgePort + 1 : LanConsolePort));
             SoundWarnMinutes = Math.Max(1, Math.Min(60, SoundWarnMinutes));
             if (string.IsNullOrWhiteSpace(BridgeToken)) BridgeToken = MakeToken();
             if (BridgeToken.Length > 16) BridgeToken = BridgeToken.Substring(0, 16);
@@ -1511,6 +1519,770 @@ namespace SoftwareGuard
     }
 
     // ---------------- 本机接口：给浏览器插件当"账本" ----------------
+    internal static class MobileNetworkPolicy
+    {
+        /// Accept only RFC1918 IPv4 and IPv6 ULA clients. Loopback, link-local and public
+        /// addresses are deliberately rejected. IPv4-mapped IPv6 is normalized first.
+        public static bool IsPrivateAddress(IPAddress address)
+        {
+            if (address == null || IPAddress.IsLoopback(address)) return false;
+            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+            var b = address.GetAddressBytes();
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+            {
+                return b[0] == 10 ||
+                    (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+                    (b[0] == 192 && b[1] == 168);
+            }
+            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                return b.Length == 16 && (b[0] & 0xfe) == 0xfc; // fc00::/7 ULA
+            return false;
+        }
+
+        public static IList<IPAddress> GetPrivateLanAddresses()
+        {
+            var result = new List<IPAddress>();
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up || nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
+                try
+                {
+                    foreach (var item in nic.GetIPProperties().UnicastAddresses)
+                        if (IsPrivateAddress(item.Address) && !result.Contains(item.Address)) result.Add(item.Address);
+                }
+                catch { }
+            }
+            return result;
+        }
+    }
+
+    internal sealed class MobileHttpRequest
+    {
+        public string Method, Path;
+        public Dictionary<string, string> Headers;
+        public byte[] Body;
+        public IPAddress RemoteAddress, LocalAddress;
+    }
+
+    internal sealed class MobileHttpResponse
+    {
+        public int StatusCode = 200;
+        public string ContentType = "application/json; charset=utf-8";
+        public byte[] Body = new byte[0];
+        public Dictionary<string, string> Headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// Bounded plaintext HTTP/1.1 server. Production binds only private LAN addresses; loopback mode exists only for tests.
+    internal sealed class MobileLanService : IDisposable
+    {
+        private const int MaxHeaderBytes = 16384, MaxBodyBytes = 65536, MaxConcurrentClients = 8;
+        private readonly SemaphoreSlim _clientSlots = new SemaphoreSlim(MaxConcurrentClients, MaxConcurrentClients);
+        private int _activeClients;
+        private int _peakClients;
+        public int PeakConcurrentClients { get { return Interlocked.CompareExchange(ref _peakClients, 0, 0); } }
+        private readonly object _gate = new object();
+        private readonly List<TcpListener> _listeners = new List<TcpListener>();
+        private readonly HashSet<string> _hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Func<MobileHttpRequest, MobileHttpResponse> _handler;
+        private readonly bool _loopbackTest;
+        private volatile bool _running;
+        public MobileLanService(Func<MobileHttpRequest, MobileHttpResponse> handler) : this(handler, false) { }
+        internal MobileLanService(Func<MobileHttpRequest, MobileHttpResponse> handler, bool allowLoopbackForTests)
+        {
+            if (handler == null) throw new ArgumentNullException("handler");
+            _handler = handler;
+            _loopbackTest = allowLoopbackForTests;
+        }
+        public bool IsRunning { get { return _running; } }
+        public int Port { get; private set; }
+        public string[] Addresses { get; private set; }
+
+        public void Start(int port)
+        {
+            lock (_gate)
+            {
+                if (_running) return;
+                var addresses = _loopbackTest ? new[] { IPAddress.Loopback } : MobileNetworkPolicy.GetPrivateLanAddresses().ToArray();
+                if (addresses.Length == 0) throw new InvalidOperationException("No private LAN address is available.");
+                try
+                {
+                    foreach (var address in addresses)
+                    {
+                        var listener = new TcpListener(address, port);
+                        listener.Start(8);
+                        _listeners.Add(listener);
+                        var bound = (IPEndPoint)listener.LocalEndpoint;
+                        var host = address.AddressFamily == AddressFamily.InterNetworkV6
+                            ? "[" + address + "]:" + bound.Port : address + ":" + bound.Port;
+                        _hosts.Add(host);
+                    }
+                    Port = ((IPEndPoint)_listeners[0].LocalEndpoint).Port;
+                    Addresses = addresses.Select(a => a.ToString()).ToArray();
+                    _running = true;
+                    foreach (var listener in _listeners)
+                    {
+                        var captured = listener;
+                        new Thread(() => AcceptLoop(captured)) { IsBackground = true, Name = "sg-mobile-http" }.Start();
+                    }
+                }
+                catch { StopCore(); throw; }
+            }
+        }
+
+        private void AcceptLoop(TcpListener listener)
+        {
+            while (_running)
+            {
+                TcpClient client;
+                try { client = listener.AcceptTcpClient(); }
+                catch { if (!_running) return; continue; }
+                // Bound workers and reject non-private peers before parsing any request.
+                if (!_clientSlots.Wait(0)) { try { client.Close(); } catch { } continue; }
+                Interlocked.Increment(ref _activeClients);
+                UpdatePeakClients();
+                ThreadPool.QueueUserWorkItem(state => {
+                    try { HandleClient((TcpClient)state); }
+                    finally { Interlocked.Decrement(ref _activeClients); _clientSlots.Release(); }
+                }, client);
+            }
+        }
+
+        private void UpdatePeakClients()
+        {
+            var current = Interlocked.CompareExchange(ref _activeClients, 0, 0);
+            while (current > PeakConcurrentClients)
+            {
+                var observed = Interlocked.CompareExchange(ref _peakClients, current, PeakConcurrentClients);
+                if (observed == PeakConcurrentClients) break;
+                current = Interlocked.CompareExchange(ref _activeClients, 0, 0);
+            }
+        }
+
+        private void HandleClient(TcpClient client)
+        {
+            using (client)
+            {
+                client.ReceiveTimeout = 5000; client.SendTimeout = 5000;
+                var remote = ((IPEndPoint)client.Client.RemoteEndPoint).Address;
+                var local = ((IPEndPoint)client.Client.LocalEndPoint).Address;
+                if (!_loopbackTest && !MobileNetworkPolicy.IsPrivateAddress(remote)) return;
+                MobileHttpRequest request;
+                try { request = ReadRequest(client.GetStream(), remote, local); }
+                catch { WriteResponse(client.GetStream(), new MobileHttpResponse { StatusCode = 400, Body = Encoding.UTF8.GetBytes("bad request") }); return; }
+                var host = request.Headers.ContainsKey("host") ? request.Headers["host"].Trim() : "";
+                if (!ValidHost(host, local)) { WriteResponse(client.GetStream(), new MobileHttpResponse { StatusCode = 400, Body = Encoding.UTF8.GetBytes("invalid host") }); return; }
+                string origin;
+                if (request.Headers.TryGetValue("origin", out origin) && !ValidOrigin(origin, host))
+                { WriteResponse(client.GetStream(), new MobileHttpResponse { StatusCode = 403, Body = Encoding.UTF8.GetBytes("invalid origin") }); return; }
+                MobileHttpResponse response;
+                try { response = _handler(request) ?? new MobileHttpResponse { StatusCode = 500, Body = Encoding.UTF8.GetBytes("empty response") }; }
+                catch { response = new MobileHttpResponse { StatusCode = 500, Body = Encoding.UTF8.GetBytes("internal error") }; }
+                WriteResponse(client.GetStream(), response);
+            }
+        }
+
+        private bool ValidHost(string host, IPAddress local)
+        { return !string.IsNullOrEmpty(host) && _hosts.Contains(host.Trim()); }
+
+        private static bool ValidOrigin(string origin, string host)
+        {
+            Uri uri;
+            return Uri.TryCreate(origin, UriKind.Absolute, out uri) && uri.Scheme == "http" &&
+                string.Equals(uri.Authority, host, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static MobileHttpRequest ReadRequest(Stream stream, IPAddress remote, IPAddress local)
+        {
+            var buf = new MemoryStream(); var chunk = new byte[1024]; var end = -1;
+            while (end < 0 && buf.Length < MaxHeaderBytes)
+            {
+                var n = stream.Read(chunk, 0, chunk.Length); if (n <= 0) throw new IOException("incomplete header");
+                buf.Write(chunk, 0, n); end = FindHeaderEnd(buf.ToArray());
+            }
+            if (end < 0) throw new InvalidDataException("header too large");
+            var bytes = buf.ToArray();
+            var lines = Encoding.ASCII.GetString(bytes, 0, end).Split(new[] { "\r\n" }, StringSplitOptions.None);
+            var first = lines[0].Split(' ');
+            if (first.Length < 2 || first[1].StartsWith("//", StringComparison.Ordinal)) throw new InvalidDataException("bad request line");
+            var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 1; i < lines.Length; i++) { var colon = lines[i].IndexOf(':'); if (colon > 0) headers[lines[i].Substring(0, colon).Trim()] = lines[i].Substring(colon + 1).Trim(); }
+            if (headers.ContainsKey("transfer-encoding")) throw new InvalidDataException("transfer encoding unsupported");
+            var length = 0;
+            if (headers.ContainsKey("content-length") && (!int.TryParse(headers["content-length"], out length) || length < 0 || length > MaxBodyBytes)) throw new InvalidDataException("invalid body length");
+            var body = new byte[length]; var already = Math.Max(0, bytes.Length - end - 4); var copied = Math.Min(already, length);
+            if (copied > 0) Array.Copy(bytes, end + 4, body, 0, copied);
+            var read = copied; while (read < length) { var n = stream.Read(body, read, length - read); if (n <= 0) throw new IOException("incomplete body"); read += n; }
+            return new MobileHttpRequest { Method = first[0].ToUpperInvariant(), Path = first[1], Headers = headers, Body = body, RemoteAddress = remote, LocalAddress = local };
+        }
+
+        private static int FindHeaderEnd(byte[] data)
+        {
+            for (var i = 0; i <= data.Length - 4; i++) if (data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10) return i;
+            return -1;
+        }
+
+        private static void WriteResponse(Stream stream, MobileHttpResponse response)
+        {
+            var body = response.Body ?? new byte[0];
+            var reason = response.StatusCode == 200 ? "OK" : response.StatusCode == 201 ? "Created" : response.StatusCode == 202 ? "Accepted" : response.StatusCode == 204 ? "No Content" : response.StatusCode == 400 ? "Bad Request" : response.StatusCode == 401 ? "Unauthorized" : response.StatusCode == 403 ? "Forbidden" : response.StatusCode == 404 ? "Not Found" : response.StatusCode == 409 ? "Conflict" : response.StatusCode == 429 ? "Too Many Requests" : "Internal Server Error";
+            var head = "HTTP/1.1 " + response.StatusCode + " " + reason + "\r\nContent-Type: " + (response.ContentType ?? "application/json") + "\r\nContent-Length: " + body.Length + "\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n";
+            foreach (var header in response.Headers) head += header.Key + ": " + header.Value + "\r\n";
+            head += "\r\n";
+            var b = Encoding.ASCII.GetBytes(head); stream.Write(b, 0, b.Length);
+            if (body.Length > 0) stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+
+        private void StopCore()
+        {
+            _running = false;
+            foreach (var listener in _listeners) try { listener.Stop(); } catch { }
+            _listeners.Clear(); _hosts.Clear(); Addresses = new string[0];
+        }
+        public void Stop() { lock (_gate) StopCore(); }
+        public void Dispose() { Stop(); }
+    }
+
+    internal sealed class MobileTarget
+    {
+        public string Id, Type, Name, Detail, Browser, Host, ClientId;
+        public long TabId;
+        public double UsedMs;
+        public DateTime StartedUtc, LastSeenUtc;
+        public string LifecycleId;
+    }
+
+    internal sealed class MobileControlState
+    {
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, MobileTarget> _targets = new Dictionary<string, MobileTarget>(StringComparer.Ordinal);
+        private DateTime? _emptySinceUtc;
+        public void Upsert(MobileTarget target)
+        {
+            lock (_gate) { _targets[target.Id] = target; _emptySinceUtc = null; }
+        }
+        public bool Remove(string id, DateTime nowUtc)
+        {
+            lock (_gate) { var removed = _targets.Remove(id); if (_targets.Count == 0 && !_emptySinceUtc.HasValue) _emptySinceUtc = nowUtc; return removed; }
+        }
+        public void UpdateWeb(IEnumerable<IDictionary<string, object>> reports, DateTime nowUtc)
+        { UpdateWebClient("legacy", reports, nowUtc); }
+
+        public void UpdateWebClient(string clientId, IEnumerable<IDictionary<string, object>> reports, DateTime nowUtc)
+        {
+            if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("Mobile activity time must be UTC.", "nowUtc");
+            var incoming = new Dictionary<string, MobileTarget>(StringComparer.Ordinal);
+            var previous = Snapshot().ToDictionary(t => t.Id, StringComparer.Ordinal);
+            foreach (var report in reports ?? Enumerable.Empty<IDictionary<string, object>>())
+            {
+                if (report == null) continue;
+                var tabId = ReadLong(report, "tabId"); var sid = ReadString(report, "sessionId");
+                var host = ReadString(report, "host"); var url = ReadString(report, "url");
+                if (tabId < 0 || string.IsNullOrWhiteSpace(sid) || string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(url)) continue;
+                var id = "web:" + clientId + ":" + tabId.ToString(CultureInfo.InvariantCulture) + ":" + sid;
+                var started = ReadUtc(report, "startedAtUtc", nowUtc);
+                MobileTarget old; previous.TryGetValue(id, out old);
+                if (old != null && (!string.Equals(old.Host, host, StringComparison.OrdinalIgnoreCase) || !string.Equals(old.Detail, url, StringComparison.Ordinal))) continue;
+                if (old != null) started = old.StartedUtc;
+                if (started > nowUtc) started = nowUtc;
+                incoming[id] = new MobileTarget { Id=id, Type="web", Name=host, Host=host, TabId=tabId, ClientId=clientId, Browser=ReadString(report,"browser"),
+                    Detail=url, LifecycleId=sid, StartedUtc=started, LastSeenUtc=nowUtc, UsedMs=Math.Max(0,(nowUtc-started).TotalMilliseconds) };
+            }
+            lock (_gate)
+            {
+                foreach (var id in _targets.Keys.Where(k => k.StartsWith("web:" + clientId + ":", StringComparison.Ordinal) && !incoming.ContainsKey(k)).ToList()) _targets.Remove(id);
+                foreach (var pair in incoming) _targets[pair.Key] = pair.Value;
+                if (_targets.Count > 0) _emptySinceUtc = null; else if (!_emptySinceUtc.HasValue) _emptySinceUtc = nowUtc;
+            }
+        }
+        private static long ReadLong(IDictionary<string, object> data, string key)
+        { try { return data.ContainsKey(key) ? Convert.ToInt64(data[key], CultureInfo.InvariantCulture) : -1; } catch { return -1; } }
+        private static string ReadString(IDictionary<string, object> data, string key)
+        { try { return data.ContainsKey(key) ? Convert.ToString(data[key], CultureInfo.InvariantCulture) : ""; } catch { return ""; } }
+        private static DateTime ReadUtc(IDictionary<string, object> data, string key, DateTime fallback)
+        { DateTimeOffset d; return data.ContainsKey(key) && DateTimeOffset.TryParse(ReadString(data,key),CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out d) ? d.UtcDateTime : fallback; }
+        public void ExpireWeb(DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                foreach (var id in _targets.Where(p => p.Value.Type == "web" && nowUtc - p.Value.LastSeenUtc > TimeSpan.FromSeconds(90)).Select(p => p.Key).ToArray()) _targets.Remove(id);
+                if (_targets.Count == 0 && !_emptySinceUtc.HasValue) _emptySinceUtc = nowUtc;
+            }
+        }
+        public MobileTarget[] Snapshot()
+        {
+            lock (_gate) return _targets.Values.Select(t => new MobileTarget {
+                Id = t.Id, Type = t.Type, Name = t.Name, Detail = t.Detail, Browser = t.Browser,
+                Host = t.Host, ClientId = t.ClientId, TabId = t.TabId,
+                UsedMs = t.UsedMs, StartedUtc = t.StartedUtc, LastSeenUtc = t.LastSeenUtc, LifecycleId = t.LifecycleId
+            }).OrderBy(t => t.Type, StringComparer.Ordinal).ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        }
+        public bool HasActivity { get { lock (_gate) return _targets.Count > 0; } }
+        public bool ShouldStop(DateTime nowUtc, TimeSpan grace)
+        { lock (_gate) return _targets.Count == 0 && _emptySinceUtc.HasValue && nowUtc - _emptySinceUtc.Value >= grace; }
+    }
+
+    internal static class MobileTokens
+    {
+        public static string Create()
+        {
+            var bytes = new byte[32];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            return Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        }
+    }
+
+    internal sealed class MobileSessionStore
+    {
+        private sealed class Session { public string Csrf; public DateTime ExpiresUtc; }
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, Session> _sessions = new Dictionary<string, Session>(StringComparer.Ordinal);
+        private const int MaxFailures = 5;
+        private const int SessionCapacity = 32;
+        private readonly Dictionary<string, List<DateTime>> _failures = new Dictionary<string, List<DateTime>>(StringComparer.Ordinal);
+        public static string CookieName = "SGMobileSession";
+
+        public bool Login(string clientKey, string password, AuthFile auth, DateTime nowUtc, out string cookie, out string csrf)
+        {
+            cookie = null; csrf = null;
+            lock (_gate)
+            {
+                List<DateTime> attempts;
+                if (_failures.TryGetValue(clientKey, out attempts))
+                {
+                    attempts.RemoveAll(t => nowUtc - t > TimeSpan.FromMinutes(15));
+                    if (attempts.Count >= MaxFailures) return false;
+                }
+                var valid = auth != null && Auth.Verify(auth, password ?? "");
+                if (!valid)
+                {
+                    if (!_failures.TryGetValue(clientKey, out attempts)) _failures[clientKey] = attempts = new List<DateTime>();
+                    attempts.Add(nowUtc); return false;
+                }
+                _failures.Remove(clientKey);
+                foreach (var expired in _sessions.Where(p => p.Value.ExpiresUtc <= nowUtc).Select(p => p.Key).ToArray()) _sessions.Remove(expired);
+                if (_sessions.Count >= SessionCapacity) return false;
+                cookie = MobileTokens.Create();
+                csrf = MobileTokens.Create();
+                _sessions[cookie] = new Session { Csrf = csrf, ExpiresUtc = nowUtc.AddHours(8) };
+                return true;
+            }
+        }
+
+        public bool Validate(string cookie, string csrf, DateTime nowUtc, bool write)
+        {
+            lock (_gate)
+            {
+                Session session;
+                if (string.IsNullOrEmpty(cookie) || !_sessions.TryGetValue(cookie, out session)) return false;
+                if (session.ExpiresUtc <= nowUtc) { _sessions.Remove(cookie); return false; }
+                return !write || (!string.IsNullOrEmpty(csrf) && FixedTokenEquals(session.Csrf, csrf));
+            }
+        }
+
+        private static bool FixedTokenEquals(string a, string b)
+        {
+            if (a == null || b == null) return false;
+            var x = Encoding.UTF8.GetBytes(a); var y = Encoding.UTF8.GetBytes(b);
+            var diff = x.Length ^ y.Length; var n = Math.Min(x.Length, y.Length);
+            for (var i = 0; i < n; i++) diff |= x[i] ^ y[i];
+            return diff == 0;
+        }
+
+        public void RevokeAll() { lock (_gate) _sessions.Clear(); }
+    }
+
+    internal sealed class MobileConfirmationStore
+    {
+        private sealed class Ticket { public string TargetId; public DateTime ExpiresUtc; }
+        private readonly Dictionary<string, Ticket> _tickets = new Dictionary<string, Ticket>(StringComparer.Ordinal);
+        private readonly object _gate = new object();
+        public string Prepare(string targetId, DateTime nowUtc)
+        {
+            var id = MobileTokens.Create();
+            lock (_gate)
+            {
+                foreach (var expired in _tickets.Where(p => p.Value.ExpiresUtc <= nowUtc).Select(p => p.Key).ToArray()) _tickets.Remove(expired);
+                if (_tickets.Count >= 128) throw new InvalidOperationException("Confirmation capacity reached.");
+                _tickets[id] = new Ticket { TargetId = targetId, ExpiresUtc = nowUtc.AddSeconds(30) };
+            }
+            return id;
+        }
+        public void Clear() { lock (_gate) _tickets.Clear(); }
+        public bool Consume(string id, string targetId, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                Ticket t;
+                if (string.IsNullOrEmpty(id) || !_tickets.TryGetValue(id, out t)) return false;
+                _tickets.Remove(id);
+                return t.ExpiresUtc > nowUtc && string.Equals(t.TargetId, targetId, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    internal sealed class MobileCommandStore
+    {
+        private sealed class Command { public string Id, ClientId, SessionId, Host, Url, State, Error; public long TabId; public DateTime ExpiresUtc, LeaseUntilUtc; }
+        private readonly object _gate = new object();
+        private readonly Dictionary<string, Command> _commands = new Dictionary<string, Command>(StringComparer.Ordinal);
+        private const int MaxCommands = 128;
+
+        public string CreateCloseTab(string clientId, long tabId, string sessionId, string host, string url, DateTime nowUtc)
+        {
+            if (tabId < 0 || string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(host) || string.IsNullOrWhiteSpace(url)) throw new ArgumentException("Web target identity is incomplete.");
+            var id = MobileTokens.Create();
+            lock (_gate)
+            {
+                Prune(nowUtc);
+                if (_commands.Count >= MaxCommands) throw new InvalidOperationException("Mobile command queue is full.");
+                _commands[id] = new Command { Id = id, ClientId = clientId, TabId = tabId, SessionId = sessionId, Host = host, Url = url, State = "pending", ExpiresUtc = nowUtc.AddSeconds(120) };
+            }
+            return id;
+        }
+
+        public Dictionary<string, object>[] ClaimPending(string clientId, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                Prune(nowUtc);
+                var result = new List<Dictionary<string, object>>();
+                foreach (var c in _commands.Values.Where(x => x.State == "pending" && x.ClientId == clientId && x.ExpiresUtc > nowUtc && x.LeaseUntilUtc <= nowUtc).ToArray())
+                {
+                    if (c.LeaseUntilUtc <= nowUtc) c.LeaseUntilUtc = nowUtc.AddSeconds(10);
+                    result.Add(new Dictionary<string, object> { { "commandId", c.Id }, { "clientId", c.ClientId }, { "action", "close-tab" },
+                        { "tabId", c.TabId }, { "sessionId", c.SessionId }, { "host", c.Host }, { "url", c.Url }, { "expiresUtc", c.ExpiresUtc.ToString("o", CultureInfo.InvariantCulture) } });
+                }
+                return result.ToArray();
+            }
+        }
+
+        public bool Complete(string id, string clientId, bool success, string error, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                Prune(nowUtc);
+                Command c;
+                if (!_commands.TryGetValue(id ?? "", out c) || c.State != "pending" || c.ClientId != clientId || c.ExpiresUtc <= nowUtc) return false;
+                c.State = success ? "completed" : "failed"; c.Error = (error ?? "").Substring(0, Math.Min(160, (error ?? "").Length));
+                c.ExpiresUtc = nowUtc.AddMinutes(2);
+                return true;
+            }
+        }
+
+        public Dictionary<string, object> Get(string id, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                Command command;
+                if (!_commands.TryGetValue(id ?? "", out command))
+                    return new Dictionary<string, object> { { "ok", false }, { "state", "expired" }, { "error", "command-not-found" } };
+                if (command.ExpiresUtc <= nowUtc)
+                {
+                    _commands.Remove(id);
+                    return new Dictionary<string, object> { { "ok", false }, { "state", "expired" }, { "error", "command-expired" } };
+                }
+                return new Dictionary<string, object> { { "ok", command.State == "completed" }, { "state", command.State }, { "error", command.Error ?? "" } };
+            }
+        }
+
+        public void Clear() { lock (_gate) _commands.Clear(); }
+
+        public bool Remove(string id)
+        { lock (_gate) return _commands.Remove(id ?? ""); }
+
+        private void Prune(DateTime nowUtc)
+        { foreach (var id in _commands.Where(p => p.Value.ExpiresUtc <= nowUtc).Select(p => p.Key).ToList()) _commands.Remove(id); }
+    }
+
+    internal sealed class MobileApi : IDisposable
+    {
+        private readonly Func<AuthFile> _getAuth;
+        private readonly Func<Config> _getConfig;
+        private readonly Func<Usage> _getUsage;
+        private readonly MobileControlState _targets;
+        private readonly MobileSessionStore _sessions;
+        private readonly MobileConfirmationStore _confirmations;
+        private readonly MobileCommandStore _commands;
+        private readonly Action<Config> _saveConfig;
+        private readonly Func<string, string> _killProcess;
+        private readonly Func<DateTime> _utcNow;
+        private readonly string _mobileRoot;
+        private int _mobileServicePort;
+        private string[] _addresses = new string[0];
+
+        public MobileApi(Func<AuthFile> getAuth, Func<Config> getConfig, Func<Usage> getUsage,
+            MobileControlState targets, MobileSessionStore sessions, MobileConfirmationStore confirmations,
+            MobileCommandStore commands, Action<Config> saveConfig, Func<string, string> killProcess,
+            string mobileRoot, Func<DateTime> utcNow)
+        {
+            _getAuth = getAuth; _getConfig = getConfig; _getUsage = getUsage; _targets = targets;
+            _sessions = sessions; _confirmations = confirmations; _commands = commands;
+            _saveConfig = saveConfig; _killProcess = killProcess; _mobileRoot = mobileRoot;
+            _utcNow = utcNow ?? (() => DateTime.UtcNow);
+        }
+
+        private static MobileHttpResponse Json(int status, object value)
+        { return new MobileHttpResponse { StatusCode = status, Body = Encoding.UTF8.GetBytes(new JavaScriptSerializer { MaxJsonLength = 65536 }.Serialize(value)) }; }
+        private static MobileHttpResponse Text(int status, string value, string type)
+        { return new MobileHttpResponse { StatusCode = status, ContentType = type, Body = Encoding.UTF8.GetBytes(value ?? "") }; }
+        private Dictionary<string, object> ReadJson(MobileHttpRequest request)
+        { return request.Body.Length == 0 ? new Dictionary<string, object>() : new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Dictionary<string, object>>(new UTF8Encoding(false, true).GetString(request.Body)); }
+        private static string Cookie(MobileHttpRequest request)
+        {
+            string value; if (!request.Headers.TryGetValue("cookie", out value)) return "";
+            foreach (var part in value.Split(';')) { var kv = part.Trim().Split(new[] { '=' }, 2); if (kv.Length == 2 && kv[0] == MobileSessionStore.CookieName) return kv[1]; }
+            return "";
+        }
+        private bool Authorized(MobileHttpRequest request, bool write, out string csrf)
+        {
+            csrf = ""; request.Headers.TryGetValue("x-sg-csrf", out csrf);
+            return _sessions.Validate(Cookie(request), csrf, _utcNow(), write);
+        }
+        private static string ReadString(IDictionary<string, object> data, string key)
+        { return data != null && data.ContainsKey(key) ? Convert.ToString(data[key], CultureInfo.InvariantCulture) : ""; }
+        private static double ReadDouble(IDictionary<string, object> data, string key, double fallback)
+        {
+            double value;
+            return data != null && data.ContainsKey(key) && double.TryParse(Convert.ToString(data[key], CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+                && !double.IsNaN(value) && !double.IsInfinity(value) ? value : fallback;
+        }
+
+        public void SetConnectionInfo(string[] addresses, int port)
+        { _addresses = addresses ?? new string[0]; _mobileServicePort = port; }
+        public Dictionary<string, object> ReportActivity(Dictionary<string, object> data)
+        {
+            if (data == null || !(data.ContainsKey("sessions") && data["sessions"] is ArrayList)) return new Dictionary<string, object> { { "ok", false }, { "error", "invalid-activity" } };
+            var list = new List<IDictionary<string, object>>();
+            foreach (var row in (ArrayList)data["sessions"]) { var item = row as Dictionary<string, object>; if (item != null) list.Add(item); }
+            if (list.Count > 64) return new Dictionary<string, object> { { "ok", false }, { "error", "too-many-tabs" } };
+            var clientId = ReadString(data, "clientId");
+            if (clientId.Length < 8 || clientId.Length > 100 || !Regex.IsMatch(clientId, "^[a-zA-Z0-9_-]+$"))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "invalid-client-id" } };
+            _targets.UpdateWebClient(clientId, list, _utcNow());
+            return new Dictionary<string, object> { { "ok", true }, { "active", _targets.HasActivity } };
+        }
+        public Dictionary<string, object> ClaimWebCommands(Dictionary<string, object> data)
+        { return new Dictionary<string, object> { { "ok", true }, { "commands", _commands.ClaimPending(ReadString(data, "clientId"), _utcNow()) } }; }
+        public Dictionary<string, object> CompleteWebCommand(Dictionary<string, object> data)
+        {
+            var id = ReadString(data, "commandId"); var ok = data != null && data.ContainsKey("ok") && Convert.ToBoolean(data["ok"]);
+            return new Dictionary<string, object> { { "ok", true }, { "accepted", _commands.Complete(id, ReadString(data, "clientId"), ok, ReadString(data, "error"), _utcNow()) } };
+        }
+
+        public MobileHttpResponse Handle(MobileHttpRequest request)
+        {
+            var now = _utcNow();
+            var path = (request.Path ?? "/").Split('?')[0];
+            if (request.Method == "GET" && path == "/mobile") return ServeFile("mobile.html", "text/html; charset=utf-8");
+            if (request.Method == "GET" && path == "/mobile.css") return ServeFile("mobile.css", "text/css; charset=utf-8");
+            if (request.Method == "GET" && path == "/mobile.js") return ServeFile("mobile.js", "text/javascript; charset=utf-8");
+            if (request.Method == "GET" && path == "/mobile/login-info")
+                return Json(200, new Dictionary<string, object> { { "ok", true }, { "active", true }, { "addresses", _addresses }, { "port", _mobileServicePort }, { "serverUtc", now.ToString("o", CultureInfo.InvariantCulture) } });
+            if (request.Method == "POST" && path == "/mobile/login")
+            {
+                var data = ReadJson(request); string cookie, csrf;
+                if (!_sessions.Login(request.RemoteAddress.ToString(), ReadString(data, "password"), _getAuth(), now, out cookie, out csrf))
+                    return Json(401, new Dictionary<string, object> { { "ok", false }, { "error", "bad-password-or-rate-limited" } });
+                var r = Json(200, new Dictionary<string, object> { { "ok", true }, { "csrf", csrf } });
+                r.Headers["Set-Cookie"] = MobileSessionStore.CookieName + "=" + cookie + "; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800";
+                return r;
+            }
+            string token;
+            var isWrite = request.Method == "POST";
+            if (!Authorized(request, isWrite, out token)) return Json(401, new Dictionary<string, object> { { "ok", false }, { "error", "session-required" } });
+            if (request.Method == "POST" && path == "/mobile/logout")
+            {
+                _sessions.RevokeAll(); return new MobileHttpResponse { StatusCode = 204 };
+            }
+            if (request.Method == "GET" && path == "/mobile/state") return Json(200, BuildState(now));
+            if (request.Method == "GET" && path.StartsWith("/mobile/commands/", StringComparison.Ordinal))
+                return Json(200, _commands.Get(Uri.UnescapeDataString(path.Substring("/mobile/commands/".Length)), now));
+            if (request.Method == "GET" && path == "/mobile/today") return Json(200, BuildToday(now));
+            if (request.Method == "POST" && path == "/mobile/policy") return UpdatePolicy(ReadJson(request));
+            if (request.Method == "POST" && path == "/mobile/allow") return SetTemporaryAllow();
+            if (request.Method == "POST" && path == "/mobile/emergency-lock") return ToggleEmergencyLock(ReadJson(request));
+            if (request.Method == "POST" && path == "/mobile/process/prepare") return PrepareProcess(ReadJson(request));
+            if (request.Method == "POST" && path == "/mobile/process/confirm") return ConfirmProcess(ReadJson(request));
+            if (request.Method == "POST" && path == "/mobile/tab/prepare") return PrepareTab(ReadJson(request));
+            if (request.Method == "POST" && path == "/mobile/tab/confirm") return ConfirmTab(ReadJson(request));
+            return Json(404, new Dictionary<string, object> { { "ok", false }, { "error", "not-found" } });
+        }
+
+        private MobileHttpResponse ServeFile(string name, string contentType)
+        {
+            try { var path = Path.Combine(_mobileRoot, name); return Text(200, File.ReadAllText(path, Encoding.UTF8), contentType); }
+            catch { return Text(404, "mobile page unavailable", "text/plain; charset=utf-8"); }
+        }
+
+        private Dictionary<string, object> BuildState(DateTime now)
+        {
+            var cfg = _getConfig(); var usage = _getUsage();
+            var weekly = cfg.QuotaMode == "weekly";
+            var used = weekly ? Quota.WeekUsed(usage, now.ToLocalTime()) : usage.UsedMs;
+            var quota = Math.Max(0, weekly ? cfg.WeeklyMinutes : cfg.DailyMinutes) * 60000.0;
+            var targets = _targets.Snapshot().Select(t => new Dictionary<string, object> {
+                { "id", t.Id }, { "type", t.Type }, { "name", t.Name }, { "host", t.Host ?? "" },
+                { "detail", t.Detail ?? "" }, { "browser", t.Browser ?? "" }, { "usedMs", t.UsedMs },
+                { "startedUtc", t.StartedUtc.ToString("o", CultureInfo.InvariantCulture) },
+                { "lastSeenUtc", t.LastSeenUtc.ToString("o", CultureInfo.InvariantCulture) }
+            }).ToArray();
+            return new Dictionary<string, object> {
+                { "ok", true }, { "serverUtc", now.ToString("o", CultureInfo.InvariantCulture) },
+                { "revision", cfg.Revision }, { "mode", cfg.QuotaMode }, { "quotaMinutes", weekly ? cfg.WeeklyMinutes : cfg.DailyMinutes },
+                { "dailyMinutes", cfg.DailyMinutes }, { "weeklyMinutes", cfg.WeeklyMinutes }, { "windows", PolicyWindowContract.Map(cfg.Days) },
+                { "usedMs", Math.Round(used) }, { "remainingMs", Math.Round(Math.Max(0, quota-used)) },
+                { "emergencyLocked", cfg.EmergencyLocked }, { "temporaryAllowUntilUtc", cfg.TemporaryAllowUntilUtc },
+                { "targets", targets }, { "hasActivity", targets.Length > 0 }
+            };
+        }
+
+        private Dictionary<string, object> BuildToday(DateTime now)
+        {
+            var usage = _getUsage();
+            var todayTargets = usage.Sessions.Where(s => s.LocalDate == usage.Date).GroupBy(s => UsagePersistence.AttributionKey(s.Source, s.Target));
+            var byTarget = new Dictionary<string, double>(StringComparer.Ordinal);
+            foreach (var group in todayTargets)
+                byTarget[group.Key] = IntervalLedger.UnionMilliseconds(group.Select(s => new UtcInterval(
+                    BridgeServer.ParseUtcTimestamp(s.StartUtc), BridgeServer.ParseUtcTimestamp(s.EndUtc))));
+            return new Dictionary<string, object> {
+                { "ok", true }, { "date", usage.Date }, { "usedMs", Math.Round(usage.UsedMs) },
+                { "byTarget", byTarget }, { "history", new Dictionary<string, double>(usage.History) }
+            };
+        }
+
+        private MobileHttpResponse UpdatePolicy(Dictionary<string, object> data)
+        {
+            var cfg = _getConfig();
+            if (data == null) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-body" } });
+            var requestRevision = ReadDouble(data, "revision", -1);
+            if (requestRevision < 0 || requestRevision != cfg.Revision)
+                return Json(409, new Dictionary<string, object> { { "ok", false }, { "error", "revision-conflict" }, { "revision", cfg.Revision } });
+            var next = new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Config>(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(cfg));
+            if (data.ContainsKey("mode"))
+            {
+                var mode = ReadString(data, "mode"); if (mode != "daily" && mode != "weekly") return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-mode" } });
+                next.QuotaMode = mode;
+            }
+            if (data.ContainsKey("dailyMinutes")) next.DailyMinutes = (int)Math.Max(0, Math.Min(720, ReadDouble(data, "dailyMinutes", next.DailyMinutes)));
+            if (data.ContainsKey("weeklyMinutes")) next.WeeklyMinutes = (int)Math.Max(0, Math.Min(10080, ReadDouble(data, "weeklyMinutes", next.WeeklyMinutes)));
+            if (data.ContainsKey("windows"))
+            {
+                var windows = data["windows"] as Dictionary<string, object>;
+                if (windows == null) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-windows" } });
+                var days = new Dictionary<string, DayRule>();
+                foreach (var pair in windows)
+                {
+                    if (!new[] { "mon","tue","wed","thu","fri","sat","sun" }.Contains(pair.Key)) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-day" } });
+                    if (pair.Value == null) { days[pair.Key] = new DayRule { On = false }; continue; }
+                    var w = pair.Value as Dictionary<string, object>; if (w == null) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-window" } });
+                    var start = (int)ReadDouble(w, "start", -1); var end = (int)ReadDouble(w, "end", -1);
+                    if (start < 0 || start > 1439 || end < 1 || end > 1440 || end <= start) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "invalid-window" } });
+                    days[pair.Key] = new DayRule { On = true, Start = start, End = end };
+                }
+                next.Days = days;
+            }
+            next.Normalize();
+            next.Revision = ConfigRevision.Next(cfg.Revision, (int)requestRevision);
+            _saveConfig(next);
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "revision", next.Revision }, { "policy", BuildState(_utcNow()) } });
+        }
+
+        private MobileHttpResponse SetTemporaryAllow()
+        {
+            var next = CloneConfig(_getConfig()); next.TemporaryAllowUntilUtc = ConfigUtc.Format(_utcNow().AddHours(1)); next.Revision = ConfigRevision.Next(next.Revision, next.Revision); next.Normalize(); _saveConfig(next);
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "temporaryAllowUntilUtc", next.TemporaryAllowUntilUtc }, { "revision", next.Revision } });
+        }
+
+        private MobileHttpResponse ToggleEmergencyLock(Dictionary<string, object> data)
+        {
+            if (data == null || !data.ContainsKey("confirm") || !Convert.ToBoolean(data["confirm"])) return Json(400, new Dictionary<string, object> { { "ok", false }, { "error", "confirmation-required" } });
+            var current = _getConfig();
+            if (ReadDouble(data, "revision", -1) != current.Revision) return Json(409, new Dictionary<string, object> { { "ok", false }, { "error", "revision-conflict" }, { "revision", current.Revision } });
+            var next = CloneConfig(current); next.EmergencyLocked = data.ContainsKey("locked") ? Convert.ToBoolean(data["locked"]) : !current.EmergencyLocked; next.EmergencyLockSinceUtc = next.EmergencyLocked ? ConfigUtc.Format(_utcNow()) : null; next.Revision = ConfigRevision.Next(current.Revision, current.Revision); next.Normalize(); _saveConfig(next);
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "emergencyLocked", next.EmergencyLocked }, { "revision", next.Revision } });
+        }
+
+        private MobileHttpResponse PrepareProcess(Dictionary<string, object> data)
+        {
+            var id = ReadString(data, "targetId"); var target = _targets.Snapshot().FirstOrDefault(t => t.Id == id && t.Type == "desktop");
+            if (target == null) return Json(404, new Dictionary<string, object> { { "ok", false }, { "error", "target-not-found" } });
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "ticket", _confirmations.Prepare(id, _utcNow()) }, { "target", target.Name }, { "detail", target.Detail }, { "warning", "强制结束可能丢失未保存内容" } });
+        }
+        private MobileHttpResponse ConfirmProcess(Dictionary<string, object> data)
+        {
+            var id = ReadString(data, "targetId"); var ticket = ReadString(data, "ticket");
+            if (!_confirmations.Consume(ticket, id, _utcNow())) return Json(409, new Dictionary<string, object> { { "ok", false }, { "error", "confirmation-expired" } });
+            var target = _targets.Snapshot().FirstOrDefault(t => t.Id == id && t.Type == "desktop");
+            if (target == null) return Json(404, new Dictionary<string, object> { { "ok", false }, { "error", "target-not-found" } });
+            var error = _killProcess == null ? "process-close-unavailable" : _killProcess(target.LifecycleId);
+            if (!string.IsNullOrEmpty(error)) return Json(409, new Dictionary<string, object> { { "ok", false }, { "error", error } });
+            _targets.Remove(id, _utcNow());
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "closed", id } });
+        }
+        private MobileHttpResponse PrepareTab(Dictionary<string, object> data)
+        {
+            var id = ReadString(data, "targetId"); var target = _targets.Snapshot().FirstOrDefault(t => t.Id == id && t.Type == "web");
+            if (target == null) return Json(404, new Dictionary<string, object> { { "ok", false }, { "error", "target-not-found" } });
+            return Json(200, new Dictionary<string, object> { { "ok", true }, { "ticket", _confirmations.Prepare(id, _utcNow()) }, { "host", target.Host }, { "browser", target.Browser }, { "warning", "只关闭这个游戏标签，不影响其他标签" } });
+        }
+        private MobileHttpResponse ConfirmTab(Dictionary<string, object> data)
+        {
+            var id = ReadString(data, "targetId"); var ticket = ReadString(data, "ticket");
+            if (!_confirmations.Consume(ticket, id, _utcNow())) return Json(409, new Dictionary<string, object> { { "ok", false }, { "error", "confirmation-expired" } });
+            var target = _targets.Snapshot().FirstOrDefault(t => t.Id == id && t.Type == "web");
+            if (target == null) return Json(404, new Dictionary<string, object> { { "ok", false }, { "error", "target-not-found" } });
+            var commandId = _commands.CreateCloseTab(target.ClientId, target.TabId, target.LifecycleId, target.Host, target.Detail, _utcNow());
+            return Json(202, new Dictionary<string, object> { { "ok", true }, { "commandId", commandId }, { "status", "pending-extension" } });
+        }
+
+        private static Config CloneConfig(Config config)
+        { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Config>(new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Serialize(config)); }
+        public void Stop() { _sessions.RevokeAll(); _confirmations.Clear(); _commands.Clear(); }
+        public void Dispose() { Stop(); }
+        public MobileCommandStore Commands { get { return _commands; } }
+    }
+
+    internal sealed class MobileActivityTracker
+    {
+        private readonly object _gate = new object();
+        private HashSet<string> _activeTargets = new HashSet<string>(StringComparer.Ordinal);
+        private DateTime? _emptySinceUtc;
+
+        public bool HasActivity { get { lock (_gate) return _activeTargets.Count > 0; } }
+        public string[] ActiveTargets { get { lock (_gate) return _activeTargets.ToArray(); } }
+
+        public void Update(IEnumerable<string> desktopSessionIds, IEnumerable<string> webSessionIds, DateTime nowUtc)
+        {
+            if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("Mobile activity time must be UTC.", "nowUtc");
+            var next = new HashSet<string>(StringComparer.Ordinal);
+            AddTargets(next, desktopSessionIds, "desktop:");
+            AddTargets(next, webSessionIds, "web:");
+            lock (_gate)
+            {
+                if (next.Count > 0) _emptySinceUtc = null;
+                else if (_activeTargets.Count > 0) _emptySinceUtc = nowUtc;
+                else if (!_emptySinceUtc.HasValue) _emptySinceUtc = nowUtc;
+                _activeTargets = next;
+            }
+        }
+
+        public bool ShouldStop(DateTime nowUtc, TimeSpan grace)
+        {
+            if (nowUtc.Kind != DateTimeKind.Utc) throw new ArgumentException("Mobile activity time must be UTC.", "nowUtc");
+            lock (_gate)
+                return _activeTargets.Count == 0 && _emptySinceUtc.HasValue && nowUtc - _emptySinceUtc.Value >= grace;
+        }
+
+        private static void AddTargets(HashSet<string> result, IEnumerable<string> targets, string prefix)
+        {
+            if (targets == null) return;
+            foreach (var target in targets)
+                if (!string.IsNullOrWhiteSpace(target)) result.Add(prefix + target.Trim());
+        }
+    }
+
     internal sealed class BridgeServer
     {
         private readonly TcpListener _listener;
@@ -1519,6 +2291,9 @@ namespace SoftwareGuard
         private readonly Func<double, string, Dictionary<string, object>> _add;
         private readonly Func<Dictionary<string, object>> _policy;
         private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _interval;
+        private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _activity;
+        private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _mobileCommands;
+        private readonly Func<Dictionary<string, object>, Dictionary<string, object>> _mobileCommandResult;
         private volatile bool _running = true;
         // 最近一次成功应答的 UTC ticks。只在内存里更新，不写文件，扩展频繁轮询也不会产生磁盘 IO。
         private long _lastSuccessUtcTicks;
@@ -1546,12 +2321,27 @@ namespace SoftwareGuard
                             Func<double, string, Dictionary<string, object>> add,
                             Func<Dictionary<string, object>> policy,
                             Func<Dictionary<string, object>, Dictionary<string, object>> interval)
+            : this(port, token, status, add, policy, interval, null, null, null)
+        {
+        }
+
+        public BridgeServer(int port, string token,
+                            Func<Dictionary<string, object>> status,
+                            Func<double, string, Dictionary<string, object>> add,
+                            Func<Dictionary<string, object>> policy,
+                            Func<Dictionary<string, object>, Dictionary<string, object>> interval,
+                            Func<Dictionary<string, object>, Dictionary<string, object>> activity,
+                            Func<Dictionary<string, object>, Dictionary<string, object>> mobileCommands,
+                            Func<Dictionary<string, object>, Dictionary<string, object>> mobileCommandResult)
         {
             _token = token ?? "";
             _status = status;
             _add = add;
             _policy = policy;
             _interval = interval;
+            _activity = activity;
+            _mobileCommands = mobileCommands;
+            _mobileCommandResult = mobileCommandResult;
             _listener = new TcpListener(IPAddress.Loopback, port);
         }
 
@@ -1670,6 +2460,53 @@ namespace SoftwareGuard
                 {
                     Respond(stream, 400, "{\"ok\":false,\"error\":\"invalid-request\"}", "");
                 }
+                return;
+            }
+
+            if (method == "POST" && path == "/sg/v2/activity")
+            {
+                if (_activity == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
+                try
+                {
+                    var body = ReadBody(stream, buf, headerEnd, headers);
+                    var data = new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Dictionary<string, object>>(new UTF8Encoding(false, true).GetString(body));
+                    if (data == null || !data.ContainsKey("clientId") || !(data["clientId"] is string) || !data.ContainsKey("sessions") || !(data["sessions"] is ArrayList)) throw new InvalidDataException("invalid activity");
+                    string clientId; if (!headers.TryGetValue("X-SG-Client-ID", out clientId) || !Regex.IsMatch(clientId ?? "", "^[A-Za-z0-9_-]{24,80}$")) throw new InvalidDataException("invalid client id");
+                    data["clientId"] = clientId;
+                    var sessions = (ArrayList)data["sessions"];
+                    if (sessions.Count > 64) throw new InvalidDataException("too many tabs");
+                    foreach (var item in sessions)
+                    {
+                        var session = item as Dictionary<string, object>;
+                        if (session == null || !session.ContainsKey("tabId") || !session.ContainsKey("sessionId") || !session.ContainsKey("host") || !session.ContainsKey("url") ||
+                            !(session["sessionId"] is string) || !(session["host"] is string) || !(session["url"] is string)) throw new InvalidDataException("invalid session item");
+                        Uri uri; if (!Uri.TryCreate((string)session["url"], UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https") || !string.Equals(uri.Host, (string)session["host"], StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("activity URL/host mismatch");
+                    }
+                    var response = _activity(data);
+                    MarkSuccess(); Respond(stream, 200, new JavaScriptSerializer().Serialize(response), "");
+                }
+                catch { Respond(stream, 400, "{\"ok\":false,\"error\":\"invalid-request\"}", ""); }
+                return;
+            }
+
+            if (method == "GET" && path == "/sg/v2/mobile-commands")
+            {
+                if (_mobileCommands == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
+                var commandRequest = new Dictionary<string, object>();
+                string clientId; if (headers.TryGetValue("X-SG-Client-ID", out clientId)) commandRequest["clientId"] = clientId;
+                MarkSuccess(); Respond(stream, 200, new JavaScriptSerializer().Serialize(_mobileCommands(commandRequest)), ""); return;
+            }
+            if (method == "POST" && path == "/sg/v2/mobile-commands/result")
+            {
+                if (_mobileCommandResult == null) { Respond(stream, 404, "{\"ok\":false,\"error\":\"not found\"}", ""); return; }
+                try
+                {
+                    var body = ReadBody(stream, buf, headerEnd, headers);
+                    var data = new JavaScriptSerializer { MaxJsonLength = 65536 }.Deserialize<Dictionary<string, object>>(new UTF8Encoding(false, true).GetString(body));
+                    if (data == null || !data.ContainsKey("commandId") || !(data["commandId"] is string)) throw new InvalidDataException("invalid command result");
+                    var response = _mobileCommandResult(data); MarkSuccess(); Respond(stream, 200, new JavaScriptSerializer().Serialize(response), "");
+                }
+                catch { Respond(stream, 400, "{\"ok\":false,\"error\":\"invalid-request\"}", ""); }
                 return;
             }
 
@@ -1838,8 +2675,25 @@ namespace SoftwareGuard
         public static readonly Color Danger = Color.FromArgb(229, 72, 77);
         public static readonly Color Warn = Color.FromArgb(229, 161, 59);
 
-        public static Font Ui(float size) { return new Font("Microsoft YaHei UI", size, FontStyle.Regular); }
-        public static Font Bold(float size) { return new Font("Microsoft YaHei UI", size, FontStyle.Bold); }
+        private static readonly string UiFontFamily = ResolveUiFontFamily();
+        public static string FontFamilyName { get { return UiFontFamily; } }
+
+        private static string ResolveUiFontFamily()
+        {
+            var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var fonts = new System.Drawing.Text.InstalledFontCollection())
+                    foreach (var family in fonts.Families) installed.Add(family.Name);
+            }
+            catch { }
+            var candidates = new[] { "Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "Segoe UI", "Arial" };
+            foreach (var candidate in candidates) if (installed.Contains(candidate)) return candidate;
+            return SystemFonts.MessageBoxFont.FontFamily.Name;
+        }
+
+        public static Font Ui(float size) { return new Font(UiFontFamily, size, FontStyle.Regular); }
+        public static Font Bold(float size) { return new Font(UiFontFamily, size, FontStyle.Bold); }
 
         public static void Button(Button b, bool primary)
         {
@@ -1875,6 +2729,7 @@ namespace SoftwareGuard
             g.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
             g.GridColor = Line;
             g.RowHeadersVisible = false;
+            g.AllowUserToResizeRows = true;
             g.RowTemplate.Height = 30;
             var cell = new DataGridViewCellStyle
             {
@@ -1940,17 +2795,29 @@ namespace SoftwareGuard
         public string ActionText { get; private set; }
         public string PendingSyncText { get; private set; }
         public long? PendingSyncCount { get; private set; }
+        public string MobileStatusText { get; private set; }
+        public string RecentLogText { get; private set; }
 
         public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
             IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText)
             : this(configSummary, weeklyMode, usedMs, remainingMs, processSummaries, bridgeStatus,
-                   permissionStatus, statusText, "桌面端（唯一策略权威）", "", "", "", null)
+                   permissionStatus, statusText, "桌面端（唯一策略权威）", "", "", "", null, "手机服务未启动", "暂无监控记录")
         {
         }
 
         public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
             IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText,
             string policySource, string quotaText, string resetText, string actionText, long? pendingSyncCount)
+            : this(configSummary, weeklyMode, usedMs, remainingMs, processSummaries, bridgeStatus,
+                permissionStatus, statusText, policySource, quotaText, resetText, actionText, pendingSyncCount,
+                "手机服务未启动", "暂无监控记录")
+        {
+        }
+
+        public OverviewSnapshot(string configSummary, bool weeklyMode, double usedMs, double remainingMs,
+            IEnumerable<string> processSummaries, string bridgeStatus, string permissionStatus, string statusText,
+            string policySource, string quotaText, string resetText, string actionText, long? pendingSyncCount,
+            string mobileStatusText, string recentLogText)
         {
             ConfigSummary = configSummary ?? "";
             WeeklyMode = weeklyMode;
@@ -1965,6 +2832,8 @@ namespace SoftwareGuard
             ResetText = resetText ?? "";
             ActionText = actionText ?? "";
             PendingSyncCount = pendingSyncCount;
+            MobileStatusText = mobileStatusText ?? "局域网控制台未启动";
+            RecentLogText = recentLogText ?? "暂无监控记录";
             // 本版本尚无离线补交队列；不能把「没有队列」写成「0 条待同步」。
             PendingSyncText = pendingSyncCount.HasValue
                 ? "离线待同步 " + pendingSyncCount.Value + " 条"
@@ -2051,7 +2920,7 @@ namespace SoftwareGuard
             MaximizeBox = true;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            Font = new Font("Microsoft YaHei UI", 9f);
+            Font = Theme.Ui(9f);
             MinimumSize = new Size(940, 640);
             ClientSize = new Size(1080, 720);
             KeyPreview = true;
@@ -2208,6 +3077,12 @@ namespace SoftwareGuard
         private DateTime _childCacheAt = DateTime.MinValue;
         private List<string> _overviewProcessSummaries = new List<string>();
         private SettingsForm _console;
+        private MobileLanService _mobileService;
+        private MobileApi _mobileApi;
+        private readonly MobileControlState _mobileTargets = new MobileControlState();
+        private readonly MobileSessionStore _mobileSessions = new MobileSessionStore();
+        private readonly MobileConfirmationStore _mobileConfirmations = new MobileConfirmationStore();
+        private readonly MobileCommandStore _mobileCommands = new MobileCommandStore();
 
         private readonly JavaScriptSerializer _json = new JavaScriptSerializer();
 
@@ -2245,9 +3120,10 @@ namespace SoftwareGuard
                 Visible = true,
             };
             var menu = new ContextMenuStrip();
-            menu.Items.Add("概览", null, (s, e) => OpenOverview());
+            menu.Items.Add("概览（手机地址和监控信息）", null, (s, e) => OpenOverview());
             menu.Items.Add("设置…", null, (s, e) => OpenSettings());
             menu.Items.Add("今日/本周用量…", null, (s, e) => ShowUsage());
+            menu.Items.Add("局域网控制台", null, (s, e) => OpenLanConsole());
             menu.Items.Add("临时放行 1 小时", null, (s, e) => PauseOneHour());
             menu.Items.Add("紧急锁定/解除", null, (s, e) => ToggleEmergencyLock());
             menu.Items.Add(new ToolStripSeparator());
@@ -2273,6 +3149,7 @@ namespace SoftwareGuard
             _timer.Start();
 
             _sync = System.Threading.SynchronizationContext.Current;
+            _mobileApi = CreateMobileApi();
             StartBridge();
             AppendLog("启动 v" + typeof(GuardApp).Assembly.GetName().Version.ToString(3)
                       + "；权限：" + (Elevated ? "管理员（可以结束提权运行的程序）" : "普通（无法结束以管理员运行的程序）")
@@ -2290,8 +3167,10 @@ namespace SoftwareGuard
                 _tray.ShowBalloonTip(8000, "软件时长守护", "还没有添加要管控的程序。右键托盘图标 → 设置 → 添加程序。",
                     ToolTipIcon.Info);
             }
+            _tray.ShowBalloonTip(10000, "局域网控制台地址", MobileStatusText()
+                + "\r\n双击托盘图标可打开概览。", ToolTipIcon.Info);
             // 只有首次完成口令初始化时弹出家庭控制台；既有安装/开机启动继续保持 tray-only。
-            if (initialPasswordSet) OpenOverview(false);
+            if (initialPasswordSet) OpenConsole(0, false, "进入家庭控制台");
         }
 
         // ---------- 口令 ----------
@@ -2871,8 +3750,10 @@ namespace SoftwareGuard
                 folders.Count > 0 ? ProcessPaths() : null, message => AppendLog(message));
             _overviewProcessSummaries = processSnapshot.Select(p => p.Name + " · PID " + p.ProcessId
                 + (p.HasVisibleWindow ? " · 有窗口" : " · 后台运行")).ToList();
+            UpdateMobileDesktopTargets(processSnapshot, now.ToUniversalTime());
+            SyncMobileServiceLifecycle(now.ToUniversalTime());
             if (_console != null && !_console.IsDisposed && _console.Visible && _console.WindowState != FormWindowState.Minimized
-                && _console.SelectedPageIndex == 0)
+                && (_console.SelectedPageIndex == 0 || _console.SelectedPageIndex == 8 || _console.SelectedPageIndex == 9))
                 _console.RefreshOverviewSnapshot(BuildOverviewSnapshot());
             var emergencyLocked = _cfg.EmergencyLocked;
             if (!emergencyLocked) _emergencyHandledSessions.Clear();
@@ -2981,7 +3862,151 @@ namespace SoftwareGuard
             }
         }
 
+        private void UpdateMobileDesktopTargets(IEnumerable<ProcessAccounting.TargetProcess> processes, DateTime nowUtc)
+        {
+            var active = processes ?? Enumerable.Empty<ProcessAccounting.TargetProcess>();
+            var incoming = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var process in active)
+            {
+                if (process == null || process.StartTimeUtcTicks <= 0 || string.IsNullOrEmpty(process.SessionId)) continue;
+                var id = "desktop:" + process.SessionId;
+                incoming.Add(id);
+                var started = new DateTime(process.StartTimeUtcTicks, DateTimeKind.Utc);
+                double used = 0;
+                if (_usage != null && _usage.Sessions != null)
+                    used = _usage.Sessions.Where(s => s.SessionId == process.SessionId && s.LocalDate == _usage.Date)
+                        .Sum(s => s.Milliseconds);
+                _mobileTargets.Upsert(new MobileTarget {
+                    Id = id, Type = "desktop", Name = process.Name, Detail = "PID " + process.ProcessId.ToString(CultureInfo.InvariantCulture),
+                    Host = "", Browser = "", UsedMs = used, StartedUtc = started, LastSeenUtc = nowUtc, LifecycleId = process.SessionId
+                });
+            }
+            foreach (var old in _mobileTargets.Snapshot().Where(t => t.Type == "desktop" && !incoming.Contains(t.Id)).ToArray())
+                _mobileTargets.Remove(old.Id, nowUtc);
+        }
+
+        private void SyncMobileServiceLifecycle(DateTime nowUtc)
+        {
+            _mobileTargets.ExpireWeb(nowUtc);
+            if (_cfg.LanConsoleEnabled == false)
+            {
+                if (_mobileService != null) StopMobileService();
+                return;
+            }
+            if (_mobileService != null && _mobileService.IsRunning && _mobileService.Port != _cfg.LanConsolePort)
+            {
+                AppendLog("手机控制台端口已变更，正在重新启动服务：" + _cfg.LanConsolePort);
+                StopMobileService();
+            }
+            if (_mobileService == null || !_mobileService.IsRunning)
+            {
+                try
+                {
+                    if (_mobileApi == null) _mobileApi = CreateMobileApi();
+                    _mobileService = new MobileLanService(_mobileApi.Handle);
+                    _mobileService.Start(_cfg.LanConsolePort);
+                    _mobileApi.SetConnectionInfo(_mobileService.Addresses, _mobileService.Port);
+                    AppendLog("手机控制台 HTTP 已启动：端口 " + _mobileService.Port);
+                }
+                catch (Exception ex)
+                {
+                    AppendLog("手机控制台启动失败：" + ex.GetType().Name + " " + ex.Message);
+                    StopMobileService();
+                }
+                return;
+            }
+        }
+
+        private void StopMobileService()
+        {
+            if (_mobileApi != null) { try { _mobileApi.Stop(); } catch { } _mobileApi = null; }
+            if (_mobileService != null) { try { _mobileService.Stop(); _mobileService.Dispose(); } catch { } _mobileService = null; }
+        }
+
+        private string KillMobileProcess(string lifecycleId)
+        {
+            var expected = _mobileTargets.Snapshot().FirstOrDefault(t => t.Type == "desktop" && t.LifecycleId == lifecycleId);
+            if (expected == null) return "target-not-found";
+            Process process = null;
+            try
+            {
+                var parts = lifecycleId.Split(':');
+                int pid; long startTicks;
+                if (parts.Length != 3 || !int.TryParse(parts[1], out pid) || !long.TryParse(parts[2], out startTicks)) return "invalid-lifecycle";
+                process = Process.GetProcessById(pid);
+                if (process.StartTime.ToUniversalTime().Ticks != startTicks) return "process-lifecycle-changed";
+                if (!IsTargetProcess(process.ProcessName.ToLowerInvariant() + ".exe", SafePath(process), ActiveNames(), TargetFolders())) return "target-rule-changed";
+                process.Kill();
+                process.WaitForExit(3000);
+                return process.HasExited ? "" : "process-still-running";
+            }
+            catch (ArgumentException) { return "process-exited"; }
+            catch (UnauthorizedAccessException) { return "access-denied"; }
+            catch (Exception ex) { return "process-close-failed:" + ex.GetType().Name; }
+            finally { if (process != null) process.Dispose(); }
+        }
+
         // ---------- 本机接口 ----------
+        private MobileApi CreateMobileApi()
+        {
+            return new MobileApi(() => _auth, () => _cfg, () => _usage, _mobileTargets,
+                _mobileSessions, _mobileConfirmations, _mobileCommands,
+                SaveMobileConfigOnUi, KillMobileProcessOnUi, _dir, () => DateTime.UtcNow);
+        }
+
+        private void ToggleLanConsole(bool enabled, int port)
+        {
+            var next = _json.Deserialize<Config>(_json.Serialize(_cfg));
+            next.LanConsoleEnabled = enabled;
+            next.LanConsolePort = port;
+            next.Revision = ConfigRevision.Next(_cfg.Revision, next.Revision);
+            SaveConfig(next);
+            _cfg = next;
+            SyncMobileServiceLifecycle(DateTime.UtcNow);
+            RefreshOverview();
+            AppendLog(enabled ? "已开启局域网控制台：端口 " + port : "已关闭局域网控制台");
+        }
+
+        private void SaveMobileConfigOnUi(Config next)
+        {
+            Exception failure = null;
+            Action save = () => {
+                try
+                {
+                    next.Normalize();
+                    SaveConfig(next);
+                    _cfg = next;
+                    UpdateTooltip();
+                    StartBridge();
+                    SyncMobileServiceLifecycle(DateTime.UtcNow);
+                    RefreshOverview();
+                    AppendLog("局域网控制台已同步桌面策略，版本 " + _cfg.Revision);
+                }
+                catch (Exception ex) { failure = ex; }
+            };
+            if (_sync == null) save(); else _sync.Send(_ => save(), null);
+            if (failure != null) throw new InvalidOperationException("Could not persist mobile policy.", failure);
+        }
+
+        private string KillMobileProcessOnUi(string lifecycleId)
+        {
+            var result = "target-not-found";
+            Action kill = () => { try { result = KillMobileProcess(lifecycleId); } catch (Exception ex) { result = "process-close-failed:" + ex.GetType().Name; } };
+            if (_sync == null) kill(); else _sync.Send(_ => kill(), null);
+            return result;
+        }
+
+        private Dictionary<string, object> HandleMobileActivityOnUi(Dictionary<string, object> data)
+        {
+            var result = new Dictionary<string, object> { { "ok", false }, { "error", "ui-unavailable" } };
+            Action update = () => {
+                try { result = _mobileApi == null ? result : _mobileApi.ReportActivity(data); SyncMobileServiceLifecycle(DateTime.UtcNow); }
+                catch (Exception ex) { result = new Dictionary<string, object> { { "ok", false }, { "error", ex.GetType().Name } }; }
+            };
+            if (_sync == null) update(); else _sync.Send(_ => update(), null);
+            return result;
+        }
+
         private void StartBridge()
         {
             StopBridge();
@@ -2992,7 +4017,10 @@ namespace SoftwareGuard
                     () => BridgeStatus(),
                     (ms, source) => BridgeAdd(ms, source),
                     () => DesktopBridgeContract.BuildPolicySnapshot(_cfg, _usage, DateTime.Now, DateTime.MinValue),
-                    interval => BridgeInterval(interval));
+                    interval => BridgeInterval(interval),
+                    activity => HandleMobileActivityOnUi(activity),
+                    data => _mobileApi == null ? new Dictionary<string, object> { { "ok", true }, { "commands", new object[0] } } : _mobileApi.ClaimWebCommands(data),
+                    data => _mobileApi == null ? new Dictionary<string, object> { { "ok", false } } : _mobileApi.CompleteWebCommand(data));
                 _bridge.Start();
                 AppendLog("本机接口已启动：127.0.0.1:" + _cfg.BridgePort);
             }
@@ -3402,6 +4430,74 @@ namespace SoftwareGuard
             }
         }
 
+        private void ShowMobileConnectionInfo()
+        {
+            var service = _mobileService;
+            var addresses = service != null && service.Addresses != null && service.Addresses.Length > 0
+                ? service.Addresses
+                : MobileNetworkPolicy.GetPrivateLanAddresses().Select(a => a.ToString()).ToArray();
+            var port = service != null && service.Port > 0 ? service.Port : _cfg.LanConsolePort;
+            if (addresses.Length == 0)
+            {
+                MessageBox.Show(
+                    "当前未发现私有局域网地址。请先连接家庭 Wi-Fi，再重新打开此项。",
+                    "手机控制台", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine("手机与电脑连接到同一个家庭 Wi-Fi 后，在手机浏览器打开下面任一地址：");
+            sb.AppendLine();
+            foreach (var address in addresses)
+                sb.AppendLine("http://" + (address.Contains(":") ? "[" + address + "]" : address) + ":" + port + "/mobile");
+            sb.AppendLine();
+            if (service == null || !service.IsRunning)
+                sb.AppendLine("服务当前未启动。启动受控程序或网页游戏后，服务会自动启动。地址保持不变。\r\n");
+            sb.AppendLine("注意：手机控制台使用纯 HTTP，家长口令、会话 cookie 和控制请求会以明文在局域网传输。");
+            sb.AppendLine("仅在可信家庭局域网使用，不要把地址发到公网。");
+            MessageBox.Show(sb.ToString(), "手机控制台连接信息", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private string RecentLogText()
+        {
+            try
+            {
+                if (!File.Exists(_logPath)) return "暂无监控记录";
+                var lines = File.ReadAllLines(_logPath, Encoding.UTF8).Where(x => !string.IsNullOrWhiteSpace(x)).ToList();
+                if (lines.Count == 0) return "暂无监控记录";
+                var recent = lines.Skip(Math.Max(0, lines.Count - 6)).ToArray();
+                return string.Join(Environment.NewLine, recent);
+            }
+            catch (Exception ex) { return "日志读取失败：" + ex.Message; }
+        }
+
+        private void OpenLogFile()
+        {
+            try
+            {
+                if (!File.Exists(_logPath)) File.WriteAllText(_logPath, "", new UTF8Encoding(false));
+                Process.Start(new ProcessStartInfo { FileName = _logPath, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法打开监控日志：" + ex.Message, "监控日志", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private string MobileStatusText()
+        {
+            var service = _mobileService;
+            if (_cfg.LanConsoleEnabled == false) return "局域网控制台已关闭。请在“局域网控制台”页面开启。";
+            var addresses = service != null && service.Addresses != null && service.Addresses.Length > 0
+                ? service.Addresses
+                : MobileNetworkPolicy.GetPrivateLanAddresses().Select(a => a.ToString()).ToArray();
+            var port = service != null && service.Port > 0 ? service.Port : _cfg.LanConsolePort;
+            if (addresses.Length == 0)
+                return "局域网控制台未启动。当前未发现私有局域网地址。";
+            var urls = addresses.Select(address => "http://" + (address.Contains(":") ? "[" + address + "]" : address) + ":" + port + "/mobile");
+            return (service != null && service.IsRunning ? "已启动：" : "未启动，启动后使用：") + string.Join(" 或 ", urls.ToArray());
+        }
+
         private void ShowUsage()
         {
             var now = DateTime.Now;
@@ -3447,7 +4543,8 @@ namespace SoftwareGuard
                 _cfg.BridgeEnabled
                     ? "桌面端（唯一策略权威）；浏览器端只读本策略快照"
                     : "桌面端（唯一策略权威）；浏览器桥接未启用，网页计时由插件本地独立计算",
-                quotaText, UsageSummary.ResetText(weekly, now), string.Join("；", actions.ToArray()), null);
+                quotaText, UsageSummary.ResetText(weekly, now), string.Join("；", actions.ToArray()), null,
+                MobileStatusText(), RecentLogText());
         }
 
         private void OpenOverview()
@@ -3455,10 +4552,12 @@ namespace SoftwareGuard
             OpenConsole(0, true, "进入家庭控制台");
         }
 
-        private void OpenOverview(bool requirePassword)
+        private void OpenLanConsole()
         {
-            OpenConsole(0, requirePassword, "进入家庭控制台");
+            OpenConsole(9, true, "进入局域网控制台");
         }
+
+
 
         private void OpenSettings()
         {
@@ -3477,7 +4576,7 @@ namespace SoftwareGuard
             }
             if (requirePassword && !AskPassword(passwordPrompt)) return;
 
-            var f = new SettingsForm(_cfg, _dir, _auth, BuildOverviewSnapshot());
+            var f = new SettingsForm(_cfg, _dir, _auth, BuildOverviewSnapshot(), OpenLanConsole, OpenLogFile, ToggleLanConsole);
             _console = f;
             f.SaveRequested += SaveConsoleSettings;
             f.FormClosed += (s, e) => { if (ReferenceEquals(_console, s)) _console = null; };
@@ -3524,8 +4623,8 @@ namespace SoftwareGuard
             _timer.Interval = Math.Max(1, _cfg.PollSeconds) * 1000;
             SyncAutoStart();
             StartBridge();
+            SyncMobileServiceLifecycle(DateTime.UtcNow);
             if (_hud != null) { _hud.Hide(); _hud.Dispose(); _hud = null; }
-            UpdateTooltip();
             AppendLog("设置已保存");
             form.ApplySavedConfig(_cfg, _auth, BuildOverviewSnapshot());
             form.SetSaveStatus("设置已保存并立即生效。", true);
@@ -3612,6 +4711,87 @@ namespace SoftwareGuard
         private DateTime _baseAt = DateTime.Now;
         private string _corner = "tr";
         private double _scale = 1.0;
+
+        internal sealed class TextLayout
+        {
+            public readonly float PrimaryFontSize;
+            public readonly float AccentFontSize;
+            public readonly float PrimaryX;
+            public readonly float AccentX;
+            public readonly float AccentRight;
+
+            public TextLayout(float primaryFontSize, float accentFontSize, float primaryX, float accentX, float accentRight)
+            {
+                PrimaryFontSize = primaryFontSize;
+                AccentFontSize = accentFontSize;
+                PrimaryX = primaryX;
+                AccentX = accentX;
+                AccentRight = accentRight;
+            }
+        }
+
+        internal static TextLayout CalculateTextLayout(Graphics graphics, string primaryText, string accentText,
+            double scale, int clientWidth)
+        {
+            var safeScale = (float)(scale <= 0 ? 1.0 : scale);
+            var left = 11f * safeScale;
+            var right = clientWidth - 14f * safeScale;
+            var gap = 10f * safeScale;
+            var minSize = 7f * safeScale;
+            var primarySize = 11f * safeScale;
+            var accentSize = 14f * safeScale;
+
+            Func<string, float, FontStyle, float> measure = (text, size, style) =>
+            {
+                using (var font = new Font("Consolas", size, style))
+                    return graphics.MeasureString(text ?? "", font).Width;
+            };
+            var primaryWidth = measure(primaryText, primarySize, FontStyle.Regular);
+            var availableAccent = right - left - primaryWidth - gap;
+            if (availableAccent < measure(accentText, minSize, FontStyle.Bold))
+            {
+                var minAccentWidth = measure(accentText, minSize, FontStyle.Bold);
+                var minPrimaryWidth = measure(primaryText, minSize, FontStyle.Regular);
+                var maxPrimaryWidth = Math.Max(minSize, right - left - gap - minAccentWidth);
+                if (primaryWidth > maxPrimaryWidth)
+                {
+                    var low = minSize;
+                    var high = primarySize;
+                    for (var i = 0; i < 18; i++)
+                    {
+                        var middle = (low + high) / 2f;
+                        if (measure(primaryText, middle, FontStyle.Regular) <= maxPrimaryWidth) low = middle;
+                        else high = middle;
+                    }
+                    primarySize = low;
+                    primaryWidth = measure(primaryText, primarySize, FontStyle.Regular);
+                }
+                if (primaryWidth + gap + minAccentWidth > right - left && minPrimaryWidth + gap + minAccentWidth <= right - left)
+                {
+                    primarySize = minSize;
+                    primaryWidth = minPrimaryWidth;
+                }
+                availableAccent = right - left - primaryWidth - gap;
+            }
+
+            var minAccent = minSize;
+            var maxAccent = accentSize;
+            if (measure(accentText, maxAccent, FontStyle.Bold) > availableAccent)
+            {
+                var low = minAccent;
+                var high = maxAccent;
+                for (var i = 0; i < 18; i++)
+                {
+                    var middle = (low + high) / 2f;
+                    if (measure(accentText, middle, FontStyle.Bold) <= availableAccent) low = middle;
+                    else high = middle;
+                }
+                accentSize = low;
+            }
+            var accentWidth = measure(accentText, accentSize, FontStyle.Bold);
+            var accentX = Math.Min(left + primaryWidth + gap, right - accentWidth);
+            return new TextLayout(primarySize, accentSize, left, accentX, accentX + accentWidth);
+        }
 
         public HudForm()
         {
@@ -3702,15 +4882,18 @@ namespace SoftwareGuard
                       : leftMin <= 15 ? Color.FromArgb(251, 191, 36)
                       : Color.FromArgb(74, 222, 128);
 
-            using (var f = new Font("Consolas", (float)(11 * _scale), FontStyle.Regular))
-            using (var fm = new Font("Consolas", (float)(14 * _scale), FontStyle.Bold))
             using (var white = new SolidBrush(Color.FromArgb(232, 238, 252)))
             using (var accent = new SolidBrush(color))
             {
-                var y = (int)(7 * _scale);
-                g.DrawString("已玩 " + Clock(used), f, white, 11 * (float)_scale, y);
-                var w1 = g.MeasureString("已玩 " + Clock(used), f).Width;
-                g.DrawString("剩 " + Clock(left), fm, accent, 11 * (float)_scale + w1 + 10, y - 2);
+                var primaryText = "已玩 " + Clock(used);
+                var accentText = "剩 " + Clock(left);
+                var layout = CalculateTextLayout(g, primaryText, accentText, _scale, ClientSize.Width);
+                using (var f = new Font("Consolas", layout.PrimaryFontSize, FontStyle.Regular))
+                using (var fm = new Font("Consolas", layout.AccentFontSize, FontStyle.Bold))
+                {
+                    g.DrawString(primaryText, f, white, layout.PrimaryX, (int)(7 * _scale));
+                    g.DrawString(accentText, fm, accent, layout.AccentX, (int)(5 * _scale));
+                }
             }
 
             // 进度条
@@ -3781,7 +4964,7 @@ namespace SoftwareGuard
             TopMost = true;
             ControlBox = false;
             ClientSize = new Size(w, h);
-            Font = new Font("Microsoft YaHei UI", (float)(9.5 * scale));
+            Font = Theme.Ui((float)(9.5 * scale));
             BackColor = Color.FromArgb(18, 24, 32);
             ForeColor = Color.White;
 
@@ -3789,7 +4972,7 @@ namespace SoftwareGuard
             _title = new Label
             {
                 Text = Fill(_headingTpl, reason, autoSeconds),
-                Font = new Font("Microsoft YaHei UI", (float)(18 * scale), FontStyle.Bold),
+                Font = Theme.Bold((float)(18 * scale)),
                 ForeColor = Color.FromArgb(255, 196, 120),
                 AutoSize = false,
                 TextAlign = ContentAlignment.MiddleCenter,
@@ -3802,7 +4985,7 @@ namespace SoftwareGuard
                 TextAlign = ContentAlignment.MiddleCenter,
                 ForeColor = Color.FromArgb(200, 210, 225),
                 AutoSize = false,
-                Font = new Font("Microsoft YaHei UI", (float)(9.5 * scale)),
+                Font = Theme.Ui((float)(9.5 * scale)),
                 Bounds = new Rectangle(px(20), px(76), w - px(40), px(48)),
             };
             _count = new Label
@@ -3810,14 +4993,14 @@ namespace SoftwareGuard
                 TextAlign = ContentAlignment.MiddleCenter,
                 ForeColor = Color.FromArgb(120, 220, 150),
                 AutoSize = false,
-                Font = new Font("Microsoft YaHei UI", (float)(9.5 * scale)),
+                Font = Theme.Ui((float)(9.5 * scale)),
                 Bounds = new Rectangle(px(20), px(124), w - px(40), px(26)),
             };
             _ok = new Button
             {
                 Text = Empty(buttonTpl) ? "" : buttonTpl,
                 Visible = !Empty(buttonTpl),
-                Font = new Font("Microsoft YaHei UI", (float)(9.5 * scale)),
+                Font = Theme.Ui((float)(9.5 * scale)),
                 Bounds = new Rectangle((w - px(100)) / 2, px(156), px(100), px(30)),
                 FlatStyle = FlatStyle.Flat,
             };
@@ -3889,6 +5072,17 @@ namespace SoftwareGuard
     {
         public event Action<SettingsForm> SaveRequested;
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _monitorLogTimer != null)
+            {
+                _monitorLogTimer.Stop();
+                _monitorLogTimer.Dispose();
+                _monitorLogTimer = null;
+            }
+            base.Dispose(disposing);
+        }
+
         public Config Result { get; private set; }
         public List<Panel> Pages { get { return _pages; } }
         public Panel SettingsContent { get { return _content; } }
@@ -3898,6 +5092,9 @@ namespace SoftwareGuard
         private Config _cfg;
         private readonly string _dir;
         private DataGridView _grid;
+        private readonly Action _openMobileConnection;
+        private readonly Action _openLogFile;
+        private readonly Action<bool, int> _toggleLanConsole;
         private NumericUpDown _daily;
         private NumericUpDown _warn;
         private NumericUpDown _grace;
@@ -3967,7 +5164,20 @@ namespace SoftwareGuard
         private CheckBox _soundOn;
         private CheckBox _hudFs;
         private NumericUpDown _soundMin;
-
+        private Panel _monitorLogPage;
+        private Label _monitorStatusValue;
+        private Label _monitorProcessValue;
+        private Label _monitorUsageValue;
+        private Label _monitorMobileValue;
+        private Button _monitorLogToggle;
+        private TextBox _monitorLogBox;
+        private Timer _monitorLogTimer;
+        private Panel _lanConsolePage;
+        private Label _lanConsoleStatus;
+        private TextBox _lanConsoleAddress;
+        private Button _lanConsoleCopy;
+        private Button _lanConsoleToggle;
+        private NumericUpDown _lanConsolePort;
         private static readonly string[] DayKeys = { "mon", "tue", "wed", "thu", "fri", "sat", "sun" };
         private static readonly string[] DayNames = { "周一", "周二", "周三", "周四", "周五", "周六", "周日" };
 
@@ -3976,21 +5186,31 @@ namespace SoftwareGuard
         public SettingsForm(Config cfg, string dir, AuthFile auth) : this(cfg, dir, auth, null) { }
 
         public SettingsForm(Config cfg, string dir, AuthFile auth, OverviewSnapshot overview)
+            : this(cfg, dir, auth, overview, null, null) { }
+
+        public SettingsForm(Config cfg, string dir, AuthFile auth, OverviewSnapshot overview,
+            Action openMobileConnection, Action openLogFile)
+            : this(cfg, dir, auth, overview, openMobileConnection, openLogFile, null) { }
+
+        public SettingsForm(Config cfg, string dir, AuthFile auth, OverviewSnapshot overview,
+            Action openMobileConnection, Action openLogFile, Action<bool, int> toggleLanConsole)
         {
             _cfg = cfg;
             _dir = dir;
             _auth = auth;
             _overviewSnapshot = overview;
-            Text = "软件时长守护 · 家庭控制台";
+            _openMobileConnection = openMobileConnection;
+            _openLogFile = openLogFile;
+            _toggleLanConsole = toggleLanConsole;
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            MinimumSize = new Size(940, 640);
-            ClientSize = new Size(1080, 720);
+            MinimumSize = new Size(940, 600);
+            ClientSize = new Size(1080, 680);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = true;
             MinimizeBox = true;
-            Font = new Font("Microsoft YaHei UI", 9f);
+            Font = Theme.Ui(9f);
 
             BuildLayout();
             LoadValues();
@@ -4000,20 +5220,42 @@ namespace SoftwareGuard
         private Panel BuildOverviewPage()
         {
             var page = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, AutoScroll = true, Padding = new Padding(4, 2, 4, 10) };
+            var topBar = new Panel { Left = 0, Top = 0, Width = 700, Height = 42, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var mobileButton = new Button { Text = "局域网控制台", Left = 580, Top = 5, Width = 130, Height = 30, Anchor = AnchorStyles.Top | AnchorStyles.Left };
+            Theme.Button(mobileButton, true);
+            mobileButton.Click += (s, e) => { if (_openMobileConnection != null) _openMobileConnection(); };
+            var logButton = new Button { Text = "查看监控日志", Left = 456, Top = 5, Width = 118, Height = 30, Anchor = AnchorStyles.Top | AnchorStyles.Left };
+            Theme.Button(logButton, false);
+            logButton.Click += (s, e) => { if (_openLogFile != null) _openLogFile(); };
+            topBar.Controls.Add(mobileButton);
+            topBar.Controls.Add(logButton);
+            page.Controls.Add(topBar);
+            topBar.Resize += (s, e) => {
+                mobileButton.Left = topBar.ClientSize.Width - mobileButton.Width;
+                logButton.Left = mobileButton.Left - logButton.Width - 8;
+            };
             var source = new Label
             {
                 Text = "策略来源：桌面端（唯一权威）",
-                Left = 0, Top = 0, Width = 700, Height = 42,
+                Left = 0, Top = 0, Width = 360, Height = 42,
                 BackColor = Theme.SoftAccent, ForeColor = Theme.Ink,
                 Font = Theme.Bold(10f), Padding = new Padding(12, 0, 10, 0),
-                TextAlign = ContentAlignment.MiddleLeft, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                TextAlign = ContentAlignment.MiddleLeft, Anchor = AnchorStyles.Top | AnchorStyles.Left,
             };
+            topBar.Controls.Add(source);
             _overviewPolicyValue = source;
-            page.Controls.Add(source);
-
+            mobileButton.BringToFront();
+            source.SendToBack();
+            topBar.Resize += (s, e) => {
+                var w = topBar.ClientSize.Width;
+                mobileButton.Left = w - mobileButton.Width;
+                logButton.Left = mobileButton.Left - logButton.Width - 8;
+                source.Width = Math.Max(300, logButton.Left - 12);
+            };
             var cards = new TableLayoutPanel
             {
-                Name = "ConsoleOverviewCards", Left = 0, Top = 52, Width = 700, Height = 516,
+                Name = "ConsoleOverviewCards", Left = 0, Top = 52, Width = 700, Height = 0,
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2, RowCount = 7, BackColor = Theme.Card,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
                 CellBorderStyle = TableLayoutPanelCellBorderStyle.None,
@@ -4021,13 +5263,13 @@ namespace SoftwareGuard
             };
             cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
             cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 98));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 78));
-            cards.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            cards.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             _overviewQuotaValue = AddOverviewCard(cards, "今日/本周用量", 0, 0);
             _overviewRemainingValue = AddOverviewCard(cards, "剩余时间", 0, 1);
@@ -4035,9 +5277,9 @@ namespace SoftwareGuard
             _overviewStatusValue = AddOverviewCard(cards, "当前状态", 1, 1);
             _overviewProcessesValue = AddOverviewCard(cards, "正在计时的程序", 2, 0);
             cards.SetColumnSpan(_overviewProcessesValue.Parent, 2);
-            _overviewBridgeValue = AddOverviewCard(cards, "浏览器连接", 3, 0);
+            _overviewBridgeValue = AddOverviewCard(cards, "局域网控制台", 3, 0);
             cards.SetColumnSpan(_overviewBridgeValue.Parent, 2);
-            _overviewSyncValue = AddOverviewCard(cards, "离线待同步", 4, 0);
+            _overviewSyncValue = AddOverviewCard(cards, "最近监控记录", 4, 0);
             cards.SetColumnSpan(_overviewSyncValue.Parent, 2);
             _overviewActionsValue = AddOverviewCard(cards, "家长操作状态", 5, 0);
             cards.SetColumnSpan(_overviewActionsValue.Parent, 2);
@@ -4047,33 +5289,233 @@ namespace SoftwareGuard
             page.Controls.Add(cards);
             page.Resize += (s, e) => {
                 var w = Math.Max(420, page.ClientSize.Width - (cards.Height > page.ClientSize.Height ? SystemInformation.VerticalScrollBarWidth : 0));
-                source.Width = w;
+                topBar.Width = w;
+                mobileButton.Left = w - mobileButton.Width;
+                logButton.Left = mobileButton.Left - logButton.Width - 8;
+                source.Width = Math.Max(300, logButton.Left - 12);
+                mobileButton.BringToFront();
+                logButton.BringToFront();
                 cards.Width = w;
             };
             AddPage("概览", page);
             return page;
         }
 
+        private Panel BuildMonitorLogPage()
+        {
+            var page = new Panel { BackColor = Theme.Card, AutoScroll = true, Padding = new Padding(14, 10, 14, 14) };
+            _monitorLogPage = page;
+            var title = new Label { Text = "当前监控状态", Left = 16, Top = 12, Width = 540, Height = 26, AutoSize = false, Font = Theme.Bold(10f), ForeColor = Theme.Ink };
+            _monitorStatusValue = new Label { Text = "状态：暂无数据", Left = 16, Top = 42, Width = 540, Height = 26, AutoSize = false, ForeColor = Theme.Ink };
+            _monitorProcessValue = new Label { Text = "被监控程序：暂无数据", Left = 16, Top = 74, Width = 540, Height = 26, AutoSize = false, ForeColor = Theme.Ink };
+            _monitorUsageValue = new Label { Text = "额度：暂无数据", Left = 16, Top = 106, Width = 540, Height = 26, AutoSize = false, ForeColor = Theme.Ink };
+            _monitorMobileValue = new Label { Text = "手机服务：暂无数据", Left = 16, Top = 138, Width = 540, Height = 42, AutoSize = false, ForeColor = Theme.Muted };
+            _monitorLogToggle = new Button { Text = "▶ 展开监控日志", Left = 16, Top = 198, Width = 180, Height = 32 };
+            Theme.Button(_monitorLogToggle, false);
+            _monitorLogBox = new TextBox
+            {
+                Left = 16, Top = 242, Width = 700, Height = 330,
+                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
+                WordWrap = false, BackColor = Color.FromArgb(248, 249, 251),
+                ForeColor = Theme.Ink, Font = new Font(FontFamily.GenericMonospace, 9f),
+                Visible = false,
+            };
+            _monitorLogToggle.Click += (s, e) => ToggleMonitorLog();
+            page.Controls.AddRange(new Control[] { title, _monitorStatusValue, _monitorProcessValue,
+                _monitorUsageValue, _monitorMobileValue, _monitorLogToggle, _monitorLogBox });
+            _monitorLogTimer = new Timer { Interval = 1000 };
+            _monitorLogTimer.Tick += (s, e) => { if (_monitorLogBox.Visible) RefreshMonitorLogText(); };
+            page.Resize += (s, e) => {
+                var width = Math.Max(420, page.ClientSize.Width - 30);
+                _monitorStatusValue.Width = width;
+                _monitorProcessValue.Width = width;
+                _monitorUsageValue.Width = width;
+                _monitorMobileValue.Width = width;
+                _monitorLogBox.Width = width;
+            };
+            return page;
+        }
+
+        private void ToggleMonitorLog()
+        {
+            if (_monitorLogBox == null || _monitorLogToggle == null) return;
+            _monitorLogBox.Visible = !_monitorLogBox.Visible;
+            _monitorLogToggle.Text = _monitorLogBox.Visible ? "▼ 收起监控日志" : "▶ 展开监控日志";
+            if (_monitorLogBox.Visible)
+            {
+                RefreshMonitorLogText();
+                _monitorLogTimer.Start();
+            }
+            else _monitorLogTimer.Stop();
+        }
+
+        private void RefreshMonitorLogText()
+        {
+            if (_monitorLogBox == null) return;
+            try
+            {
+                if (!File.Exists(Path.Combine(_dir, "usage.log")))
+                {
+                    _monitorLogBox.Text = "暂无监控记录";
+                    return;
+                }
+                var lines = File.ReadAllLines(Path.Combine(_dir, "usage.log"), Encoding.UTF8);
+                const int maxLines = 2000;
+                if (lines.Length > maxLines)
+                    lines = lines.Skip(lines.Length - maxLines).ToArray();
+                var text = string.Join(Environment.NewLine, lines);
+                if (_monitorLogBox.Text != text)
+                {
+                    _monitorLogBox.Text = text;
+                    _monitorLogBox.SelectionStart = _monitorLogBox.TextLength;
+                    _monitorLogBox.ScrollToCaret();
+                }
+            }
+            catch (Exception ex)
+            {
+                _monitorLogBox.Text = "读取监控日志失败：" + ex.Message;
+            }
+        }
+
+        private void RefreshMonitorPage(OverviewSnapshot snapshot)
+        {
+            if (snapshot == null || _monitorStatusValue == null) return;
+            _monitorStatusValue.Text = "状态：" + snapshot.StatusText;
+            _monitorProcessValue.Text = "被监控程序：" + (snapshot.ProcessSummaries.Count == 0 ? "无" : string.Join("；", snapshot.ProcessSummaries.Take(3).ToArray()));
+            _monitorUsageValue.Text = "额度：" + snapshot.QuotaText + "    " + (snapshot.WeeklyMode ? "本周剩余 " : "今日剩余 ") + Math.Round(snapshot.RemainingMs / 60000.0, 1) + " 分钟";
+            _monitorMobileValue.Text = "手机服务：" + snapshot.MobileStatusText;
+            if (_monitorLogBox != null && _monitorLogBox.Visible) RefreshMonitorLogText();
+        }
+
+        private Panel BuildLanConsolePage()
+        {
+            var page = new Panel { BackColor = Theme.Card, AutoScroll = true, Padding = new Padding(14, 10, 14, 14) };
+            _lanConsolePage = page;
+            var title = new Label { Text = "局域网控制台连接", Left = 16, Top = 12, Width = 540, Height = 28, AutoSize = false, Font = Theme.Bold(10f), ForeColor = Theme.Ink };
+            _lanConsoleToggle = new Button { Text = "● 开启局域网控制台", Left = 16, Top = 48, Width = 210, Height = 36, FlatStyle = FlatStyle.Flat, Font = Theme.Bold(9f), Cursor = Cursors.Hand };
+            _lanConsoleToggle.FlatAppearance.BorderSize = 1;
+            _lanConsoleToggle.FlatAppearance.BorderColor = Color.FromArgb(190, 213, 250);
+            _lanConsoleToggle.FlatAppearance.MouseOverBackColor = Color.FromArgb(223, 236, 255);
+            _lanConsoleToggle.FlatAppearance.MouseDownBackColor = Color.FromArgb(210, 228, 255);
+            _lanConsoleToggle.BackColor = Theme.SoftAccent;
+            _lanConsoleToggle.ForeColor = Theme.AccentDark;
+            _lanConsoleToggle.Click += (s, e) => {
+                var enabled = !Convert.ToBoolean(_lanConsoleToggle.Tag ?? false);
+                _lanConsoleToggle.Tag = enabled;
+                _lanConsoleToggle.Text = enabled ? "■ 关闭局域网控制台" : "● 开启局域网控制台";
+                _lanConsoleToggle.BackColor = enabled ? Color.FromArgb(255, 244, 242) : Theme.SoftAccent;
+                _lanConsoleToggle.ForeColor = enabled ? Theme.Danger : Theme.AccentDark;
+                _lanConsoleToggle.FlatAppearance.BorderColor = enabled ? Color.FromArgb(239, 190, 184) : Color.FromArgb(190, 213, 250);
+                _lanConsolePort.Enabled = enabled;
+                try
+                {
+                    if (_toggleLanConsole != null) _toggleLanConsole(enabled, (int)_lanConsolePort.Value);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("局域网控制台设置失败：" + ex.Message, "局域网控制台", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+            var portLabel = new Label { Text = "端口", Left = 300, Top = 51, Width = 40, Height = 24, AutoSize = false, ForeColor = Theme.Ink };
+            _lanConsolePort = new NumericUpDown { Left = 344, Top = 48, Width = 90, Height = 26, Minimum = 1024, Maximum = 65000, Value = 17867 };
+            _lanConsoleStatus = new Label { Text = "服务状态：局域网控制台未启动", Left = 16, Top = 84, Width = 700, Height = 26, AutoSize = false, ForeColor = Theme.Ink };
+            var addressLabel = new Label { Text = "局域网控制台地址", Left = 16, Top = 122, Width = 200, Height = 24, AutoSize = false, Font = Theme.Bold(9.5f), ForeColor = Theme.Ink };
+            _lanConsoleAddress = new TextBox { Left = 16, Top = 152, Width = 560, Height = 30, ReadOnly = true, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(248, 249, 251), Font = Theme.Ui(9f), Text = "正在检测局域网地址…" };
+            _lanConsoleCopy = new Button { Text = "复制地址", Left = 590, Top = 150, Width = 100, Height = 32 };
+            Theme.Button(_lanConsoleCopy, false);
+            _lanConsoleCopy.Click += (s, e) => {
+                if (!string.IsNullOrWhiteSpace(_lanConsoleAddress.Text))
+                {
+                    try { Clipboard.SetText(_lanConsoleAddress.Text); SetSaveStatus("局域网控制台地址已复制", true); }
+                    catch (Exception ex) { MessageBox.Show("复制地址失败：" + ex.Message, "局域网控制台", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                }
+            };
+            var steps = new Label
+            {
+                Text = "使用方法\r\n1. 手机和电脑连接同一个家庭 Wi-Fi。\r\n2. 在手机浏览器输入上面的地址。\r\n3. 使用家长口令登录局域网控制台。",
+                Left = 16, Top = 212, Width = 700, Height = 100, AutoSize = false, ForeColor = Theme.Ink,
+            };
+            var warning = new Label
+            {
+                Text = "传输提示：当前使用 HTTP，局域网中的请求和口令可能被同一网络中的其他设备看到。\r\n仅在可信家庭局域网使用，不要把地址发到公网。",
+                Left = 16, Top = 336, Width = 700, Height = 52, AutoSize = false, ForeColor = Color.FromArgb(170, 92, 40),
+            };
+            page.Controls.AddRange(new Control[] { title, _lanConsoleToggle, portLabel, _lanConsolePort, _lanConsoleStatus, addressLabel, _lanConsoleAddress, _lanConsoleCopy, steps, warning });
+            RefreshLanConsolePage(_overviewSnapshot);
+            page.Resize += (s, e) => {
+                var width = Math.Max(420, page.ClientSize.Width - 30);
+                _lanConsoleStatus.Width = width;
+                _lanConsoleAddress.Width = Math.Max(260, width - _lanConsoleCopy.Width - 16);
+                _lanConsoleCopy.Left = _lanConsoleAddress.Right + 14;
+                steps.Width = width;
+                warning.Width = width;
+            };
+            return page;
+        }
+
+        private static string FirstLanConsoleUrl(string status)
+        {
+            if (string.IsNullOrWhiteSpace(status)) return "";
+            var match = Regex.Match(status, @"http://[^\s]+", RegexOptions.IgnoreCase);
+            return match.Success ? match.Value : "";
+        }
+
+        private void RefreshLanConsolePage(OverviewSnapshot snapshot)
+        {
+            if (_lanConsoleStatus == null || _lanConsoleToggle == null || _lanConsolePort == null || _lanConsoleAddress == null || _lanConsoleCopy == null) return;
+            var status = snapshot == null ? "局域网控制台未启动" : snapshot.MobileStatusText;
+            _lanConsoleStatus.Text = "服务状态：" + status;
+            var enabled = !status.Contains("已关闭") && !status.Contains("未启动");
+            _lanConsoleToggle.Tag = enabled;
+            _lanConsoleToggle.Text = enabled ? "■ 关闭局域网控制台" : "● 开启局域网控制台";
+            _lanConsoleToggle.BackColor = enabled ? Color.FromArgb(255, 244, 242) : Theme.SoftAccent;
+            _lanConsoleToggle.ForeColor = enabled ? Theme.Danger : Theme.AccentDark;
+            _lanConsoleToggle.FlatAppearance.BorderSize = 1;
+            _lanConsoleToggle.FlatAppearance.BorderColor = enabled ? Color.FromArgb(239, 190, 184) : Color.FromArgb(190, 213, 250);
+            _lanConsolePort.Enabled = enabled;
+            var url = FirstLanConsoleUrl(status);
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                var addresses = MobileNetworkPolicy.GetPrivateLanAddresses();
+                var port = _cfg == null ? 17867 : _cfg.LanConsolePort;
+                if (addresses.Count > 0)
+                {
+                    var address = addresses[0].ToString();
+                    if (address.Contains(":")) address = "[" + address + "]";
+                    url = "http://" + address + ":" + port + "/mobile";
+                }
+            }
+            _lanConsoleAddress.Text = string.IsNullOrWhiteSpace(url) ? "未发现私有局域网地址，请先连接家庭 Wi-Fi" : url;
+            _lanConsoleCopy.Enabled = !string.IsNullOrWhiteSpace(url);
+        }
         private Label AddOverviewCard(TableLayoutPanel grid, string title, int row, int column)
         {
             var card = new Panel
             {
                 Dock = DockStyle.Fill, Margin = new Padding(0, 0, 10, 10), Padding = new Padding(10, 7, 10, 6),
+                AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 BackColor = Color.FromArgb(247, 249, 252), MinimumSize = new Size(0, 58),
             };
             var heading = new Label
             {
-                Text = title, Dock = DockStyle.Top, Height = 18, ForeColor = Theme.Muted,
-                Font = Theme.Ui(8.5f), AutoEllipsis = true,
+                Text = title, Dock = DockStyle.Top, Height = 28, AutoSize = false, ForeColor = Theme.Ink,
+                Font = Theme.Bold(9f), AutoEllipsis = true, Padding = new Padding(0, 1, 0, 3),
             };
             var value = new Label
             {
-                Name = "ConsoleOverviewValue", Dock = DockStyle.Fill, ForeColor = Theme.Ink,
-                Font = Theme.Bold(9.5f), AutoEllipsis = false, TextAlign = ContentAlignment.MiddleLeft,
-                UseMnemonic = false, Padding = new Padding(0, 2, 0, 2),
+                Name = "ConsoleOverviewValue", Dock = DockStyle.Top, ForeColor = Theme.Ink,
+                Font = Theme.Bold(9.5f), AutoEllipsis = false, AutoSize = true,
+                TextAlign = ContentAlignment.TopLeft,
+                UseMnemonic = false, Padding = new Padding(0, 6, 0, 2),
             };
             card.Controls.Add(value);
             card.Controls.Add(heading);
+            value.TextChanged += (s, e) => {
+                card.PerformLayout();
+                var parent = card.Parent as TableLayoutPanel;
+                if (parent != null) parent.PerformLayout();
+            };
+            card.PerformLayout();
             grid.Controls.Add(card, column, row);
             return value;
         }
@@ -4095,21 +5537,13 @@ namespace SoftwareGuard
             _overviewProcessesValue.Text = processLines.Count == 0
                 ? "当前没有检测到被管控程序"
                 : string.Join(Environment.NewLine, processLines.ToArray());
-            if (_overviewCards != null)
-            {
-                var processHeight = Math.Max(98, 46 + Math.Max(1, processLines.Count) * 18);
-                var previous = _overviewCards.RowStyles[2].Height;
-                if (Math.Abs(processHeight - previous) > 0.5)
-                {
-                    _overviewCards.RowStyles[2].Height = processHeight;
-                    _overviewCards.Height = Math.Max(516, _overviewCards.Height + (int)(processHeight - previous));
-                    _overviewCards.PerformLayout();
-                }
-            }
-            _overviewBridgeValue.Text = snapshot.BridgeStatus;
-            _overviewSyncValue.Text = snapshot.PendingSyncText;
+            if (_overviewCards != null) _overviewCards.PerformLayout();
+            _overviewBridgeValue.Text = snapshot.BridgeStatus + Environment.NewLine + snapshot.MobileStatusText;
+            _overviewSyncValue.Text = snapshot.RecentLogText;
             _overviewActionsValue.Text = snapshot.ActionText;
             _overviewConfigValue.Text = snapshot.ConfigSummary + Environment.NewLine + snapshot.PermissionStatus;
+            RefreshMonitorPage(snapshot);
+            RefreshLanConsolePage(snapshot);
         }
 
         public void RestoreForActivation()
@@ -4180,7 +5614,7 @@ namespace SoftwareGuard
 
             // ---- 左侧导航 ----
             _sidebar = new Panel { Dock = DockStyle.Left, Width = 190, BackColor = Theme.Bg, AutoScroll = true };
-            _content = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Card, Padding = new Padding(18, 8, 18, 8), AutoScroll = false };
+            _content = new Panel { Dock = DockStyle.None, BackColor = Theme.Card, Padding = new Padding(18, 8, 18, 8), AutoScroll = false };
 
             Controls.Add(_content);
             Controls.Add(_sidebar);
@@ -4259,7 +5693,7 @@ namespace SoftwareGuard
             {
                 Text = "额度用哪种算法",
                 Left = 16, Top = 8, Width = 300, Height = 22, AutoSize = false,
-                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+                Font = Theme.Bold(9.5f), ForeColor = Theme.Ink,
             };
             _rbDaily = new RadioButton { Text = "每日额度", Left = 16, Top = 36, Width = 92, Height = 24, Checked = true };
             _daily = new NumericUpDown { Left = 112, Top = 36, Width = 76, Minimum = 0, Maximum = 1440 };
@@ -4277,43 +5711,66 @@ namespace SoftwareGuard
             {
                 Text = "每日开放时段（时段外一律不允许，和上面的额度是\"同时满足\"关系）",
                 Left = 16, Top = 80, Width = 548, Height = 22, AutoSize = false,
-                Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+                Font = Theme.Bold(9.5f), ForeColor = Theme.Ink,
             };
-            var dayPanel = new Panel { Left = 16, Top = 108, Width = 548, Height = 252, AutoScroll = true };
+            var dayPanel = new TableLayoutPanel
+            {
+                Name = "ScheduleRows", Left = 16, Top = 108, Width = 548, Height = 252,
+                ColumnCount = 4, RowCount = DayKeys.Length,
+                BackColor = Color.Transparent,
+                AutoSize = false,
+                GrowStyle = TableLayoutPanelGrowStyle.FixedSize,
+            };
+            dayPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+            dayPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
+            dayPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 24));
+            dayPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
             for (int i = 0; i < DayKeys.Length; i++)
             {
-                var y = 4 + i * 35;
                 var k = DayKeys[i];
-                var on = new CheckBox { Text = DayNames[i], Left = 6, Top = y + 4, Width = 70 };
+                var on = new CheckBox { Text = DayNames[i], AutoSize = true, Anchor = AnchorStyles.Left };
                 var st = new DateTimePicker
                 {
                     Format = DateTimePickerFormat.Custom,
                     CustomFormat = "HH:mm",
                     ShowUpDown = true,
-                    Left = 86, Top = y, Width = 90,
+                    Dock = DockStyle.None,
+                    Width = 100,
+                    Anchor = AnchorStyles.Left,
+                    MinimumSize = new Size(96, 0),
                 };
                 var en = new DateTimePicker
                 {
                     Format = DateTimePickerFormat.Custom,
                     CustomFormat = "HH:mm",
                     ShowUpDown = true,
-                    Left = 196, Top = y, Width = 90,
+                    Dock = DockStyle.None,
+                    Width = 100,
+                    Anchor = AnchorStyles.Left,
+                    MinimumSize = new Size(96, 0),
                 };
-                var dash = new Label { Text = "至", Left = 182, Top = y + 4, Width = 16 };
+                var dash = new Label { Text = "至", AutoSize = true, Anchor = AnchorStyles.Left };
                 _dayOn[k] = on;
                 _dayStart[k] = st;
                 _dayEnd[k] = en;
-                dayPanel.Controls.AddRange(new Control[] { on, st, dash, en });
+                dayPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
+                dayPanel.Controls.Add(on, 0, i);
+                dayPanel.Controls.Add(st, 1, i);
+                dayPanel.Controls.Add(dash, 2, i);
+                dayPanel.Controls.Add(en, 3, i);
             }
             var hint = new Label
             {
                 Text = "已统一为“目标进程/游戏标签存在即计时”：切后台、最小化、键鼠闲置都继续算；睡眠/关机断档不补记。",
-                Left = 16, Top = 368, Width = 548, Height = 42, ForeColor = Theme.Muted,
+                Left = 16, Top = 368, Width = 548, Height = 42, AutoSize = false,
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                ForeColor = Theme.Muted,
             };
             _presetBtn = new Button
             {
                 Text = "按国标预设（周五/六/日 20:00–21:00，每天 60 分钟）",
-                Left = 16, Top = 420, Width = 460, Height = 32,
+                Left = 16, Top = 420, Height = 32, AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
             };
             _presetBtn.Click += (s2, e2) =>
             {
@@ -4345,7 +5802,7 @@ namespace SoftwareGuard
                 return new Label
                 {
                     Text = text, Left = 16, Top = top, Width = 420, Height = 22, AutoSize = false,
-                    Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), ForeColor = Theme.Ink,
+                    Font = Theme.Bold(9.5f), ForeColor = Theme.Ink,
                 };
             };
 
@@ -4355,7 +5812,7 @@ namespace SoftwareGuard
             _minimize = new CheckBox { Text = "先最小化窗口（最小化会打破全屏，提示卡片才看得见）", Left = 16, Top = 130, Width = 460, Height = 24, Checked = true };
             _autoStart = new CheckBox { Text = "开机自动启动（当前用户）", Left = 16, Top = 156, Width = 300, Height = 24 };
 
-            _hudOn = new CheckBox { Text = "在游戏画面上显示计时角标（已玩 / 剩余）", Left = 16, Top = 196, Width = 340, Height = 24, Checked = true };
+            _hudOn = new CheckBox { Text = "在游戏画面上显示计时角标（已玩 / 剩余）", Left = 16, Top = 196, AutoSize = true, Height = 28, Checked = true };
             _hudCorner = new ComboBox { Left = 100, Top = 226, Width = 110, DropDownStyle = ComboBoxStyle.DropDownList };
             _hudCorner.Items.AddRange(new object[] { "右上角", "左上角", "右下角", "左下角" });
             _hudScale = new NumericUpDown { Left = 310, Top = 226, Width = 70, Minimum = 80, Maximum = 180, Increment = 10, Value = 100 };
@@ -4422,10 +5879,10 @@ namespace SoftwareGuard
             _exGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "end", HeaderText = "结束 HH:mm", FillWeight = 26 });
             Theme.Grid(_exGrid);
 
-            var exBar = new Panel { Dock = DockStyle.Bottom, Height = 42 };
-            _exAddBtn = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 90, Height = 28 };
-            _exAddHolidayBtn = new Button { Text = "添加为 20:00–21:00", Left = 102, Top = 7, Width = 150, Height = 28 };
-            _exDelBtn = new Button { Text = "移除选中", Left = 258, Top = 7, Width = 90, Height = 28 };
+            var exBar = new Panel { Dock = DockStyle.Bottom, Height = 46 };
+            _exAddBtn = new Button { Text = "添加一天", Left = 6, Top = 7, Width = 96, Height = 32 };
+            _exAddHolidayBtn = new Button { Text = "添加为 20:00–21:00", Left = 110, Top = 7, Width = 220, Height = 32 };
+            _exDelBtn = new Button { Text = "移除选中", Left = 338, Top = 7, Width = 106, Height = 32 };;
             _exAddBtn.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
             _exAddHolidayBtn.Click += (s2, e2) => _exGrid.Rows.Add(DateTime.Today.ToString("yyyy-MM-dd"), true, "20:00", "21:00");
             _exDelBtn.Click += (s2, e2) =>
@@ -4450,28 +5907,29 @@ namespace SoftwareGuard
             Func<int, int, int, string, Label> mkLabel = (top, w, h, text) => new Label
             {
                 Left = 14, Top = top, Width = w, Height = h, AutoSize = false, Text = text,
+                Font = Theme.Bold(9f), ForeColor = Theme.Ink, TextAlign = ContentAlignment.MiddleLeft,
             };
 
             _alertHeading = new TextBox { Left = 14, Top = 84, Width = 512, MaxLength = 40 };
-            _alertBody = new TextBox { Left = 14, Top = 150, Width = 512, Height = 44, Multiline = true, MaxLength = 200 };
-            _alertCount = new TextBox { Left = 14, Top = 240, Width = 512, MaxLength = 60 };
-            _alertButton = new TextBox { Left = 14, Top = 312, Width = 220, MaxLength = 12 };
-            _alertPos = new ComboBox { Left = 62, Top = 368, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
+            _alertBody = new TextBox { Left = 14, Top = 150, Width = 760, Height = 68, Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 200 };
+            _alertCount = new TextBox { Left = 14, Top = 252, Width = 512, MaxLength = 60 };
+            _alertButton = new TextBox { Left = 14, Top = 324, Width = 220, MaxLength = 12 };
+            _alertPos = new ComboBox { Left = 62, Top = 380, Width = 96, DropDownStyle = ComboBoxStyle.DropDownList };
             _alertPos.Items.AddRange(new object[] { "顶部", "中间", "底部" });
             _alertScale = new NumericUpDown
             {
-                Left = 238, Top = 368, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
+                Left = 238, Top = 380, Width = 70, Minimum = 80, Maximum = 160, Increment = 10, Value = 100,
             };
-            _previewAlertBtn = new Button { Text = "预览提示", Left = 330, Top = 366, Width = 100, Height = 28 };
-            _resetAlertBtn = new Button { Text = "恢复默认文案", Left = 14, Top = 420, Width = 120, Height = 28 };
+            _previewAlertBtn = new Button { Text = "预览提示", Left = 330, Top = 378, Width = 100, Height = 28 };
+            _resetAlertBtn = new Button { Text = "恢复默认文案", Left = 14, Top = 424, Width = 120, Height = 28 };
 
             page5.Controls.AddRange(new Control[]
             {
                 tip5,
                 mkLabel(58, 300, 20, "大标题（{reason}）"), _alertHeading,
                 mkLabel(118, 300, 20, "正文（可换行）"), _alertBody,
-                mkLabel(210, 300, 20, "倒计时那一行（{seconds}）"), _alertCount,
-                mkLabel(282, 300, 20, "按钮文字"), _alertButton,
+                mkLabel(226, 300, 20, "倒计时那一行（{seconds}）"), _alertCount,
+                mkLabel(294, 300, 20, "按钮文字"), _alertButton,
                 mkLabel(368, 44, 20, "位置"), _alertPos,
                 new Label { Left = 172, Top = 368, Width = 62, Height = 20, AutoSize = false, Text = "大小 %" },
                 _alertScale,
@@ -4569,16 +6027,16 @@ namespace SoftwareGuard
             _startOn = new CheckBox { Text = "开始玩时显示提示", Left = 14, Top = 40, Width = 240, Height = 24, Checked = true };
             var secLb = new Label { Text = "显示秒数", Left = 280, Top = 43, Width = 64, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
             _startSec = new NumericUpDown { Left = 350, Top = 40, Width = 70, Minimum = 2, Maximum = 30, Value = 6 };
-            var titleLb2 = new Label { Text = "标题", Left = 14, Top = 80, Width = 60, Height = 20, AutoSize = false, ForeColor = Theme.Ink };
+            var titleLb2 = new Label { Text = "标题", Left = 14, Top = 80, Width = 60, Height = 22, AutoSize = false, ForeColor = Theme.Ink, Font = Theme.Bold(9f), TextAlign = ContentAlignment.MiddleLeft };
             _startTitle = new TextBox { Left = 14, Top = 102, Width = 540, MaxLength = 40 };
             var textLb2 = new Label
             {
                 Text = "正文（可用 {left} {used} {quota}，可换行）", Left = 14, Top = 140, Width = 420,
-                Height = 20, AutoSize = false, ForeColor = Theme.Ink,
+                Height = 22, AutoSize = false, ForeColor = Theme.Ink, Font = Theme.Bold(9f), TextAlign = ContentAlignment.MiddleLeft,
             };
-            _startText = new TextBox { Left = 14, Top = 162, Width = 540, Height = 60, Multiline = true, MaxLength = 200 };
-            _startResetBtn = new Button { Text = "恢复默认", Left = 14, Top = 238, Width = 96, Height = 32 };
-            var previewStart = new Button { Text = "预览", Left = 118, Top = 238, Width = 80, Height = 32 };
+            _startText = new TextBox { Left = 14, Top = 166, Width = 760, Height = 76, Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 200 };
+            _startResetBtn = new Button { Text = "恢复默认", Left = 14, Top = 250, Width = 96, Height = 32 };
+            var previewStart = new Button { Text = "预览", Left = 118, Top = 250, Width = 80, Height = 32 };
 
             page6.Controls.AddRange(new Control[]
             {
@@ -4604,13 +6062,18 @@ namespace SoftwareGuard
             };
             AddPage("开场提示", page6);
 
+            var monitorPage = BuildMonitorLogPage();
+            AddPage("监控日志", monitorPage);
+            var lanConsolePage = BuildLanConsolePage();
+            AddPage("局域网控制台", lanConsolePage);
+
             // 底部按钮
-            _footer = new Panel { Dock = DockStyle.Bottom, Height = 64, BackColor = Theme.Bg };
+            _footer = new Panel { Dock = DockStyle.Bottom, Height = 56, BackColor = Theme.Bg };
             var footLine = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = Theme.Line };
             _footer.Controls.Add(footLine);
-            _saveBtn = new Button { Text = "保存", Left = 0, Top = 18, Width = 96, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
-            _cancelBtn = new Button { Text = "关闭到托盘", Left = 0, Top = 18, Width = 92, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
-            _saveStatus = new Label { Text = "", Left = 250, Top = 18, Width = 300, Height = 32, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Theme.Muted, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            _saveBtn = new Button { Text = "保存", Left = 0, Top = 12, Width = 96, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _cancelBtn = new Button { Text = "关闭到托盘", Left = 0, Top = 12, Width = 92, Height = 32, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _saveStatus = new Label { Text = "", Left = 250, Top = 12, Width = 300, Height = 32, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, ForeColor = Theme.Muted, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
             _footer.Resize += (s, e) => {
                 _cancelBtn.Left = _footer.ClientSize.Width - _cancelBtn.Width - 18;
                 _saveBtn.Left = _cancelBtn.Left - _saveBtn.Width - 10;
@@ -4624,7 +6087,7 @@ namespace SoftwareGuard
                 else { DialogResult = DialogResult.OK; Close(); }
             };
             _cancelBtn.Click += (s, e) => Close();
-            var changePw = new Button { Text = "修改口令", Left = 22, Top = 18, Width = 104, Height = 32 };
+            var changePw = new Button { Text = "修改口令", Left = 22, Top = 12, Width = 104, Height = 32 };
             changePw.Click += (s2, e2) =>
             {
                 if (_auth == null) return;
@@ -4640,13 +6103,29 @@ namespace SoftwareGuard
             ApplyButtonTheme(_content);
             _footer.Controls.AddRange(new Control[] { changePw, _saveStatus, _saveBtn, _cancelBtn });
             Controls.Add(_footer);
+            Controls.SetChildIndex(_footer, 0);
+            Resize += (s, e) => LayoutSettingsRegions();
+            LayoutSettingsRegions();
             Theme.Button(changePw, false);
             Theme.Button(_saveBtn, true);
             Theme.Button(_cancelBtn, false);
             SelectPage(0);
         }
 
+        private void LayoutSettingsRegions()
+        {
+            if (_content == null || _sidebar == null || _header == null || _footer == null) return;
+            _content.Bounds = new Rectangle(_sidebar.Width, _header.Height,
+                Math.Max(0, ClientSize.Width - _sidebar.Width),
+                Math.Max(0, ClientSize.Height - _header.Height - _footer.Height));
+        }
+
         /// 改了口令时返回新的 Auth（没改就是 null），由 GuardApp 负责落盘
+        internal Panel SettingsContentRegion { get { return _content; } }
+        internal Panel SettingsFooter { get { return _footer; } }
+        internal Button SettingsSaveButton { get { return _saveBtn; } }
+        internal Button SettingsCancelButton { get { return _cancelBtn; } }
+
         public AuthFile ResultAuth { get; private set; }
         private AuthFile _auth;
 
@@ -4666,6 +6145,21 @@ namespace SoftwareGuard
             }
         }
 
+        private static void UpdatePageScrollExtent(Panel page)
+        {
+            if (page == null) return;
+            int right = page.ClientSize.Width;
+            int bottom = page.ClientSize.Height;
+            foreach (Control child in page.Controls)
+            {
+                if (!child.Visible) continue;
+                right = Math.Max(right, child.Right + child.Margin.Right);
+                bottom = Math.Max(bottom, child.Bottom + child.Margin.Bottom);
+            }
+            var extent = new Size(right, bottom);
+            if (page.AutoScrollMinSize != extent) page.AutoScrollMinSize = extent;
+        }
+
         private static void ExpandPageContent(Control parent)
         {
             if (parent == null || parent.ClientSize.Width <= 0) return;
@@ -4674,6 +6168,8 @@ namespace SoftwareGuard
                 // Older settings pages use measured coordinates; widen long labels, editors and
                 // scroll panels to the available viewport so large windows do not leave a narrow
                 // 548px column floating on the left. Never shrink below their authored width.
+                if (child.Name == "ScheduleRows") continue;
+                if (child is DateTimePicker) continue;
                 if (child.Dock == DockStyle.None && child.Width >= 360 && child.Left + child.Width >= 480)
                 {
                     var available = parent.ClientSize.Width - child.Left - 18;
@@ -4688,9 +6184,14 @@ namespace SoftwareGuard
             page.Visible = false;
             page.Dock = DockStyle.Fill;
             page.AutoScroll = true;
-            page.Resize += (s, e) => ExpandPageContent(page);
+            page.Resize += (s, e) => {
+                ExpandPageContent(page);
+                UpdatePageScrollExtent(page);
+            };
             _content.Controls.Add(page);
             _pages.Add(page);
+            ExpandPageContent(page);
+            UpdatePageScrollExtent(page);
 
             var nav = new Button
             {
@@ -4754,6 +6255,15 @@ namespace SoftwareGuard
             _bridgeState.Text = _bridgeOn.Checked
                 ? "插件那边填：http://127.0.0.1:" + _cfg.BridgePort + "   配对码：" + _cfg.BridgeToken
                 : "接口未启用：插件会退回自己单独计时，两边不互通。";
+            if (_lanConsoleToggle != null && _lanConsolePort != null)
+            {
+                _lanConsoleToggle.Text = _cfg.LanConsoleEnabled != false ? "■ 关闭局域网控制台" : "● 开启局域网控制台";
+                _lanConsoleToggle.Tag = _cfg.LanConsoleEnabled != false;
+                _lanConsoleToggle.BackColor = _cfg.LanConsoleEnabled != false ? Color.FromArgb(255, 244, 242) : Theme.SoftAccent;
+                _lanConsoleToggle.ForeColor = _cfg.LanConsoleEnabled != false ? Theme.Danger : Theme.AccentDark;
+                _lanConsoleToggle.FlatAppearance.BorderColor = _cfg.LanConsoleEnabled != false ? Color.FromArgb(239, 190, 184) : Color.FromArgb(190, 213, 250);
+                _lanConsolePort.Enabled = _cfg.LanConsoleEnabled != false;
+            }
             _warn.Value = _cfg.WarnSeconds;
             _grace.Value = _cfg.GraceSeconds;
             _kill.Checked = _cfg.KillProcess;
@@ -4817,6 +6327,8 @@ namespace SoftwareGuard
             cfg.QuotaMode = _rbWeekly.Checked ? "weekly" : "daily";
             cfg.BridgeEnabled = _bridgeOn.Checked;
             cfg.BridgePort = (int)_bridgePort.Value;
+            cfg.LanConsoleEnabled = _lanConsoleToggle != null && Convert.ToBoolean(_lanConsoleToggle.Tag ?? false);
+            cfg.LanConsolePort = _lanConsolePort == null ? 17867 : (int)_lanConsolePort.Value;
             cfg.BridgeToken = _tokenBox.Text.Trim();
             cfg.ExtensionEnabled = _extOn.Checked;
             cfg.SoundEnabled = _soundOn.Checked;
@@ -6132,27 +7644,54 @@ namespace SoftwareGuard
                 fail++;
             }
 
-            // 设置窗口能构造出来（布局不炸），并且有 7 个页签
+            // 设置窗口能构造出来（布局不炸），并且有 9 个设置页
             try
             {
                 using (var f = new SettingsForm(Config.CreateDefault(), "."))
                 {
                     check("单一家庭控制台窗口包含概览与原 7 个设置页（概览为默认页）",
-                        f.Pages != null && f.Pages.Count == 8 && f.SelectedPageIndex == 0
+                        f.Pages != null && f.Pages.Count == 10 && f.SelectedPageIndex == 0
                         && f.Pages[0].Controls.OfType<TableLayoutPanel>().Any(p => p.Name == "ConsoleOverviewCards"));
                     f.Show();
                     Application.DoEvents();
                     check("家庭控制台首次显示概览页", f.Pages.Count(p => p.Visible) == 1 && f.Pages[0].Visible);
                     f.Size = f.MinimumSize;
                     Application.DoEvents();
+                    var settingsContent = f.SettingsContentRegion;
+                    var settingsFooter = f.SettingsFooter;
+                    var settingsSave = f.SettingsSaveButton;
+                    var settingsCancel = f.SettingsCancelButton;
+                    var regionsInside = settingsContent != null && settingsFooter != null
+                        && settingsContent.Left >= 0 && settingsContent.Top >= 0
+                        && settingsContent.Right <= f.ClientSize.Width && settingsContent.Bottom <= f.ClientSize.Height
+                        && settingsFooter.Left >= 0 && settingsFooter.Top >= 0
+                        && settingsFooter.Right <= f.ClientSize.Width && settingsFooter.Bottom <= f.ClientSize.Height
+                        && settingsContent.Bottom <= settingsFooter.Top;
+                    var footerButtonsInside = settingsSave != null && settingsCancel != null
+                        && settingsSave.Parent == settingsFooter && settingsCancel.Parent == settingsFooter
+                        && settingsSave.Top >= 0 && settingsSave.Bottom <= settingsFooter.ClientSize.Height
+                        && settingsCancel.Top >= 0 && settingsCancel.Bottom <= settingsFooter.ClientSize.Height;
+                    check("设置窗口内容区与底部操作栏边界独立且不重叠",
+                        regionsInside);
+                    check("保存和关闭按钮完整位于底部操作栏内",
+                        footerButtonsInside);
                     var overviewPage = f.Pages[0];
                     var overviewCards = overviewPage.Controls.OfType<TableLayoutPanel>().FirstOrDefault(p => p.Name == "ConsoleOverviewCards");
                     if (overviewCards != null) overviewCards.PerformLayout();
                     check("概览卡片使用双列表格布局且卡片边界在页面内（最小外框）",
                         overviewCards != null && overviewCards.ColumnCount == 2 && overviewCards.RowCount == 7
+                        && overviewCards.AutoSize && overviewCards.AutoSizeMode == AutoSizeMode.GrowAndShrink
                         && overviewCards.Right <= overviewPage.ClientSize.Width + SystemInformation.VerticalScrollBarWidth
                         && overviewCards.Controls.Cast<Control>().All(c => c.Left >= 0 && c.Top >= 0
-                            && c.Right <= overviewCards.ClientSize.Width && c.Bottom <= overviewCards.ClientSize.Height));
+                            && c.Right <= overviewCards.ClientSize.Width && c.Bottom <= overviewCards.Height));
+                    check("概览卡片标题与正文之间保留清晰间距",
+                        overviewCards != null && overviewCards.Controls.Cast<Control>().OfType<Panel>().All(c => {
+                            var heading = c.Controls.OfType<Label>().FirstOrDefault(l => l.Name != "ConsoleOverviewValue");
+                            var value = c.Controls.OfType<Label>().FirstOrDefault(l => l.Name == "ConsoleOverviewValue");
+                            return heading != null && value != null && heading.Height >= 28 && value.Padding.Top >= 6
+                                && c.AutoSize && c.AutoSizeMode == AutoSizeMode.GrowAndShrink
+                                && c.Height >= heading.Height + value.PreferredHeight + c.Padding.Vertical;
+                        }));
                     var openFormsBeforeSwitch = Application.OpenForms.Count;
                     var pagesLayoutValid = true;
                     for (var pi = 0; pi < f.Pages.Count; pi++)
@@ -6171,11 +7710,15 @@ namespace SoftwareGuard
                     var timePage = f.Pages[2];
                     var schedulePanel = timePage.Controls.OfType<Panel>()
                         .FirstOrDefault(p => p.Controls.OfType<CheckBox>().Count() == 7);
-                    check("时间规则宽度适配 viewport page=" + timePage.ClientSize.Width + " schedule=" + (schedulePanel == null ? -1 : schedulePanel.Width)
-                        + " right=" + (schedulePanel == null ? -1 : schedulePanel.Right),
-                        schedulePanel != null && timePage.ClientSize.Width >= 520
-                        && schedulePanel.Width >= timePage.ClientSize.Width - 40
-                        && schedulePanel.Right <= timePage.ClientSize.Width + SystemInformation.VerticalScrollBarWidth);
+                    var schedulePickers = schedulePanel == null
+                        ? new List<DateTimePicker>()
+                        : schedulePanel.Controls.OfType<DateTimePicker>().ToList();
+                    var schedulePickerWidths = string.Join(",", schedulePickers.Select(p => p.Width.ToString()).ToArray());
+                    check("时间规则输入框宽度一致且不被页面扩宽 panel=" + (schedulePanel == null ? -1 : schedulePanel.Width)
+                        + " pickers=" + schedulePickers.Count + " widths=" + schedulePickerWidths,
+                        schedulePanel != null && schedulePanel.Width == 548 && schedulePickers.Count == 14
+                        && schedulePickers.All(p => p.Width <= 120)
+                        && Enumerable.Range(0, 7).All(i => Math.Abs(schedulePickers[i * 2].Width - schedulePickers[i * 2 + 1].Width) <= 8));
                     f.SelectPage(0);
                     Application.DoEvents();
                     var visiblePages = f.Pages.Count(p => p.Visible);
@@ -6208,7 +7751,7 @@ namespace SoftwareGuard
             }
             catch (Exception ex)
             {
-                sb.AppendLine("FAIL  设置窗口构造: " + ex.Message);
+                sb.AppendLine("FAIL  设置窗口构造: " + ex.ToString());
                 fail++;
             }
 
@@ -6219,6 +7762,14 @@ namespace SoftwareGuard
                     h.Configure("br", 1.2);
                     h.SetValues(754000, 2846000, 3600000);
                     check("角标窗口能构造并设置数值", h.Width > 0);
+                    using (var bitmap = new Bitmap(432, 80))
+                    using (var graphics = Graphics.FromImage(bitmap))
+                    {
+                        var layout = HudForm.CalculateTextLayout(graphics, "已玩 100:00:00", "剩 99:59:59", 1.8, 432);
+                        check("角标长时间文本在客户区内并自动收缩红色字号（right=" + layout.AccentRight.ToString("0.0")
+                            + ", size=" + layout.AccentFontSize.ToString("0.0") + ")",
+                            layout.AccentRight <= 432 - 14f * 1.8f && layout.AccentFontSize < 14f * 1.8f);
+                    }
                 }
             }
             catch (Exception ex)
@@ -6277,7 +7828,7 @@ namespace SoftwareGuard
             }
             catch (Exception ex)
             {
-                sb.AppendLine("FAIL  重叠检查: " + ex.Message);
+                sb.AppendLine("FAIL  重叠检查: " + ex.ToString());
                 fail++;
             }
 

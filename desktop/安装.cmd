@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+set "ROOT=%~dp0.."
 
 net session >nul 2>&1
 if errorlevel 1 (
@@ -19,8 +20,10 @@ if not exist "%DEST%" mkdir "%DEST%"
 
 copy /y "SoftwareGuard.exe" "%DEST%\" >nul
 copy /y "guard.ico" "%DEST%\" >nul
+copy /y "mobile.html" "%DEST%\" >nul
+copy /y "mobile.css" "%DEST%\" >nul
+copy /y "mobile.js" "%DEST%\" >nul
 copy /y *.txt "%DEST%\" >nul
-for %%f in (config.json guard.auth usage.json usage.log) do if exist "%%f" copy /y "%%f" "%DEST%\" >nul
 
 echo Creating auto-start task (logon, highest privileges)...
 schtasks /create /tn "SoftwareGuard" /tr "\"%DEST%\SoftwareGuard.exe\"" /sc onlogon /rl highest /f
@@ -31,13 +34,12 @@ reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v SoftwareGuard
 echo Starting guard...
 schtasks /run /tn "SoftwareGuard" >nul
 
-rem ---- 顺带准备浏览器插件 ----
-if exist "extension\manifest.json" (
+set "EXTDIR=%DEST%\browser-extension"
+if exist "%ROOT%\extension\manifest.json" (
   echo.
   echo Preparing browser extension...
-  set EXTDIR=%DEST%\browser-extension
   if not exist "%EXTDIR%" mkdir "%EXTDIR%"
-  xcopy "extension\*" "%EXTDIR%\" /E /I /Y /Q >nul
+  xcopy "%ROOT%\extension\*" "%EXTDIR%\" /E /I /Y /Q >nul
   echo %EXTDIR%| clip
   echo   Extension copied to: %EXTDIR%
   echo   The folder path was copied to your clipboard.

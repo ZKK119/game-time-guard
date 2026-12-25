@@ -34,3 +34,14 @@ Task 15: complete (commit pending; e2e-acceptance.test.js 10/10 with real compil
 - `node tests/background.test.js`: 27/27.
 - `git diff --check`: pass; worktree clean.
 - Independent Task 6 re-review of lockout subset/grace/minimize behavior: PASS, no unresolved Important findings.
+
+## Mobile console follow-up (2026-12-19)
+
+- Mobile HTTPS lifecycle reviewed: desktop process activity or web activity starts the service; empty activity stops it after 30 seconds and revokes sessions.
+- `desktop/安装.cmd` verified: copies `SoftwareGuard.exe`, `guard.ico`, `mobile.html/css/js`, and text instructions; uses the repository-root `%ROOT%\\extension` source; does not copy `guard.auth`, `config.json`, `usage.json`, or `usage.log`.
+- Mobile service/API/HTTPS/page/bridge/background suites passed; e2e acceptance passed 10/10; full JavaScript suite passed; current `Guard.cs` build selftest passed 132/132; `git diff --check` passed.
+- Mobile console transport was explicitly changed to plaintext HTTP per user authorization: `http://<private-LAN-IP>:17867/mobile`. Removed TLS/CA/ certificate generation and trust flow; retained private-LAN binding, Host/Origin checks, bounded HTTP parsing, authentication, short-lived sessions, CSRF, confirmation tickets and 30-second idle shutdown.
+- HTTP-specific verification: `tests/mobile-https.test.js` now exercises plaintext HTTP; mobile API 17/17, service lifecycle 38/38, page 21/21, e2e acceptance 10/10, all JavaScript suites and `git diff --check` passed. The e2e compile harness also reported desktop `--selftest` all green.
+- Desktop overview UI now includes a visible "手机连接" action, current mobile HTTP address/status, a "查看监控日志" action, and the latest six monitoring log lines. The log remains `usage.log` beside the executable and can be opened from the UI.
+- UI font selection now detects installed fonts and falls back from Microsoft YaHei UI to Microsoft YaHei, SimHei, Segoe UI, Arial, then the system message-box font. Overview header layout was adjusted so the new buttons do not overlap at the tested DPI.
+- Verification after this UI change: e2e acceptance 10/10 including desktop compile and selftest, dashboard 20/20, mobile page 21/21, all JavaScript suites, and `git diff --check` passed.

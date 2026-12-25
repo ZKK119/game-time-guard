@@ -36,13 +36,14 @@
    * 该标签此刻是游戏：延续或新开一个会话。
    * 同一标签换游戏（host 变化）时关掉旧会话、开新会话，边界正好在 now，不重复计时。
    */
-  function touch(tracker, { tabId, host, now, source = "web" }) {
+  function touch(tracker, { tabId, host, url = "", now, source = "web" }) {
     normalize(tracker);
     const key = String(tabId);
     const at = Number(now);
     let session = tracker.sessions[key];
     if (session && session.target === (host || "")) {
       session.lastSeenUtcMs = at;
+      if (url) session.url = url;
       return { tracker, opened: false, closed: null, session };
     }
     const closed = session ? closeOne(tracker, key, at) : null;
@@ -51,6 +52,7 @@
       sessionId: nextId(at),
       tabId: Number(tabId),
       target: host,
+      url: url || "",
       source: source || "web",
       startUtcMs: at,
       lastSeenUtcMs: at,
@@ -142,6 +144,7 @@
           sessionId: s.sessionId || nextId(Number(s.startUtcMs) || 0),
           tabId: Number(s.tabId),
           target: s.target || "",
+          url: s.url || "",
           source: s.source || "web",
           startUtcMs: Number(s.startUtcMs) || 0,
           lastSeenUtcMs: Number(s.lastSeenUtcMs) || Number(s.startUtcMs) || 0,

@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f2f4f7">
+<title>学习守护 · 手机控制台</title>
+<link rel="stylesheet" href="/mobile.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand-block">
+      <div class="brand">学习守护</div>
+      <div class="conn" id="conn-status">未登录</div>
+    </div>
+    <div class="top-actions">
+      <span class="badge" id="revision-badge" hidden></span>
+      <button class="btn ghost small" id="logout-btn" type="button" hidden>退出登录</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="card login-view" id="login-view">
+      <h1>家长登录</h1>
+      <p class="sub">请输入桌面端家长口令。本页面仅通过家庭局域网 HTTP 连接桌面电脑。</p>
+      <p class="notice">当前使用纯 HTTP：家长口令、会话 cookie 和控制请求会以明文传输。仅在可信家庭局域网使用，不要把地址发到公网。</p>
+      <form id="login-form" novalidate autocomplete="off">
+        <label class="field-label" for="password">家长口令</label>
+        <input id="password" class="input" type="password" inputmode="text" autocomplete="current-password" placeholder="家长口令">
+        <button id="login-btn" class="btn primary block" type="submit">登录</button>
+      </form>
+      <p class="msg" id="login-msg" role="status"></p>
+    </section>
+
+    <section id="dashboard-view" hidden>
+      <div class="banner danger" id="lock-banner" hidden role="alert">
+        <strong>紧急锁定已开启</strong>
+        <span>所有受控游戏当前被阻止，可在下方解除。</span>
+      </div>
+      <p class="msg global-msg" id="global-msg" role="status" hidden></p>
+
+      <section class="card" id="status-card">
+        <div class="card-head">
+          <h2>当前策略</h2>
+          <span class="pill" id="state-mode">—</span>
+        </div>
+        <div class="stats">
+          <div class="stat">
+            <span class="stat-k">已用</span>
+            <span class="stat-v" id="state-used">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-k">额度</span>
+            <span class="stat-v" id="state-quota">—</span>
+          </div>
+          <div class="stat">
+            <span class="stat-k">剩余</span>
+            <span class="stat-v" id="state-remaining">—</span>
+          </div>
+        </div>
+        <p class="sub allow-line" id="allow-info">临时放行：—</p>
+      </section>
+
+      <section class="block" id="targets-section">
+        <div class="section-head">
+          <h2>当前游戏</h2>
+          <span class="sub" id="targets-count"></span>
+        </div>
+        <p class="sub" id="targets-note">关闭桌面程序需要二次确认，强制结束可能丢失未保存内容；关闭网页标签只关闭该游戏标签，不影响浏览器其他标签。</p>
+        <div class="empty" id="empty-targets">当前没有检测到正在游玩的目标。空闲 30 秒后桌面服务会自动停止。</div>
+        <div class="cards" id="targets-list"></div>
+      </section>
+
+      <section class="card" id="today-card">
+        <div class="card-head">
+          <h2>今日记录</h2>
+          <span class="sub" id="today-date">—</span>
+        </div>
+        <div class="stats">
+          <div class="stat">
+            <span class="stat-k">今日已用（桌面账本总量）</span>
+            <span class="stat-v" id="today-used">—</span>
+          </div>
+        </div>
+        <p class="notice" id="today-overlap-note">按来源的时长是归因明细，同一时段可能重叠；今日总量以桌面账本并集为准，请不要把各来源相加。</p>
+        <div class="today-list" id="today-by-target"></div>
+      </section>
+
+      <section class="card" id="actions-card">
+        <h2>家长操作</h2>
+        <div class="row">
+          <button class="btn primary" id="allow-btn" type="button">临时放行 1 小时</button>
+          <button class="btn danger-outline" id="lock-btn" type="button">紧急锁定</button>
+        </div>
+        <p class="sub">临时放行仅延长 1 小时；紧急锁定立即阻止所有受控游戏。</p>
+      </section>
+
+      <section class="card" id="policy-card">
+        <h2>额度与开放时段</h2>
+        <form id="policy-form" novalidate>
+          <div class="form-grid">
+            <label class="field" for="policy-mode">额度模式
+              <select id="policy-mode" class="input">
+                <option value="daily">每日额度</option>
+                <option value="weekly">每周额度</option>
+              </select>
+            </label>
+            <label class="field" for="policy-daily">每日额度（分钟）
+              <input id="policy-daily" class="input" type="number" inputmode="numeric" min="0" max="720" step="1">
+            </label>
+            <label class="field" for="policy-weekly">每周额度（分钟）
+              <input id="policy-weekly" class="input" type="number" inputmode="numeric" min="0" max="10080" step="1">
+            </label>
+          </div>
+
+          <h3>每周开放时段</h3>
+          <p class="sub">勾选表示当天开放，时间段左闭右开（结束时刻起禁止）。结束可填 24:00。</p>
+          <div class="windows">
+            <div class="win-row" data-day="mon">
+              <label class="win-on"><input id="win-mon-on" type="checkbox"><span>周一</span></label>
+              <input id="win-mon-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周一开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-mon-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周一结束时间">
+            </div>
+            <div class="win-row" data-day="tue">
+              <label class="win-on"><input id="win-tue-on" type="checkbox"><span>周二</span></label>
+              <input id="win-tue-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周二开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-tue-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周二结束时间">
+            </div>
+            <div class="win-row" data-day="wed">
+              <label class="win-on"><input id="win-wed-on" type="checkbox"><span>周三</span></label>
+              <input id="win-wed-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周三开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-wed-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周三结束时间">
+            </div>
+            <div class="win-row" data-day="thu">
+              <label class="win-on"><input id="win-thu-on" type="checkbox"><span>周四</span></label>
+              <input id="win-thu-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周四开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-thu-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周四结束时间">
+            </div>
+            <div class="win-row" data-day="fri">
+              <label class="win-on"><input id="win-fri-on" type="checkbox"><span>周五</span></label>
+              <input id="win-fri-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周五开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-fri-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周五结束时间">
+            </div>
+            <div class="win-row" data-day="sat">
+              <label class="win-on"><input id="win-sat-on" type="checkbox"><span>周六</span></label>
+              <input id="win-sat-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周六开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-sat-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周六结束时间">
+            </div>
+            <div class="win-row" data-day="sun">
+              <label class="win-on"><input id="win-sun-on" type="checkbox"><span>周日</span></label>
+              <input id="win-sun-start" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周日开始时间">
+              <span class="win-sep">至</span>
+              <input id="win-sun-end" class="input time" type="text" inputmode="numeric" placeholder="HH:MM" maxlength="5" aria-label="周日结束时间">
+            </div>
+          </div>
+
+          <button id="policy-save" class="btn primary block" type="submit">保存策略</button>
+          <p class="msg" id="policy-msg" role="status"></p>
+        </form>
+      </section>
+    </section>
+  </main>
+</div>
+
+<div class="backdrop" id="confirm-backdrop" hidden>
+  <div class="modal card" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">请确认</h2>
+    <div class="confirm-body" id="confirm-body"></div>
+    <p class="warning" id="confirm-warning"></p>
+    <p class="msg" id="confirm-status" role="status"></p>
+    <div class="row modal-actions">
+      <button id="confirm-cancel" class="btn ghost" type="button">取消</button>
+      <button id="confirm-ok" class="btn primary" type="button">确认</button>
+    </div>
+  </div>
+</div>
+
+<script src="/mobile.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+const assert=require('assert'),fs=require('fs'),path=require('path'),vm=require('vm');
+const ctx={URL,Date,Map};ctx.globalThis=ctx;vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(path.join(__dirname,'../extension/lib/mobile-bridge.js'),'utf8'),ctx);
+const M=ctx.SG.MOBILE_BRIDGE;
+(async()=>{
+ let count=0;const check=(v,n)=>{assert.ok(v,n);count++;console.log('PASS '+n);};
+ const tracker={sessions:{7:{tabId:7,sessionId:'session-1',target:'game.example',startUtcMs:1000}}};
+ const report=M.activity('browser-a',tracker.sessions,[{id:7,url:'https://game.example/play'}],'Edge');
+ check(report.clientId==='browser-a'&&report.sessions.length===1,'activity carries browser instance identity');
+ check(M.activity('a',tracker.sessions,[{id:7,url:'https://school.example/'}],'Edge').sessions.length===0,'navigation away not reported as old game');
+ const cmd={clientId:'browser-a',commandId:'c1',action:'close-tab',tabId:7,sessionId:'session-1',host:'game.example',url:'https://game.example/play',expiresUtc:new Date(50000).toISOString()};
+ let closed=[];const tabs={get:async id=>({id,url:'https://game.example/play'}),remove:async id=>closed.push(id)};
+ check(await M.execute(cmd,'browser-b',tracker,tabs,10000)===null&&closed.length===0,'other browser instance cannot execute command');
+ const wrong=await M.execute({...cmd,sessionId:'other'},'browser-a',tracker,tabs,10000);
+ check(!wrong.ok&&closed.length===0,'stale lifecycle cannot close reused tab');
+ const changed=await M.execute({...cmd,url:'https://game.example/old'},'browser-a',tracker,tabs,10000);
+ check(!changed.ok&&changed.error==='page-changed'&&closed.length===0,'same-host navigation cannot close new page');
+ const expired=await M.execute(cmd,'browser-a',tracker,tabs,60000);
+ check(!expired.ok&&closed.length===0,'expired command cannot close');
+ const ok=await M.execute(cmd,'browser-a',tracker,tabs,10000);
+ check(ok.ok&&closed.length===1&&closed[0]===7,'confirmed target closes only specified tab');
+ console.log(`${count}/${count} passed`);
+})().catch(e=>{console.error(e);process.exitCode=1;});

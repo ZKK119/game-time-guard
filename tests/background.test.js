@@ -8,9 +8,10 @@ const ROOT = path.join(__dirname, "..", "extension");
 
 function makeEnv({ now = new Date(2026, 11, 4, 22, 10).getTime(),
                    tab = { id: 1, url: "https://www.4399.com/", title: "4399小游戏" },
-                   bridge = null, fetchImpl = null } = {}) {
+                   bridge = null, fetchImpl = null, mobileClientId = null } = {}) {
   const store = {};
   if (bridge) store["sg.bridge"] = bridge;
+  if (mobileClientId) store["sg.mobileClientId"] = mobileClientId;
   const calls = { update: [], badge: [], remove: [], inject: [] };
   const listeners = { alarm: [], installed: [], startup: [], activated: [], updated: [], removed: [], message: [] };
   let activeTab = tab;
@@ -464,6 +465,54 @@ async function it(name, fn) {
     await flush();
     assert.strictEqual(env.calls.update.length, 0, "插件被关掉后不该拦");
     assert.strictEqual(env.store["sg.state"].current, null, "不该开始计时");
+  });
+
+  await it("桌面桥接每次 tick 上报网页活动并轮询手机命令", async () => {
+    const mobileRequests = [];
+    const env = makeEnv({
+      now: new Date(2026, 11, 5, 10, 0).getTime(),
+      bridge: { enabled: true, url: "http://127.0.0.1:17866", token: "T" },
+      mobileClientId: "b-19a00000000-12345678",
+      fetchImpl: async (url, init) => {
+        mobileRequests.push({ url: String(url), init: init || {} });
+        return { ok: true, json: async () => ({ ok: true, remainingMs: 3600000, extensionEnabled: true, commands: [] }) };
+      },
+    });
+    await flush();
+    assert.ok(mobileRequests.some((r) => r.url.endsWith("/sg/v2/activity")), "activity route not called");
+    assert.ok(mobileRequests.some((r) => r.url.endsWith("/sg/v2/mobile-commands")), "command poll route not called");
+    const activityRequest = mobileRequests.find((r) => r.url.endsWith("/sg/v2/activity"));
+    const commandRequest = mobileRequests.find((r) => r.url.endsWith("/sg/v2/mobile-commands"));
+    assert.ok(activityRequest.init.headers["X-SG-Client-ID"], "activity must send client identity header");
+    assert.ok(commandRequest.init.headers["X-SG-Client-ID"], "command poll must send client identity header");
+    assert.ok(activityRequest.init.headers["X-SG-Client-ID"].length >= 24, "client identity must satisfy desktop bridge length contract");
+    assert.notStrictEqual(activityRequest.init.headers["X-SG-Client-ID"], "b-19a00000000-12345678", "legacy short IDs must be regenerated");
+    assert.strictEqual(env.store["sg.mobileClientId"], activityRequest.init.headers["X-SG-Client-ID"], "regenerated identity must be persisted");
+  });
+
+  await it("桌面策略例外日期按本地日期命中午夜后的窗口", async () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = "Asia/Shanghai";
+    try {
+      const now = new Date(2026, 11, 5, 0, 30).getTime();
+      const local = new Date(now);
+      const localKey = `${local.getFullYear()}-${String(local.getMonth() + 1).padStart(2, "0")}-${String(local.getDate()).padStart(2, "0")}`;
+      const decision = { decision: "ALLOW", reason: "local", remainingMs: 60000 };
+      const env = makeEnv();
+      env.ctx.applyDesktopPolicy(decision, {
+        source: "desktop", offline: false,
+        snapshot: {
+          revision: 1, remainingMs: 60000, emergencyLocked: false, temporaryAllowUntilUtc: null,
+          windows: { sun: null, mon: null, tue: null, wed: null, thu: null, fri: null, sat: null },
+          overrides: { [localKey]: { start: 0, end: 60 } },
+        },
+      }, now);
+      assert.strictEqual(decision.decision, "ALLOW");
+      assert.strictEqual(decision.reason, "local");
+    } finally {
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
+    }
   });
 
   await it("桌面端没开（fetch 失败）→ 退回本地计时", async () => {

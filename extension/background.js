@@ -4,7 +4,7 @@ importScripts(
   "lib/schema.js", "lib/rules.js", "lib/policy-engine.js",
   "lib/game-timer.js", "lib/auth.js", "lib/judge.js",
   "lib/store.js", "lib/probe.js", "lib/records.js", "lib/session-tracker.js",
-  "lib/shared-client.js", "lib/policy-cache.js", "lib/offline-queue.js", "lib/migrate.js",
+  "lib/shared-client.js", "lib/policy-cache.js", "lib/offline-queue.js", "lib/migrate.js", "lib/mobile-bridge.js",
 );
 
 const TICK_ALARM = "sg-tick";
@@ -17,6 +17,43 @@ let activeTabId = null;
 // Task 10：桌面策略缓存 + 离线用量队列
 let policyCache = SG.POLICY_CACHE.create();
 let outbox = SG.OUTBOX.create();
+let mobileClientId = null;
+async function getMobileClientId() {
+  if (mobileClientId) return mobileClientId;
+  try {
+    const data = await chrome.storage.local.get(["sg.mobileClientId"]);
+    const storedClientId = data["sg.mobileClientId"];
+    mobileClientId = typeof storedClientId === "string" && /^[A-Za-z0-9_-]{24,80}$/.test(storedClientId)
+      ? storedClientId : "browser-" + Date.now().toString(16) + "-" + Math.floor(Math.random() * 0x7fffffff).toString(16).padStart(16, "0");
+    if (storedClientId !== mobileClientId) await chrome.storage.local.set({ "sg.mobileClientId": mobileClientId });
+  } catch (_) { mobileClientId = "browser-" + Date.now().toString(16) + "-0000000000000000"; }
+  return mobileClientId;
+}
+
+async function reportMobileActivity(cfg, tabs) {
+  if (!cfg) return;
+  const clientId = await getMobileClientId();
+  const report = SG.MOBILE_BRIDGE.activity(clientId, tracker.sessions, tabs, "浏览器");
+  await bridgeFetch(cfg, "/sg/v2/activity", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-SG-Client-ID": clientId }, body: JSON.stringify(report),
+  });
+}
+
+async function pollMobileCommands(cfg) {
+  if (!cfg) return;
+  const clientId = await getMobileClientId();
+  const data = await bridgeFetch(cfg, "/sg/v2/mobile-commands", {
+    headers: { "X-SG-Client-ID": clientId },
+  });
+  const commands = data && Array.isArray(data.commands) ? data.commands : [];
+  for (const command of commands) {
+    const result = await SG.MOBILE_BRIDGE.execute(command, clientId, tracker, chrome.tabs, Date.now());
+    if (!result) continue;
+    await bridgeFetch(cfg, "/sg/v2/mobile-commands/result", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-SG-Client-ID": clientId }, body: JSON.stringify(result),
+    });
+  }
+}
 
 let savedSyncValues = {};
 async function saveSyncState() {
@@ -117,7 +154,8 @@ function applyDesktopPolicy(decision, effective, now) {
     return;
   }
   const dayKey = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][new Date(now).getDay()];
-  const today = new Date(now).toISOString().slice(0, 10);
+  const localDate = new Date(now);
+  const today = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, "0")}-${String(localDate.getDate()).padStart(2, "0")}`;
   let window = snap.overrides && snap.overrides[today] !== undefined
     ? snap.overrides[today]
     : (snap.windows ? snap.windows[dayKey] : null);
@@ -799,6 +837,13 @@ async function tickOnce() {
   if (closedAll.length) appendWorkSessions(st, closedAll, now);
 
   const anyGame = SG.SESSIONS.activeCount(tracker) > 0;
+
+  // 手机控制台桥接必须在所有早退路径之前运行：即使当前没有活动游戏，
+  // 也要上报空活动以触发桌面服务的 30 秒停止宽限，并领取已确认的关标签命令。
+  if (bridgeCfg) {
+    try { await reportMobileActivity(bridgeCfg, scan.tabs); } catch (_) {}
+    try { await pollMobileCommands(bridgeCfg); } catch (_) {}
+  }
 
   // 当前 tab：优先用真正活动的那一个；它若不再是游戏，就退回任一存活游戏标签
   let tab = null;
